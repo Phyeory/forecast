@@ -1027,8 +1027,10 @@ class _LiveSession:
                  timeframe: str, trader: LiveTrader, token_info: Optional[dict],
                  engine_version: int = 2,
                  extra_traders: Optional[list[LiveTrader]] = None,
-                 engine_versions: Optional[list[int]] = None):
+                 engine_versions: Optional[list[int]] = None,
+                 creator: str = ""):
         self.real_mint = real_mint
+        self.creator = creator
         self.token_name = token_name
         self.token_symbol = token_symbol
         self.timeframe = timeframe
@@ -2313,7 +2315,10 @@ async def live_stop_all():
 # padding, fixed-size bot, mechanical ladder).  The recording is left on disk
 # — quarantine stays a manual, reversible analysis step.
 _TRIPWIRE_TASKS: set[asyncio.Task] = set()
-TRIPWIRE_WINDOW_S = 15 * 60.0
+# 2026-11-28 (ZK6900): the 15-min window expired five minutes BEFORE that
+# token's dev pulled the pool (clean holder table at feed time — no pre-feed
+# screen can predict a late dev pull).  The tripwire now runs for the FULL
+# session lifetime: it stops the recording/entry soon after any collapse.
 TRIPWIRE_INTERVAL_S = 60.0
 
 
@@ -2323,14 +2328,13 @@ async def _tape_tripwire(session, recording_id: int) -> None:
     except Exception as e:                      # pragma: no cover - import guard
         logger.debug(f"[Tripwire] tape_integrity unavailable: {e}")
         return
-    started = time.time()
-    while not session.cancelled.is_set() and time.time() - started < TRIPWIRE_WINDOW_S:
+    while not session.cancelled.is_set():
         await asyncio.sleep(TRIPWIRE_INTERVAL_S)
         if session.cancelled.is_set():
             return
         try:
             candles = data_store.get_recording_candles(recording_id)
-            if len(candles) < 100:
+            if len(candles) < 20:
                 continue
             feats = tape_integrity.features_from_dicts(candles)
             reasons = tape_integrity.classify(feats)
@@ -2338,6 +2342,11 @@ async def _tape_tripwire(session, recording_id: int) -> None:
             logger.debug(f"[Tripwire] {session.real_mint[:8]}… score error: {e}")
             continue
         kill = [r for r in reasons if r in tape_integrity.LIVE_KILL_REASONS]
+        # classify() early-returns on short tapes (<100 candles) and never
+        # reaches the rug rule — score the rug directly so a pool pull on a
+        # young tape still kills the session.
+        if "rug_pull" not in kill and tape_integrity.is_rug(feats):
+            kill.append("rug_pull")
         if not kill:
             continue
         logger.warning(
@@ -2352,6 +2361,17 @@ async def _tape_tripwire(session, recording_id: int) -> None:
                 reason=",".join(kill), symbol=session.token_symbol or "",
                 vector={"reasons": reasons, "features": feats,
                         "recording_id": recording_id})
+            if "rug_pull" in kill:
+                # Self-computed blacklist: never re-feed this mint, and never
+                # feed another launch by the same creator.
+                feed_store.blacklist_add("mint", session.real_mint,
+                                         mint=session.real_mint,
+                                         reason="rug_pull:" + ",".join(kill))
+                creator = getattr(session, "creator", "") or ""
+                if creator:
+                    feed_store.blacklist_add("creator", creator,
+                                             mint=session.real_mint,
+                                             reason="rug_pull:" + ",".join(kill))
         except Exception:
             pass
         session.stop("tape_integrity:" + ",".join(kill))
@@ -2373,6 +2393,7 @@ async def _get_or_create_live_session(
     token_symbol: str = "",
     token_info: Optional[dict] = None,
     reserved_spawn: bool = False,
+    creator: str = "",
 ) -> tuple[Optional["_LiveSession"], bool]:
     """Get an existing server-side live session or create a new one.
 
@@ -2496,6 +2517,7 @@ async def _get_or_create_live_session(
         token_name=token_name,
         token_symbol=token_symbol,
         token_info=token_info,
+        creator=creator,
     ))
     _session_create_inflight[real_mint] = inflight
 
@@ -2534,6 +2556,7 @@ async def _create_live_session(
     token_name: str,
     token_symbol: str,
     token_info: Optional[dict],
+    creator: str = "",
 ) -> tuple[Optional["_LiveSession"], bool]:
     """Slow half of session creation: fleet setup → calibration → register.
 
@@ -2630,12 +2653,15 @@ async def _create_live_session(
             real_mint[:8],
             "DIRTY" if _open_dirty else "UNKNOWN-COMMIT",
             _open_commit, _open_dirty)
+    _mcap_frac = float(getattr(_autofeed.config, "mcap_floor_frac", 0.15) or 0.0)
     live_trader = LiveTrader(
         token_mint=real_mint,
         keypair=keypair,
         buy_size_sol=buy_size / n_engines,
         slippage_bps=slippage_bps,
         priority_fee_lamports=100_000,
+        min_market_cap_usd=3_000.0,
+        mcap_floor_frac=_mcap_frac,
         engine_kwargs=primary_kwargs,
         skip_simulation=skip_sim,
         engine_version=engine_version,
@@ -2654,6 +2680,8 @@ async def _create_live_session(
             buy_size_sol=buy_size / n_engines,
             slippage_bps=slippage_bps,
             priority_fee_lamports=100_000,
+            min_market_cap_usd=3_000.0,
+            mcap_floor_frac=_mcap_frac,
             engine_kwargs=dict(primary_kwargs),   # fresh dict per engine
             skip_simulation=skip_sim,
             engine_version=ev,
@@ -2675,6 +2703,7 @@ async def _create_live_session(
         engine_version=engine_version,
         extra_traders=extra_traders,
         engine_versions=all_versions,
+        creator=creator,
     )
 
     session.rec_id = data_store.create_recording(
@@ -2850,6 +2879,7 @@ async def _spawn_autofeed_session(cand: Candidate, pk: str, buy_size: float):
                 token_symbol=cand.symbol or "",
                 timeframe="1s",
                 reserved_spawn=True,
+                creator=cand.creator or "",
             )
         if not created and session is None:
             _autofeed_spawn_failed += 1

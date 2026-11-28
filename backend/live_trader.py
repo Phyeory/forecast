@@ -502,6 +502,23 @@ class LiveTrade:
         return asdict(self)
 
 
+def effective_mcap_floor(ref_usd: float, current_usd: float,
+                         absolute_floor: float, frac: float) -> float:
+    """Effective mcap floor for a live session.
+
+    The absolute floor alone only terminates collapses below a fixed dollar
+    value — a $50k -> $8k rug (-84%) never touches $3k.  The relative floor
+    anchors at the FIRST observed market cap (feed-time basis) so the floor
+    scales with the token: floor = max(absolute, ref x frac).  Use the ref
+    only once it exists and only while it is sane (ref > current cannot
+    shrink the floor); 0/disabled frac keeps the old behaviour.
+    """
+    floor = float(absolute_floor)
+    if frac and frac > 0 and ref_usd and ref_usd > 0:
+        floor = max(floor, float(ref_usd) * float(frac))
+    return floor
+
+
 @dataclass
 class LiveTraderStats:
     starting_balance: float = 0.0
@@ -577,6 +594,12 @@ class LiveTrader:
         slippage_bps: int = 1500,
         priority_fee_lamports: int = 100_000,
         min_market_cap_usd: float = 3_000.0,
+        # 2026-11-28 rug protection: the ABSOLUTE floor only catches collapses
+        # below a fixed $ value — a $50k -> $8k rug (-84%) never touches $3k
+        # and the session lingers.  The RELATIVE floor is anchored at the
+        # first observed market cap (feed-time basis): effective floor =
+        # max(absolute, ref x mcap_floor_frac).  0.0 disables.
+        mcap_floor_frac: float = 0.0,
         engine_kwargs: Optional[dict] = None,
         # iter101: the session's calibration audit (source, cutoff,
         # coefficients, stripped stale-echo keys) from main.py's
@@ -683,6 +706,8 @@ class LiveTrader:
         # position is open, an emergency sell is triggered and the session
         # is flagged for shutdown by main.py.
         self.min_market_cap_usd: float = min_market_cap_usd
+        self.mcap_floor_frac: float = float(mcap_floor_frac)
+        self._mcap_ref_usd: float = 0.0
         self._last_market_cap_usd: float = 0.0
         self.mcap_stop_triggered: bool = False   # set True once triggered
         self.no_motion_stop_triggered: bool = False  # set True once idle no-motion condition fires
@@ -4364,13 +4389,27 @@ class LiveTrader:
         if self.mcap_stop_triggered:
             return True  # Already handled
 
-        if market_cap_usd >= self.min_market_cap_usd:
+        # Relative rug floor: anchor once at the first observed market cap
+        # (the feed-time basis), then floor = max(absolute, ref x frac).
+        if self.mcap_floor_frac > 0 and self._mcap_ref_usd <= 0:
+            self._mcap_ref_usd = market_cap_usd
+            if self.mcap_floor_frac > 0:
+                logger.info(
+                    f"[MCAP STOP] relative floor armed: ref ${self._mcap_ref_usd:,.0f} "
+                    f"x {self.mcap_floor_frac:.2f} + absolute "
+                    f"${self.min_market_cap_usd:,.0f} for {self.token_mint[:8]}…")
+        effective_floor = effective_mcap_floor(
+            self._mcap_ref_usd, market_cap_usd,
+            self.min_market_cap_usd, self.mcap_floor_frac)
+
+        if market_cap_usd >= effective_floor:
             return False  # All good
 
         # ── Threshold breached ────────────────────────────────────────────
         logger.warning(
             f"[MCAP STOP] Market cap ${market_cap_usd:,.0f} dropped below "
-            f"floor ${self.min_market_cap_usd:,.0f} for {self.token_mint[:8]}…"
+            f"floor ${effective_floor:,.0f} for {self.token_mint[:8]}… "
+            f"(ref ${self._mcap_ref_usd:,.0f})"
         )
         self.mcap_stop_triggered = True
 

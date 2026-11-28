@@ -52,6 +52,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
@@ -142,11 +143,11 @@ AUTO_TUNE_MAX_CONDITION_AGE  = 6 * 3600.0   # older conditions → user-only gat
 AUTO_TUNE_MOMENTUM_WEIGHT    = 0.3
 AUTO_TUNE_RATIO_MIN          = 0.5
 AUTO_TUNE_RATIO_MAX          = 1.5
-AUTO_TUNE_VOL_FLOOR_USD      = 5_000.0
+AUTO_TUNE_VOL_FLOOR_USD      = 2_000.0
 AUTO_TUNE_VOL_CAP_USD        = 200_000.0
-AUTO_TUNE_SWAPS_FLOOR        = 120
+AUTO_TUNE_SWAPS_FLOOR        = 30
 AUTO_TUNE_SWAPS_CAP          = 5_000
-AUTO_TUNE_LIQ_FLOOR_USD      = 2_500.0
+AUTO_TUNE_LIQ_FLOOR_USD      = 1_000.0
 AUTO_TUNE_LIQ_CAP_USD        = 100_000.0
 COINGEKO_SOL_CHART_URL       = "https://api.coingecko.com/api/v3/coins/solana/market_chart"
 LLAMA_DEXS_SOLANA_URL        = "https://api.llama.fi/overview/dexs/solana"
@@ -156,7 +157,7 @@ LLAMA_SETTLED_MIN_AGE_S      = 26 * 3600.0
 
 DEFAULT_AUTO_TUNE_ENABLED            = True
 DEFAULT_AUTO_TUNE_REFRESH_SECONDS    = 300.0
-DEFAULT_AUTO_TUNE_MCAP_GRAD_DISCOUNT = 1.0
+DEFAULT_AUTO_TUNE_MCAP_GRAD_DISCOUNT = 0.0
 
 DEFAULT_POLL_SECONDS              = 60.0
 # Spec: feed pump.fun migrated tokens above 15k mcap.
@@ -167,14 +168,14 @@ DEFAULT_POLL_SECONDS              = 60.0
 # bleeders.  Setuh's blueprint uses the same line: migrated mcap ≥ $30k.
 DEFAULT_MIN_MCAP_USD              = 10_000.0
 DEFAULT_MAX_MCAP_USD              = 10_000_000.0   # OP: allow up to $10M
-DEFAULT_MIN_LIQUIDITY_USD         = 5_000.0        # GMGN pass-tier > $50k; we ease to broaden
-DEFAULT_MIN_HOLDERS               = 50             # organic metabolic mass
-DEFAULT_MIN_SMART_DEGEN_COUNT     = 1            # >=1 smart money wallet enters (organic validation)
+DEFAULT_MIN_LIQUIDITY_USD         = 2_000.0        # graduated pools bleed; the screen judges organicity
+DEFAULT_MIN_HOLDERS               = 20             # enough wallets for distribution stats
+DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate retired 2026-11-28)
 # OP: "lots of motion - trending coins" — require minimum USD volume over the
 # trending interval to ensure a token is actively traded (not idle rope).
-DEFAULT_MIN_VOLUME_USD            = 25_000.0
+DEFAULT_MIN_VOLUME_USD            = 5_000.0
 # Trending activity gate — require minimum swaps in the interval for real motion.
-DEFAULT_MIN_SWAPS                 = 900
+DEFAULT_MIN_SWAPS                 = 100
 DEFAULT_ORDER_BY                  = "volume"     # rank by motion (highest traded volume first)
 # GMGN manipulation-INDICATOR defaults are RETIRED (user directive
 # 2026-11-28): the organic screen computes holder forensics from the chain
@@ -201,7 +202,7 @@ DEFAULT_MIN_MIGRATED_AGE_MINUTES  = 2.0
 DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 0.0   # 0 = no cap
 # Don't chase a token that already pumped this much in the trending interval
 # (the 6-slot feed was selecting exactly these at the top of the volume list).
-DEFAULT_MAX_PRICE_CHANGE_1H_PCT   = 300.0
+DEFAULT_MAX_PRICE_CHANGE_1H_PCT   = None   # retired 2026-11-28 (all properties organic-gated)
 # ...
 # OP: only pump.fun migrated coins. gmgn-cli's `--platform` filters by the
 # token's *launchpad origin* (Pump.fun), so it captures tokens launched on
@@ -234,7 +235,7 @@ DEFAULT_MAX_CONCURRENT_FEED         = 20
 DEFAULT_MAX_FEEDS_PER_TICK          = 4
 # A candidate that cannot be started within this window is stale (the pump it
 # was selected for is over).  Dropped and released, never silently burned.
-DEFAULT_FEED_CANDIDATE_TTL_SECONDS  = 300.0
+DEFAULT_FEED_CANDIDATE_TTL_SECONDS  = 900.0
 DEFAULT_COOLDOWN_AFTER_FEED_MINUTES = 1.0
 DEFAULT_EXCLUDE_MINTS              = ""   # comma-separated manual exclusion
 
@@ -364,7 +365,25 @@ class AutofeedConfig:
     organic_screen_enforce_score: bool = False
     organic_screen_score_threshold: float = 70.0
     organic_screen_require_data: bool = False
-    organic_screen_max_fetches_per_tick: int = 1
+    # Self-computed rug blacklist (feed_store.rug_blacklist, written by the
+    # live tripwire) + do not re-feed a mint we already recorded recently.
+    dedupe_recent_hours: float = 6.0
+    # Relative mcap rug floor: terminate a session once its market cap falls
+    # below ref(first observed mcap) x frac (plus the absolute $3k floor).
+    # The absolute floor alone never catches e.g. $50k -> $8k rugs.
+    mcap_floor_frac: float = 0.15
+    # ── Setuh's tradability tiers (Day 2 filter pages) ──────────────────────
+    # soon = migrated <=30 min ago: pro traders >=20, mcap >= $8.5k
+    # migrated (older):    pro traders >=100, mcap >= $30k
+    # ("pro traders" maps to GMGN smart_degen_count; new-pairs tier skipped —
+    # we only feed graduated tokens)
+    setuh_tiers_enabled: bool = True
+    setuh_soon_max_age_minutes: float = 30.0
+    setuh_soon_min_mcap_usd: float = 8_500.0
+    setuh_soon_min_smart_degen_count: int = 20
+    setuh_migrated_min_mcap_usd: float = 30_000.0
+    setuh_migrated_min_smart_degen_count: int = 100
+    organic_screen_max_fetches_per_tick: int = 3
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -417,6 +436,8 @@ class AutoFeed:
         self.total_rejected_screen: int = 0
         self.total_fed_not_started: int = 0
         self.total_dropped_stale: int = 0
+        self.total_dropped_blacklist: int = 0
+        self.total_dropped_recorded: int = 0
         self._fed_not_started_tally: dict[str, int] = {}
         self._screen_reject_tally: dict[str, int] = {}
         # Auto-tune state
@@ -501,10 +522,76 @@ class AutoFeed:
         """gmgn-cli runner for the holder screen (same CLI/env as trending)."""
         return await self._run_cli(args)
 
+    def _recently_recorded_mints(self) -> set[str]:
+        """Mints recorded in the last `dedupe_recent_hours` (read-only).
+
+        Restarting the backend clears the in-memory `_seen` dedupe — without
+        this the feed re-feeds the same token (and, worse, re-feeds a tape we
+        already ruggled)."""
+        hours = float(getattr(self.config, "dedupe_recent_hours", 0) or 0)
+        if hours <= 0:
+            return set()
+        cutoff = time.time() - hours * 3600.0
+        try:
+            import data_store
+            db = data_store.recordings_db_path(
+                data_store.normalize_recordings_db("unseen"))
+            conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                return {r[0] for r in conn.execute(
+                    "SELECT DISTINCT mint FROM recordings WHERE started_at > ?",
+                    (cutoff,))}
+            finally:
+                conn.close()
+        except Exception as e:
+            logger.debug(f"[AutoFeed] recently-recorded lookup failed: {e}")
+            return set()
+
+    def _drop_blacklisted(self, cands: list[Candidate],
+                          pending: dict[str, Candidate]) -> list[Candidate]:
+        """Remove ruggled mints/creators + recently-recorded mints.
+
+        The blacklist is SELF-computed (our own tripwire verdicts), never a
+        third-party score."""
+        bl = feed_store.blacklist_all()
+        recent = self._recently_recorded_mints()
+        if not bl["mint"] and not bl["creator"] and not recent:
+            return cands
+        survivors: list[Candidate] = []
+        for c in cands:
+            if c.mint in bl["mint"]:
+                self.total_dropped_blacklist += 1
+                feed_store.record_event(
+                    c.mint, "autofeed", "rejected", reason="rug_blacklist_mint",
+                    symbol=c.symbol, market_cap=c.market_cap)
+                pending.pop(c.mint, None)
+                continue
+            if c.creator and c.creator in bl["creator"]:
+                self.total_dropped_blacklist += 1
+                feed_store.record_event(
+                    c.mint, "autofeed", "rejected", reason="rug_blacklist_creator",
+                    symbol=c.symbol, market_cap=c.market_cap)
+                pending.pop(c.mint, None)
+                continue
+            if c.mint in recent:
+                self.total_dropped_recorded += 1
+                pending.pop(c.mint, None)
+                continue
+            survivors.append(c)
+        return survivors
+
     async def screen_candidate(self, cand: Candidate,
                                creator: str = "") -> "object":
-        """Screen one candidate through the organic holder forensics."""
-        return await self._screen.screen(cand.mint, creator=creator)
+        """Screen one candidate through the organic holder forensics.
+
+        The candidate's migration age scales Setuh's launch-time thresholds:
+        on a week-old token the top holders are legitimately recent wallets
+        and accumulated whales."""
+        age_min = None
+        if getattr(cand, "open_timestamp", 0):
+            age_min = max(0.0, (time.time() - float(cand.open_timestamp)) / 60.0)
+        return await self._screen.screen(cand.mint, creator=creator,
+                                         token_age_minutes=age_min)
 
     # ── Market-condition auto-tune ──────────────────────────────────────────
 
@@ -623,13 +710,12 @@ class AutoFeed:
         def clampf(x: float, lo: float, hi: float) -> float:
             return max(lo, min(hi, x))
 
-        # 1) SOL-anchored graduation mcap floor.
-        #    Anchors min_mcap to the USD graduation level that floats with SOL
-        #    (fixed 85-SOL curve event ⇒ grad_mcap ≈ 410.7 × sol_usd).  The
-        #    user value is an ABSOLUTE FLOOR only; the frontier target wins
-        #    whenever it is higher.  (The old max(user, grad×0.5) let a static
-        #    $20k sit 32% below a $29.5k graduation mcap at SOL=$72, so the
-        #    feed targeted post-graduation bleeders — 2026-11-27 quality fix.)
+        # 1) mcap floor.  2026-11-28 (user directive: feed ALL ages and all
+        #    properties of graduated tokens, organicity judged by the screen):
+        #    the graduation anchoring is retired — discount 0.0 makes the
+        #    floor exactly the user's absolute value.  Set the discount >0 to
+        #    re-anchor to the SOL-graduation frontier
+        #    (grad_mcap ≈ 410.7 × sol_usd × discount).
         min_mcap = cf.min_mcap_usd
         if conditions and "sol_usd" in conditions:
             grad_mcap = GRAD_MCAP_USD_PER_SOL * float(conditions["sol_usd"])
@@ -1072,10 +1158,24 @@ class AutoFeed:
                 reject("too_fresh"); return None
             if cf.max_migrated_age_minutes > 0 and age_min > cf.max_migrated_age_minutes:
                 reject("too_old"); return None
-        if cf.max_price_change_1h_pct is not None:
+        if cf.max_price_change_1h_pct is not None and cf.max_price_change_1h_pct > 0:
             chg_1h = fopt("price_change_percent1h") or fopt("price_change_percent")
             if chg_1h > cf.max_price_change_1h_pct:
                 reject("already_pumped"); return None
+
+        # ── Setuh tradability tiers (filter pages) ──────────────────────────
+        # soon = migrated <=30 min ago (pro >=20, mcap >= $8.5k);
+        # migrated (older) = pro >=100, mcap >= $30k.  The user's absolute
+        # mcap floor stays as a lower bound.
+        if cf.setuh_tiers_enabled and age_min >= 0:
+            if age_min <= cf.setuh_soon_max_age_minutes:
+                tier, tier_mcap, tier_smart =                     "soon", cf.setuh_soon_min_mcap_usd,                     cf.setuh_soon_min_smart_degen_count
+            else:
+                tier, tier_mcap, tier_smart =                     "migrated", cf.setuh_migrated_min_mcap_usd,                     cf.setuh_migrated_min_smart_degen_count
+            if mcap < max(cf.min_mcap_usd, tier_mcap):
+                reject(f"{tier}_mcap"); return None
+            if smart < max(cf.min_smart_degen_count, tier_smart):
+                reject(f"{tier}_smart"); return None
 
         # Boolean gates — wash trading & honeypot are non-negotiable rejections.
         if cf.reject_wash_trading and is_wash:
@@ -1284,6 +1384,11 @@ class AutoFeed:
                 f"[AutoFeed] GATE STARVATION: 0/{len(rows)} rows passed the "
                 f"organic gates — {reasons}")
 
+        new_cands = self._drop_blacklisted(new_cands, self._pending_screen)
+        # The tripwire may have ruggled something we queued earlier this run.
+        if self._pending_screen:
+            self._drop_blacklisted(list(self._pending_screen.values()),
+                                   self._pending_screen)
         if not new_cands and not self._pending_screen:
             return
 
@@ -1536,6 +1641,12 @@ class AutoFeed:
             "total_rejected_screen": self.total_rejected_screen,
             "total_fed_not_started": self.total_fed_not_started,
             "total_dropped_stale": self.total_dropped_stale,
+            "total_dropped_blacklist": self.total_dropped_blacklist,
+            "total_dropped_recorded": self.total_dropped_recorded,
+            "mcap_floor_frac": self.config.mcap_floor_frac,
+            "setuh_tiers_enabled": self.config.setuh_tiers_enabled,
+            "setuh_soon_min_smart_degen_count": self.config.setuh_soon_min_smart_degen_count,
+            "setuh_migrated_min_smart_degen_count": self.config.setuh_migrated_min_smart_degen_count,
             "screen_reject_tally": dict(self._screen_reject_tally),
             "fed_not_started_tally": dict(self._fed_not_started_tally),
             # Auto-tune block — conditions, effective gates, and provenance

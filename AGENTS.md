@@ -127,8 +127,16 @@ graph TD
   terminal attribution). Candidates that miss the per-tick holder budget stay in
   `_pending_screen` (a rotating trending list must not lose them).
   `tape_integrity.py` holds the iter103 rules and feeds the live post-feed tripwire
-  (60 s × 15 min; stops a session on rug/bot fingerprints; it never deletes the
-  recording). The MCap floor tracks the SOL-anchored graduation mcap
+  (60 s, FULL session lifetime since 2026-11-28 — ZK6900's dev pulled the pool 20 min
+  after a clean-table feed, five minutes after the old window expired; it scores
+  `is_rug` directly so short tapes are covered too). A `rug_pull` kill blacklists the
+  mint AND its creator in `feed_data.db::rug_blacklist` (self-computed — our own tape
+  verdict), and the feed also refuses mints already recorded in the last
+  `dedupe_recent_hours` (6 h), so a restart cannot re-feed a rug or a duplicate tape.
+  Recordings are never auto-deleted. The mcap floor is now RELATIVE as well as
+  absolute (`mcap_floor_frac` 0.15, hot-swappable): effective floor =
+  max($3k, first-observed mcap × frac) — the hardcoded $3k never caught e.g. a
+  $50k→$8k rug (−84%), which is why rugs "didn't get terminated" (2026-11-28). The MCap floor tracks the SOL-anchored graduation mcap
   (`GRAD_MCAP_USD_PER_SOL × SOL × 1.0`; user value is an absolute floor only) — at SOL
   $72 the old static $20k sat 32% below the $29.5k graduation level and fed
   post-graduation bleeders. **GMGN budget (user directive 2026-11-28): holder_flow's

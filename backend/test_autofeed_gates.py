@@ -48,7 +48,7 @@ def _row(**over) -> dict:
         "address": MINT,
         "name": "Test Token", "symbol": "TST",
         "market_cap": 30_000.0, "liquidity": 6_000.0, "holder_count": 60,
-        "smart_degen_count": 1, "swaps": 1_000, "volume": 30_000.0,
+        "smart_degen_count": 150, "swaps": 1_000, "volume": 30_000.0,
         "exchange": "pump_amm", "top_10_holder_rate": 0.3, "rug_ratio": 0.1,
         "bundler_rate": 0.1, "insider_rate": 0.1, "rat_trader_amount_rate": 0.1,
         "entrapment_ratio": 0.1, "bot_degen_rate": 0.2,
@@ -301,7 +301,45 @@ def test_age_band_rejects_too_fresh_and_bounds_old_when_configured():
     assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 86400)) is None
 
 
-def test_already_pumped_token_rejects():
+def test_already_pumped_gate_explicit_only():
+    """2026-11-28: a token being up is a property, not a verdict — the gate
+    is retired by default and still binds when configured."""
     feed = make_feed()
+    assert feed._to_candidate(_row(price_change_percent1h=400.0)) is not None
+    feed = make_feed(max_price_change_1h_pct=150.0)
     assert feed._to_candidate(_row(price_change_percent1h=400.0)) is None
-    assert feed._to_candidate(_row(price_change_percent1h=200.0)) is not None
+    assert feed._to_candidate(_row(price_change_percent1h=40.0)) is not None
+
+
+# ── Setuh tradability tiers (filter pages, 2026-11-28) ──────────────────────
+
+def test_setuh_migrated_tier_gates():
+    """Migrated tier (age >30 min): pro traders >=100, mcap >= $30k."""
+    feed = make_feed()
+    old = dict(open_timestamp=int(time.time()) - 3600,
+               creation_timestamp=int(time.time()) - 3600)
+    assert feed._to_candidate(_row(smart_degen_count=150,
+                                   market_cap=200_000.0, **old)) is not None
+    assert feed._to_candidate(_row(smart_degen_count=99,
+                                   market_cap=200_000.0, **old)) is None
+    assert feed._to_candidate(_row(market_cap=29_000.0, **old)) is None
+    # escape hatch
+    feed.config.setuh_tiers_enabled = False
+    assert feed._to_candidate(_row(smart_degen_count=99,
+                                   market_cap=200_000.0, **old)) is not None
+
+
+def test_setuh_soon_tier_gates():
+    """Soon tier (age <=30 min): pro traders >=20, mcap >= $8.5k
+    (user floor $10k here dominates the tier's $8.5k)."""
+    feed = make_feed()
+    soon = dict(open_timestamp=int(time.time()) - 600,
+                creation_timestamp=int(time.time()) - 600)
+    assert feed._to_candidate(_row(smart_degen_count=25,
+                                   market_cap=25_000.0, **soon)) is not None
+    assert feed._to_candidate(_row(smart_degen_count=19,
+                                   market_cap=25_000.0, **soon)) is None
+    # tier mcap floor: disable the user floor to see the $8.5k bind
+    feed2 = make_feed(min_mcap_usd=8_500.0)
+    assert feed2._to_candidate(_row(market_cap=8_000.0, **soon)) is None
+    assert feed2._to_candidate(_row(market_cap=12_000.0, **soon)) is not None

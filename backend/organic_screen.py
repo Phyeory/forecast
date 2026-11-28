@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, asdict
 from typing import Awaitable, Callable, Optional
 
@@ -70,12 +71,17 @@ class ScreenConfig:
     enforce_score: bool = False
     score_threshold: float = 70.0
 
-    # ── Setuh check 1: holder distribution ────────────────────────────────
-    # Setuh's scan rule is 4%; 4.2/4.3% is measurement noise, so the HARD
-    # limit is 5% while the score still treats >=4% as a full-weight signal.
-    max_top1_pct: float = 0.05            # top non-pool holder <= 5%
-    max_top10_pct: float = 0.30           # top-10 non-pool <= 30%
-    identical_min_holders: int = 3        # >=3 at the same pct ⇒ bundle
+    # ── Setuh's exact thresholds (Day 2: Bundles) ──────────────────────────
+    # "never buy anything where somebody is holding 4%" (top holder, LP
+    # excluded); "four to five percent clusters [are] really not that bad"
+    # vs "multiple different wallets holding 6% clusters" = bad; identical
+    # top-10 holdings (2.5/2.5/2.5) = "stay away immediately"; all top
+    # holders at ~1 SOL = bundle; all funded from the same place = bundle.
+    max_top1_pct: float = 0.04            # top non-pool holder >4% -> avoid
+    max_top10_pct: float = 0.50           # (no Setuh number; safety net)
+    dominant_cluster_supply: float = 0.06  # one cluster >6% of supply = bad
+    max_dev_hold_pct: float = 0.04        # the dev is just a holder: 4% rule
+    identical_min_holders: int = 3        # 2.5/2.5/2.5 = "stay away immediately"
     identical_rel_tol: float = 0.02
 
     # ── Setuh check 2: funding source ─────────────────────────────────────
@@ -90,14 +96,21 @@ class ScreenConfig:
     # ── Setuh check 4 / launch bundle ─────────────────────────────────────
     launch_window_s: float = 60.0
     launch_bundle_min: int = 4
-    launch_bundle_max_supply: float = 0.08
+    launch_bundle_max_supply: float = 0.06
     # ── Fresh wallets ─────────────────────────────────────────────────────
     fresh_min_pct: float = 0.015          # each fresh wallet holds >=1.5%
-    fresh_min_count: int = 4
-    fresh_max_supply: float = 0.08
-    # ── Dev / flagged wallets ─────────────────────────────────────────────
-    max_dev_hold_pct: float = 0.03
-    max_flagged_supply: float = 0.06
+    fresh_min_count: int = 4              # "a fuck ton of leaves" in the top 10
+    fresh_max_supply: float = 0.06
+    # ── Aged-token scaling: on a week-old token the top holders are
+    # legitimately recent wallets and accumulated whales, so the dominance
+    # limits relax further.  Coordination evidence stays score-only at every
+    # age; cluster dominance tightens slightly (aged supply is more settled).
+    aged_token_hours: float = 24.0
+    aged_top1_pct: float = 0.04
+    aged_top10_pct: float = 0.65
+    aged_dominant_cluster_supply: float = 0.06
+    aged_fresh_min_count: int = 6
+    aged_fresh_max_supply: float = 0.20
 
     # ── Data path ─────────────────────────────────────────────────────────
     require_holder_data: bool = False
@@ -106,7 +119,7 @@ class ScreenConfig:
     # availability fallback (they carry the same primitives precomputed).
     allow_gmgn_fallback: bool = True
     holder_limit: int = 100
-    max_fetches_per_tick: int = 1
+    max_fetches_per_tick: int = 3
     fetch_timeout_s: float = 50.0
     # GMGN's per-IP budget banned after ~4 rapid holder calls (2026-11-27
     # probe); one call per tick + a 5 s floor stays inside it.
@@ -221,58 +234,81 @@ def evaluate_holders(
     *,
     creator: str = "",
     cfg: Optional[ScreenConfig] = None,
+    token_age_minutes: Optional[float] = None,
 ) -> tuple[str, list[str], dict, float]:
     """(verdict, reasons, metrics, risk_score 0-100) from canonical holders.
 
-    `holders` must already be normalised (pool rows removed) and sorted or
-    not — the function sorts by pct itself.  Missing/empty data returns
-    `unavailable` (never a silent pass).
+    Policy (user directive 2026-11-28): SOME bundling is fine.  Coordination
+    fingerprints (identical holdings, shared funders, funding bursts, similar
+    SOL balances, launch-window co-buys, fresh-wallet clusters) are EVIDENCE
+    that feeds the risk score — they are not, by themselves, rejections.  A
+    candidate is rejected only when:
+      * a coordination cluster (or the top holders) CONTROLS a dominant share
+        of the supply, or
+      * a single holder is dominant, or
+      * the dev holds dominance-level supply, or
+      * the composite score crosses the (opt-in) enforce threshold.
+    Fake/mechanical volume is the tape tripwire's job (post-feed).
+    `holders` must already be normalised (pool rows removed).
+    Missing/empty data returns `unavailable` (never a silent pass).
     """
     cfg = cfg or ScreenConfig()
+    aged = (token_age_minutes is not None
+            and token_age_minutes > cfg.aged_token_hours * 60.0)
     hs = [h for h in holders if h.get("pct", 0) > 0]
     hs.sort(key=lambda h: -h["pct"])
     top = hs[:10]
     reasons: list[str] = []
-    metrics: dict = {"holders": len(hs), "top10": len(top)}
+    metrics: dict = {"holders": len(hs), "top10": len(top), "aged": aged}
 
     if not hs:
         return "unavailable", ["no_holders"], metrics, 0.0
 
+    max_top1 = cfg.aged_top1_pct if aged else cfg.max_top1_pct
+    max_top10 = cfg.aged_top10_pct if aged else cfg.max_top10_pct
+    fresh_min = cfg.aged_fresh_min_count if aged else cfg.fresh_min_count
+    fresh_supply_cap = cfg.aged_fresh_max_supply if aged else cfg.fresh_max_supply
+    cluster_cap = (cfg.aged_dominant_cluster_supply if aged
+                   else cfg.dominant_cluster_supply)
     top1 = top[0]["pct"]
     top10_sum = sum(h["pct"] for h in top)
     metrics["top1_pct"] = round(top1, 6)
     metrics["top10_pct"] = round(top10_sum, 6)
-    if top1 > cfg.max_top1_pct:
-        reasons.append(f"top1_{top1*100:.1f}pct")
-    if top10_sum > cfg.max_top10_pct:
+    if top1 > max_top1:
+        reasons.append(f"top1_{top1*100:.1f}pct")     # Setuh: >4% = avoid
+    if top10_sum > max_top10:
         reasons.append(f"top10_{top10_sum*100:.1f}pct")
 
-    # ── identical holdings (Setuh: 2.5/2.5/2.5/2.5) ───────────────────────
+    # ── coordination fingerprints (evidence, not rejections) ──────────────
+    # identical holdings (Setuh: 2.5/2.5/2.5/2.5)
     pcts = [h["pct"] for h in top]
-    clusters = [c for c in _cluster_by(pcts, cfg.identical_rel_tol) if len(c) >= 2]
-    identical_max = max((len(c) for c in clusters), default=0)
+    ident_clusters = [c for c in _cluster_by(pcts, cfg.identical_rel_tol)
+                      if len(c) >= cfg.identical_min_holders]
+    identical_max = max((len(c) for c in ident_clusters), default=0)
+    identical_supply = max((sum(top[i]["pct"] for i in c)
+                            for c in ident_clusters), default=0.0)
     metrics["identical_cluster"] = identical_max
+    metrics["identical_supply"] = round(identical_supply, 6)
     if identical_max >= cfg.identical_min_holders:
         reasons.append(f"identical_holdings_x{identical_max}")
 
-    # ── SOL-balance similarity (Setuh: 1 SOL / 1 SOL / 1 SOL) ─────────────
+    # SOL-balance similarity (Setuh: 1 SOL / 1 SOL / 1 SOL)
     with_sol = [h for h in top if h["sol"] > 0]
     bal_max, bal_supply = 0, 0.0
     if len(with_sol) >= cfg.balance_cluster_min:
         sols = [h["sol"] for h in with_sol]
-        bal_clusters = [c for c in _cluster_by(sols, cfg.balance_rel_tol) if len(c) >= 2]
-        for c in bal_clusters:
-            if len(c) >= cfg.balance_cluster_min and min(sols[i] for i in c) <= cfg.balance_max_sol:
+        for c in (c for c in _cluster_by(sols, cfg.balance_rel_tol)
+                  if len(c) >= cfg.balance_cluster_min):
+            if min(sols[i] for i in c) <= cfg.balance_max_sol:
                 supply = sum(with_sol[i]["pct"] for i in c)
-                if supply > bal_supply:
-                    bal_supply = supply
+                bal_supply = max(bal_supply, supply)
                 bal_max = max(bal_max, len(c))
     metrics["similar_balance_cluster"] = bal_max
     metrics["similar_balance_supply"] = round(bal_supply, 6)
     if bal_max >= cfg.balance_cluster_min and bal_supply > 0.02:
         reasons.append(f"similar_sol_balances_x{bal_max}_{bal_supply*100:.1f}pct")
 
-    # ── funding-source clusters (Setuh: all funded from the same place) ───
+    # funding-source clusters (Setuh: all funded from the same place)
     by_funder: dict[str, list[dict]] = {}
     for h in top:
         if not h.get("funder"):
@@ -286,28 +322,24 @@ def evaluate_holders(
         if len(group) < 2:
             continue          # a single wallet is not a funding CLUSTER
         supply = sum(g["pct"] for g in group)
-        if len(group) > funder_max:
-            funder_max = len(group)
+        funder_max = max(funder_max, len(group))
         funder_supply = max(funder_supply, supply)
-        if len(group) >= cfg.funder_cluster_min and supply > cfg.funder_cluster_max_supply:
-            reasons.append(f"shared_funder_x{len(group)}_{supply*100:.1f}pct")
-            break
     metrics["funder_cluster_max"] = funder_max
     metrics["funder_cluster_supply"] = round(funder_supply, 6)
+    if funder_max >= cfg.funder_cluster_min             and funder_supply > cfg.funder_cluster_max_supply:
+        reasons.append(f"shared_funder_x{funder_max}_{funder_supply*100:.1f}pct")
 
     # funding burst: several wallets funded inside one short window
     ts = sorted(h["funded_at"] for h in top if h["funded_at"] > 0)
-    burst_max = 0
-    j = 0
+    burst_max, j = 0, 0
     for i in range(len(ts)):
         while ts[i] - ts[j] > cfg.funding_burst_window_s:
             j += 1
         burst_max = max(burst_max, i - j + 1)
-    metrics["funding_burst"] = burst_max
-    if burst_max >= cfg.funding_burst_min:
-        reasons.append(f"funding_burst_x{burst_max}")
+    metrics["funding_burst"] = burst_max          # evidence-only: Setuh's
+    # funded-by reject requires the SAME SOURCE (+ time), not time alone
 
-    # ── launch-window co-buys (same-second/same-slot buys) ────────────────
+    # launch-window co-buys (same-second/same-slot buys)
     starts = sorted(h["start_holding_at"] for h in top if h["start_holding_at"] > 0)
     launch_supply, launch_max = 0.0, 0
     if starts:
@@ -319,56 +351,72 @@ def evaluate_holders(
         launch_supply = sum(h["pct"] for h in window)
     metrics["launch_window_holders"] = launch_max
     metrics["launch_window_supply"] = round(launch_supply, 6)
-    if launch_max >= cfg.launch_bundle_min and launch_supply > cfg.launch_bundle_max_supply:
+    if launch_max >= cfg.launch_bundle_min \
+            and launch_supply > cfg.launch_bundle_max_supply:
         reasons.append(f"launch_bundle_x{launch_max}_{launch_supply*100:.1f}pct")
 
-    # ── fresh wallets (Setuh: "leaves" in the top 10) ─────────────────────
+    # fresh wallets (Setuh: "leaves" in the top 10)
     fresh = [h for h in top
              if (h["is_new"] or "fresh_wallet" in h["tags"])
              and h["pct"] >= cfg.fresh_min_pct]
     fresh_supply = sum(h["pct"] for h in fresh)
     metrics["fresh_wallets"] = len(fresh)
     metrics["fresh_supply"] = round(fresh_supply, 6)
-    if len(fresh) >= cfg.fresh_min_count:
+    if len(fresh) >= fresh_min:
         reasons.append(f"fresh_wallets_x{len(fresh)}")
-    if fresh_supply > cfg.fresh_max_supply:
+    if fresh_supply > fresh_supply_cap:
         reasons.append(f"fresh_supply_{fresh_supply*100:.1f}pct")
 
-    # ── dev holding ───────────────────────────────────────────────────────
+    # dev holding
     dev_pct = max((h["pct"] for h in hs if h["is_creator"]), default=0.0)
     if not dev_pct and creator:
         dev_pct = max((h["pct"] for h in hs if h["owner"] == creator), default=0.0)
     metrics["dev_pct"] = round(dev_pct, 6)
+
+    # ── Setuh cluster cap: any ONE coordination cluster >6% of supply ──────
+    # ("multiple different wallets holding 6% clusters ... going to build up")
+    clusters: list[tuple[str, float]] = []
+    if identical_max >= cfg.identical_min_holders:
+        clusters.append(("identical", identical_supply))
+    if bal_max >= cfg.balance_cluster_min:
+        clusters.append(("balances", bal_supply))
+    if funder_max >= cfg.funder_cluster_min:
+        clusters.append(("funder", funder_supply))
+    if launch_max >= cfg.launch_bundle_min:
+        clusters.append(("launch", launch_supply))
+    if len(fresh) >= fresh_min:
+        clusters.append(("fresh", fresh_supply))
+    dom_kind, dom_supply = max(clusters, key=lambda t: t[1], default=("", 0.0))
+    metrics["dominant_cluster"] = dom_kind
+    metrics["dominant_cluster_supply"] = round(dom_supply, 6)
+    if dom_supply > cluster_cap:
+        reasons.append(
+            f"bundle_cluster_{dom_kind}_{dom_supply*100:.1f}pct")
+
+    # dev dominance (Setuh: a dev can only naturally buy 3-4%)
     if dev_pct > cfg.max_dev_hold_pct:
         reasons.append(f"dev_hold_{dev_pct*100:.1f}pct")
 
-    # ── flagged wallets (bundler / sniper / rat_trader tags) ──────────────
-    flagged = [h for h in top if any(t in HARD_FLAG_TAGS for t in h["tags"])]
-    flagged_supply = sum(h["pct"] for h in flagged)
-    metrics["flagged_wallets"] = len(flagged)
-    metrics["flagged_supply"] = round(flagged_supply, 6)
-    if flagged_supply > cfg.max_flagged_supply:
-        reasons.append(f"flagged_supply_{flagged_supply*100:.1f}pct")
-
-    # ── composite risk score (0 = clean, 100 = bundle) ────────────────────
+    # ── composite risk score (0 = clean, 100 = controlled) ────────────────
     def ratio(v, limit):
         return min(1.0, v / limit) if limit > 0 else 0.0
-    # Only MULTI-wallet groups count toward the score: a single 3.5% holder is
-    # already captured by top1/top10, not by "cluster supply".
     score_funder = funder_supply if funder_max >= 2 else 0.0
     score_launch = launch_supply if launch_max >= 2 else 0.0
     score = 100.0 * (
-        0.20 * ratio(top1, cfg.max_top1_pct)
-        + 0.15 * ratio(top10_sum, cfg.max_top10_pct)
-        + 0.25 * ratio(score_funder, cfg.funder_cluster_max_supply)
-        + 0.15 * ratio(fresh_supply, cfg.fresh_max_supply)
+        0.20 * ratio(top1, max_top1)
+        + 0.15 * ratio(top10_sum, max_top10)
+        + 0.25 * ratio(max(dom_supply, score_funder), cluster_cap)
+        + 0.15 * ratio(fresh_supply, fresh_supply_cap)
         + 0.15 * ratio(score_launch, cfg.launch_bundle_max_supply)
-        + 0.10 * ratio(flagged_supply, cfg.max_flagged_supply)
+        + 0.10 * ratio(identical_supply, cluster_cap)
     )
-    if identical_max >= cfg.identical_min_holders:
-        score = min(100.0, score + 10.0)
     if bal_max >= cfg.balance_cluster_min:
         score = min(100.0, score + 10.0)
+    if burst_max >= cfg.funding_burst_min:
+        score = min(100.0, score + 5.0)
+    metrics["fresh_min"] = fresh_min
+    metrics["fresh_supply_cap"] = fresh_supply_cap
+    metrics["cluster_cap"] = cluster_cap
     metrics["risk_score"] = round(score, 1)
 
     hard = bool(reasons)
@@ -537,28 +585,34 @@ async def augment_rows_from_chain(rows: list[dict], *, call=None,
 
     Wipes GMGN's own indications first (is_new / tags / funding) and replaces
     them with chain-derived values:
-      start_holding_at  — the holder's token-account oldest signature
-      is_new            — wallet birth < 7 days with full signature history
-      funder/funded_at  — getTransaction on the wallet's oldest signature
-    Failures degrade silently (fields stay cleared; the affected check simply
-    does not fire for that holder).
+      start_holding_at  - the holder's token-account oldest signature
+      is_new            - wallet birth < 7 days with full signature history
+      funder/funded_at  - getTransaction on the wallet's oldest signature
+    Holders are processed CONCURRENTLY (bounded) - the sequential version
+    cost 30-60 s per candidate on throttled public RPCs and became the feed's
+    throughput bottleneck (2026-11-28).  Failures degrade silently.
     """
     if call is None:
         call = _default_rpc_call()
-    try:
-        import aiohttp
-        timeout = aiohttp.ClientTimeout(total=30)
-        async with aiohttp.ClientSession(timeout=timeout) as s:
-            now = time.time()
-            for r in rows[:top_n]:
-                # No GMGN indication may survive into the verdict.
-                r["tags"] = []
-                r["is_new"] = False
-                r["funder"] = ""
-                r["funder_name"] = ""
-                r["funded_at"] = 0.0
-                r["start_holding_at"] = 0.0
-                try:
+    targets = rows[:top_n]
+    for r in targets:
+        # No GMGN indication may survive into the verdict.
+        r["tags"] = []
+        r["is_new"] = False
+        r["funder"] = ""
+        r["funder_name"] = ""
+        r["funded_at"] = 0.0
+        r["start_holding_at"] = 0.0
+    if not targets:
+        return rows
+
+    sem = asyncio.Semaphore(4)
+    now = time.time()
+
+    async def one(r: dict) -> None:
+        try:
+            async with sem:
+                async with _augment_session() as s:
                     ta = r.get("token_account")
                     if ta:
                         hist = await call(s, "getSignaturesForAddress",
@@ -580,11 +634,19 @@ async def augment_rows_from_chain(rows: list[dict], *, call=None,
                             if tx:
                                 r["funded_at"] = float(tx.get("blockTime") or 0)
                                 r["funder"] = _first_funder(tx, r["owner"]) or ""
-                except Exception:
-                    continue
-    except Exception as e:
-        logger.debug(f"[OrganicScreen] chain augment failed: {e}")
+        except Exception:
+            return
+
+    await asyncio.gather(*(one(r) for r in targets))
     return rows
+
+
+@asynccontextmanager
+async def _augment_session():
+    import aiohttp
+    async with aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=15)) as s:
+        yield s
 
 
 def _first_funder(tx: dict, owner: str) -> str:
@@ -629,15 +691,22 @@ class OrganicScreen:
         self.verdict_tally: dict[str, int] = {}
         self.reason_tally: dict[str, int] = {}
         self.source_tally: dict[str, int] = {}
+        # Circuit breaker: the chain head (getTokenLargestAccounts) is
+        # paywalled on every free public RPC; after repeated failures skip it
+        # for a cooldown instead of paying ~8-10 s of doomed retries per
+        # candidate.  GMGN raw holder rows + chain augment still run.
+        self._chain_fail_streak: int = 0
+        self._chain_skip_until: float = 0.0
 
     # -- public ------------------------------------------------------------
     async def screen(self, mint: str, creator: str = "",
-                     force_refresh: bool = False) -> ScreenVerdict:
+                     force_refresh: bool = False,
+                     token_age_minutes: Optional[float] = None) -> ScreenVerdict:
         cfg = self.cfg
         if not cfg.enabled:
             return ScreenVerdict(mint=mint, verdict="pass", source="disabled")
 
-        params = self._cache_params()
+        params = self._cache_params(token_age_minutes=token_age_minutes)
         cached = (None if force_refresh
                   else feed_store.load_profile(mint, params=params))
         if cached is not None:
@@ -651,7 +720,8 @@ class OrganicScreen:
         # indicators in the filter; Setuh's checks are computed from chain
         # primitives we fetch ourselves).  One mint at a time; never blocks
         # the feed beyond the fetch timeout.
-        if self._rpc_reader is not None:
+        chain_allowed = time.time() >= self._chain_skip_until
+        if self._rpc_reader is not None and chain_allowed:
             try:
                 holders = await asyncio.wait_for(
                     self._rpc_reader(mint, creator),
@@ -659,9 +729,19 @@ class OrganicScreen:
                 if holders:
                     source = "chain"
                     self.rpc_fetches += 1
+                    self._chain_fail_streak = 0
+                else:
+                    self._chain_fail_streak += 1
             except Exception as e:
                 self.last_error = f"chain holders: {type(e).__name__}: {e}"
                 logger.debug(f"[OrganicScreen] {self.last_error}")
+                self._chain_fail_streak += 1
+            if not holders and self._chain_fail_streak >= 3:
+                self._chain_skip_until = time.time() + 600.0
+                logger.info(
+                    "[OrganicScreen] chain holder reads failing "
+                    f"(streak {self._chain_fail_streak}) - skipping the chain "
+                    "head for 10 min (GMGN rows + chain augment continue)")
         # FALLBACK: GMGN holder rows only when our chain read failed AND the
         # fallback is allowed.  GMGN's precomputed tags/is_new/funding are
         # accepted here but never required.
@@ -683,14 +763,15 @@ class OrganicScreen:
                 source="none"))
 
         verdict, reasons, metrics, score = evaluate_holders(
-            holders, creator=creator, cfg=cfg)
+            holders, creator=creator, cfg=cfg,
+            token_age_minutes=token_age_minutes)
         v = ScreenVerdict(mint=mint, verdict=verdict, risk_score=score,
                           reasons=reasons, metrics=metrics, source=source,
                           payload={"holders": holders[:20]},
                           hard_reject=bool(reasons))
         return self._record(mint, v)
 
-    def _cache_params(self) -> dict:
+    def _cache_params(self, token_age_minutes: Optional[float] = None) -> dict:
         """Threshold set that determines the verdict (cache key).
 
         Keep this to values that actually change hard-rule outcomes; data-path
@@ -700,6 +781,9 @@ class OrganicScreen:
         return {
             "max_top1_pct": c.max_top1_pct,
             "max_top10_pct": c.max_top10_pct,
+            "dominant_cluster_supply": c.dominant_cluster_supply,
+            "aged_dominant_cluster_supply": c.aged_dominant_cluster_supply,
+            "max_dev_hold_pct": c.max_dev_hold_pct,
             "identical_min_holders": c.identical_min_holders,
             "identical_rel_tol": c.identical_rel_tol,
             "funder_cluster_min": c.funder_cluster_min,
@@ -716,10 +800,11 @@ class OrganicScreen:
             "fresh_min_count": c.fresh_min_count,
             "fresh_max_supply": c.fresh_max_supply,
             "max_dev_hold_pct": c.max_dev_hold_pct,
-            "max_flagged_supply": c.max_flagged_supply,
             "enforce_hard": c.enforce_hard,
             "enforce_score": c.enforce_score,
             "score_threshold": c.score_threshold,
+            "aged": bool(token_age_minutes is not None
+                         and token_age_minutes > c.aged_token_hours * 60.0),
         }
 
     def _verdict_from_profile(self, p: dict) -> ScreenVerdict:

@@ -83,3 +83,19 @@ def test_activity_padding_kill():
     reasons = ti.classify(ti.features_from_dicts(out))
     assert "activity_padding" in reasons
     assert "activity_padding" in ti.LIVE_KILL_REASONS
+
+
+# ── relative mcap rug floor (2026-11-28) ────────────────────────────────────
+
+def test_effective_mcap_floor_scales_with_reference():
+    from live_trader import effective_mcap_floor
+    # $50k token rugging to $8k: absolute $3k floor never fires, relative does
+    assert effective_mcap_floor(50_000.0, 8_000.0, 3_000.0, 0.15) == 7_500.0
+    # organic -60% drawdown survives a 15% floor
+    assert effective_mcap_floor(50_000.0, 20_000.0, 3_000.0, 0.15) == 7_500.0
+    # absolute floor wins when the token is small
+    assert effective_mcap_floor(10_000.0, 2_500.0, 3_000.0, 0.15) == 3_000.0
+    # disabled frac keeps the legacy behaviour
+    assert effective_mcap_floor(50_000.0, 8_000.0, 3_000.0, 0.0) == 3_000.0
+    # no reference yet (first tick) -> absolute only
+    assert effective_mcap_floor(0.0, 2_000.0, 3_000.0, 0.15) == 3_000.0

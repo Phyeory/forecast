@@ -33,7 +33,7 @@ def _row(**over) -> dict:
         "address": MINT,
         "name": "Test Token", "symbol": "TST",
         "market_cap": 200_000.0, "liquidity": 6_000.0, "holder_count": 60,
-        "smart_degen_count": 1, "swaps": 1_000, "volume": 30_000.0,
+        "smart_degen_count": 150, "swaps": 1_000, "volume": 30_000.0,
         "exchange": "pump_amm", "top_10_holder_rate": 0.2, "rug_ratio": 0.05,
         "bundler_rate": 0.05, "insider_rate": 0.1, "rat_trader_amount_rate": 0.1,
         "entrapment_ratio": 0.1, "bot_degen_rate": 0.2,
@@ -179,3 +179,68 @@ def test_unscreened_candidate_survives_trending_rotation(monkeypatch):
     asyncio.run(feed._process_rows([]))
     assert calls == ["A", "B"] and forwarded == ["A", "B"]
     assert feed._pending_screen == {}
+
+
+def test_rug_blacklist_blocks_mint_and_creator(monkeypatch, tmp_path):
+    """A tripwire ruggled mint — and that creator's next launch — never gets
+    fed again.  Fully self-computed: the source is OUR tape verdict."""
+    import feed_store
+
+    monkeypatch.setattr(feed_store, "FEED_DB", tmp_path / "feed.db")
+    feed_store.init_feed_db()
+    feed_store.blacklist_add("mint", "Mint" + "r" * 32, mint="Mint" + "r" * 32,
+                             reason="rug_pull")
+    feed_store.blacklist_add("creator", "Creator" + "c" * 30,
+                             mint="Mint" + "r" * 32, reason="rug_pull")
+
+    feed = _make_feed(monkeypatch, dedupe_recent_hours=0)
+    fed: list[str] = []
+
+    async def forward(c):
+        fed.append(c.mint)
+        return True
+
+    feed._forward_fn = forward
+    rows = [
+        _row(address="Mint" + "r" * 32, symbol="RUGGED", creator="Creator" + "c" * 30),
+        _row(address="Mint" + "n" * 32, symbol="NEWDEV",
+             creator="Creator" + "c" * 30),          # same dev, new launch
+        _row(address="Mint" + "g" * 32, symbol="CLEAN", creator="Creator" + "o" * 30),
+    ]
+    asyncio.run(feed._process_rows(rows))
+    assert fed == ["Mint" + "g" * 32]
+    assert feed.total_dropped_blacklist == 2
+
+
+def test_recently_recorded_mint_not_refeed(monkeypatch, tmp_path):
+    """Restart clears _seen; the recordings-DB dedupe must prevent a re-feed."""
+    import data_store
+    import feed_store
+
+    monkeypatch.setattr(feed_store, "FEED_DB", tmp_path / "feed.db")
+    feed_store.init_feed_db()
+    monkeypatch.setattr(data_store, "recordings_db_path",
+                        lambda name=None: tmp_path / "rec.db")
+    import sqlite3
+    conn = sqlite3.connect(tmp_path / "rec.db")
+    conn.execute("CREATE TABLE recordings (id INTEGER PRIMARY KEY, mint TEXT, "
+                 "started_at REAL)")
+    conn.execute("INSERT INTO recordings (mint, started_at) VALUES (?, ?)",
+                 ("Mint" + "d" * 32, __import__("time").time() - 60))
+    conn.commit()
+    conn.close()
+
+    feed = _make_feed(monkeypatch)                 # dedupe_recent_hours=6 default
+    fed: list[str] = []
+
+    async def forward(c):
+        fed.append(c.mint)
+        return True
+
+    feed._forward_fn = forward
+    asyncio.run(feed._process_rows([
+        _row(address="Mint" + "d" * 32, symbol="DUPE"),
+        _row(address="Mint" + "e" * 32, symbol="FRESH"),
+    ]))
+    assert fed == ["Mint" + "e" * 32]
+    assert feed.total_dropped_recorded == 1

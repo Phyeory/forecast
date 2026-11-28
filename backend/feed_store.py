@@ -122,6 +122,15 @@ def init_feed_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_organic_profiles_fetched
                 ON organic_profiles(fetched_at);
 
+            CREATE TABLE IF NOT EXISTS rug_blacklist (
+                kind         TEXT NOT NULL,          -- 'creator' | 'mint'
+                key          TEXT NOT NULL,
+                mint         TEXT DEFAULT '',
+                ts           REAL NOT NULL,
+                reason       TEXT DEFAULT '',
+                PRIMARY KEY (kind, key)
+            );
+
             CREATE TABLE IF NOT EXISTS feed_calibration_audit (
                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
                 ts           REAL NOT NULL,
@@ -232,6 +241,36 @@ def load_profile(mint: str, ttl_s: float = PROFILE_TTL_S,
     except Exception as e:
         logger.debug(f"[FeedStore] load_profile failed: {e}")
         return None
+
+
+def blacklist_add(kind: str, key: str, *, mint: str = "",
+                  reason: str = "") -> None:
+    """Persist a rug verdict (creator or mint) so the feed never re-feeds it.
+
+    Fully self-computed: the source of truth is OUR OWN tape verdict
+    (tape_integrity rug_pull), never a third-party score."""
+    try:
+        with _get_conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO rug_blacklist (kind, key, mint, ts, reason)"
+                " VALUES (?,?,?,?,?)",
+                (kind, key, mint, time.time(), reason),
+            )
+    except Exception as e:
+        logger.warning(f"[FeedStore] blacklist_add failed: {e}")
+
+
+def blacklist_all() -> dict[str, set[str]]:
+    """{'creator': {...}, 'mint': {...}} — loaded once per feed tick."""
+    out: dict[str, set[str]] = {"creator": set(), "mint": set()}
+    try:
+        with _get_read_conn() as conn:
+            for row in conn.execute("SELECT kind, key FROM rug_blacklist"):
+                if row["kind"] in out:
+                    out[row["kind"]].add(row["key"])
+    except Exception as e:
+        logger.debug(f"[FeedStore] blacklist_all failed: {e}")
+    return out
 
 
 def record_outcome(
