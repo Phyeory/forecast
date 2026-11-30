@@ -475,8 +475,8 @@
               <div class="form-group">
                 <label class="form-label">Trending Interval</label>
                 <select id="af-interval" class="form-select">
-                  <option value="1m" selected>1m</option>
-                  <option value="5m">5m</option>
+                  <option value="1m">1m</option>
+                  <option value="5m" selected>5m</option>
                   <option value="1h">1h</option>
                   <option value="6h">6h</option>
                   <option value="24h">24h</option>
@@ -504,12 +504,14 @@
                 <input id="af-min-smart" type="number" class="form-input" value="0" step="1" min="0" />
               </div>
               <div class="form-group">
-                <label class="form-label">Min Volume ($) — motion</label>
-                <input id="af-min-volume" type="number" class="form-input" value="5000" step="1000" min="0" />
+                <label class="form-label">Min Volume ($) — motion over the trending interval</label>
+                <input id="af-min-volume" type="number" class="form-input" value="1000" step="100" min="0"
+                  title="5-minute USD volume. 1h-era value was 25k; the 5m equivalent is ~2k, 1k is the measured dead/alive boundary." />
               </div>
               <div class="form-group">
-                <label class="form-label">Min Swaps — motion</label>
-                <input id="af-min-swaps" type="number" class="form-input" value="100" step="5" min="0" />
+                <label class="form-label">Min Swaps — motion over the trending interval</label>
+                <input id="af-min-swaps" type="number" class="form-input" value="75" step="5" min="0"
+                  title="5-minute swap count. Measured dead tapes: p90 ≈ 38/5m; alive: p50 ≈ 92/5m." />
               </div>
               <div class="form-group">
                 <label class="form-label">Rank By</label>
@@ -571,8 +573,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Candidate TTL (s)</label>
-                <input id="af-feed-ttl" type="number" class="form-input" value="900" step="30" min="0"
-                  title="A candidate that cannot start within this window is dropped (the pump it was selected for is over)." />
+                <input id="af-feed-ttl" type="number" class="form-input" value="300" step="30" min="0"
+                  title="A candidate that cannot start within this window is dropped (the pump it was selected for is over). 300s = one 5m discovery window." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Migration Age (min)</label>

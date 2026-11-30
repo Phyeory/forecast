@@ -143,9 +143,9 @@ AUTO_TUNE_MAX_CONDITION_AGE  = 6 * 3600.0   # older conditions → user-only gat
 AUTO_TUNE_MOMENTUM_WEIGHT    = 0.3
 AUTO_TUNE_RATIO_MIN          = 0.5
 AUTO_TUNE_RATIO_MAX          = 1.5
-AUTO_TUNE_VOL_FLOOR_USD      = 2_000.0
+AUTO_TUNE_VOL_FLOOR_USD      = 800.0
 AUTO_TUNE_VOL_CAP_USD        = 200_000.0
-AUTO_TUNE_SWAPS_FLOOR        = 30
+AUTO_TUNE_SWAPS_FLOOR        = 70
 AUTO_TUNE_SWAPS_CAP          = 5_000
 AUTO_TUNE_LIQ_FLOOR_USD      = 1_000.0
 AUTO_TUNE_LIQ_CAP_USD        = 100_000.0
@@ -173,9 +173,20 @@ DEFAULT_MIN_HOLDERS               = 20             # enough wallets for distribu
 DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate retired 2026-11-28)
 # OP: "lots of motion - trending coins" — require minimum USD volume over the
 # trending interval to ensure a token is actively traded (not idle rope).
-DEFAULT_MIN_VOLUME_USD            = 5_000.0
+# 2026-11-30 (dead-feed fix): the interval moved 1h → 5m, so these gates are
+# 5-MINUTE sums.  Calibration on the 2026-11-29..30 feed population (49 fed
+# recordings, dead = <100 candles, alive = >=100):
+#   dead  swaps/1h p50=87  p90=458   volume/1h p50=$3.1k  p90=$9.5k
+#   alive swaps/1h p50=1107 p10=115  volume/1h p50=$38.2k p10=$4.4k
+# ⇒ dead p90 ≈ 38 swaps / $0.8k per 5m; alive p50 ≈ 92 swaps / $3.2k per 5m.
+# Live confirmation 2026-11-30 evening (13 sessions on the 5m feed): every
+# tape fed at >=100 swaps/5m survived; the 42-65/5m band was ~50% dead, so
+# the gate sits at the original-DB era's activity rate (900 swaps/h ≈
+# 15/min ≈ 75/5m).  The 1h-era gate (100 swaps/h ≈ 1.7/min) was ~9x looser
+# than the original era and admitted corpses.
+DEFAULT_MIN_VOLUME_USD            = 1_000.0
 # Trending activity gate — require minimum swaps in the interval for real motion.
-DEFAULT_MIN_SWAPS                 = 100
+DEFAULT_MIN_SWAPS                 = 75
 DEFAULT_ORDER_BY                  = "volume"     # rank by motion (highest traded volume first)
 # GMGN manipulation-INDICATOR defaults are RETIRED (user directive
 # 2026-11-28): the organic screen computes holder forensics from the chain
@@ -219,7 +230,14 @@ DEFAULT_MIGRATION_EXCHANGES         = "pump_amm,meteora_dlmm,meteora_damm_v2,met
 # graduated/migrated (since we require motion + smart-money which only appear
 # post-graduation on the open market).
 DEFAULT_PLATFORMS                 = "Pump.fun"
-DEFAULT_INTERVAL                  = "1h"
+# 2026-11-30 (dead-feed fix): 1h → 5m.  The 1h window kept nominating tokens
+# whose pump was up to an hour old (fed population 2026-11-29/30: median age
+# 157h, 0/50 younger than 1h); their order flow was already dead (median
+# 3 swaps/min), and 57% of sessions died on [NO-MOTION STOP].  The 5m window
+# is the freshest GMGN interval that still has enough depth for the motion
+# gates; it also rotates much faster, which raises unique-candidate supply
+# (the quantity the feed was missing) instead of lowering it.
+DEFAULT_INTERVAL                  = "5m"
 # Concurrency budget (2026-11-27).  This is the number of CONCURRENT sessions,
 # not the per-tick burst.  The Nov-24 calibration storm was 19 PARALLEL chain
 # walks; that is now impossible (`_CALIBRATION_CONCURRENCY=1` serializes every
@@ -235,7 +253,9 @@ DEFAULT_MAX_CONCURRENT_FEED         = 20
 DEFAULT_MAX_FEEDS_PER_TICK          = 4
 # A candidate that cannot be started within this window is stale (the pump it
 # was selected for is over).  Dropped and released, never silently burned.
-DEFAULT_FEED_CANDIDATE_TTL_SECONDS  = 900.0
+# 2026-11-30: tightened 900 → 300 alongside the 5m discovery window — a
+# candidate older than one 5m window may already be dead when it spawns.
+DEFAULT_FEED_CANDIDATE_TTL_SECONDS  = 300.0
 DEFAULT_COOLDOWN_AFTER_FEED_MINUTES = 1.0
 DEFAULT_EXCLUDE_MINTS              = ""   # comma-separated manual exclusion
 
