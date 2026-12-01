@@ -190,13 +190,35 @@ class _EndpointPool:
     throttled leg.
     """
 
-    def __init__(self, endpoints: list[str], min_interval: float = 0.08):
+    def __init__(self, endpoints: list[str], min_interval: float = 0.05):
         self.endpoints = list(endpoints)
+        # 0.05 s ⇒ a hard ceiling of 20 starts/s (the measured sustainable
+        # public-RPC getTransaction rate).  Slots are RESERVED under a lock
+        # in acquire(): the old next()+mark() pattern let the 4 concurrent
+        # fetchers read the same `_last` and fire as a 4-request burst.
         self.min_interval = min_interval
         self._idx = 0
         self._last: dict[str, float] = {}
         self._fails: dict[str, int] = {}
         self._cooldown: dict[str, float] = {}
+        self._reserve_lock: Optional[asyncio.Lock] = None
+
+    def _lock(self) -> asyncio.Lock:
+        if self._reserve_lock is None:
+            self._reserve_lock = asyncio.Lock()
+        return self._reserve_lock
+
+    async def acquire(self) -> tuple[str, float]:
+        """Reserve the next request slot (concurrency-safe rate spacing).
+
+        Returns (endpoint, wait_seconds).  ``_last`` is advanced to the
+        reserved slot, so N concurrent callers get slots min_interval apart
+        instead of all reading the same pre-burst timestamp.
+        """
+        async with self._lock():
+            ep, wait = self.next()
+            self._last[ep] = time.time() + wait
+            return ep, wait
 
     def next(self):
         now = time.time()
@@ -257,14 +279,13 @@ async def _rpc_call(session: aiohttp.ClientSession, pool: _EndpointPool,
     payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     attempts = max(1, len(pool.endpoints))
     for _ in range(attempts):
-        ep, wait = pool.next()
+        ep, wait = await pool.acquire()
         if wait > 0:
             await asyncio.sleep(wait)
         try:
             async with session.post(
                     ep, json=payload,
                     timeout=aiohttp.ClientTimeout(total=_TX_TIMEOUT)) as r:
-                pool.mark(ep)
                 if r.status == 429:
                     pool.mark_failure(ep)
                     await asyncio.sleep(0.2)
@@ -277,7 +298,6 @@ async def _rpc_call(session: aiohttp.ClientSession, pool: _EndpointPool,
                 pool.mark_success(ep)
                 return data.get("result")
         except Exception:
-            pool.mark(ep)
             pool.mark_failure(ep)
             continue
     return _RPC_FAILED

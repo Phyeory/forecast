@@ -1367,6 +1367,12 @@ class AutoFeed:
         """
         cf = self.config
         sustained = await self._fetch_candidates()
+        empty = {"sustained": len(sustained), "live": 0,
+                 "not_live_5m": 0, "spike_rejected": 0, "selected": 0}
+        if not sustained:
+            # Rate-limit friendly: no sustained names means no liveness
+            # intersection is possible — do NOT spend a second GMGN call.
+            return [], empty
         live = await self._fetch_candidates(
             interval="5m",
             min_volume=float(cf.live_min_volume_usd),
@@ -1374,7 +1380,7 @@ class AutoFeed:
         )
         funnel = {"sustained": len(sustained), "live": len(live),
                   "not_live_5m": 0, "spike_rejected": 0, "selected": 0}
-        if not sustained or not live:
+        if not live:
             # Fail-closed: without the liveness window we cannot certify the
             # sustained names are still trading.  Skip the tick.
             return [], funnel

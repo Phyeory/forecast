@@ -297,6 +297,45 @@ class TestMintHistoryLayer:
         # with started_at before any recording → empty (no lookahead anywhere)
         assert calibrate_from_mint_history("MintX", 0.0, db_path=db) == {}
 
+    def test_chain_rows_at_or_after_cutoff_are_causal(self, tmp_path):
+        """The chain-fetch union must use ONLY candles strictly before the
+        calibration cutoff (session start / first recording candle)."""
+        from session_calibrator import calibrate_from_mint_history
+        import sqlite3 as _s
+        db = str(tmp_path / "chain.db")
+        conn = _s.connect(db)
+        conn.execute("CREATE TABLE recordings (id INTEGER PRIMARY KEY, mint TEXT, status TEXT, started_at REAL)")
+        conn.execute("""CREATE TABLE candles (recording_id INTEGER, time INTEGER, open REAL, high REAL,
+                       low REAL, close REAL, volume REAL, buy_volume REAL,
+                       sell_volume REAL, pool_sol REAL)""")
+        conn.execute("""CREATE TABLE mint_history_candles (mint TEXT, time INTEGER, open REAL, high REAL,
+                       low REAL, close REAL, volume REAL, buy_volume REAL, sell_volume REAL,
+                       pool_sol REAL, source TEXT DEFAULT 'chain', fetched_at INTEGER,
+                       PRIMARY KEY (mint, time, source))""")
+        cutoff = 1_000_000
+        rng = np.random.default_rng(12)
+        px = 1.0
+        for i in range(300):                     # times cutoff-300 .. cutoff-1
+            px *= float(np.exp(rng.normal(0, 0.02)))
+            conn.execute("INSERT INTO mint_history_candles VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         ("MintC", cutoff - 300 + i, px, px * 1.01, px * 0.99, px,
+                          2.0, 1.0, 1.0, 10.0, "chain", 0))
+        conn.commit()
+        before = calibrate_from_mint_history("MintC", cutoff, db_path=db)
+        assert before, "pre-cutoff chain rows must calibrate (union path)"
+
+        # A candle exactly AT the cutoff and a violently different future
+        # tape must change nothing — c.time < cutoff is strict.
+        px = 100.0
+        for i in range(301):                     # times cutoff .. cutoff+300
+            px *= float(np.exp(rng.normal(0, 0.10)))
+            conn.execute("INSERT INTO mint_history_candles VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                         ("MintC", cutoff + i, px, px * 1.02, px * 0.98, px,
+                          50.0, 25.0, 25.0, 90.0, "chain", 0))
+        conn.commit(); conn.close()
+        after = calibrate_from_mint_history("MintC", cutoff, db_path=db)
+        assert after == before, "chain rows at/after the cutoff leaked into calibration"
+
     def test_estimates_bounded_and_deterministic(self):
         from session_calibrator import calibrate_from_mint_history, _CLIP
         import sqlite3 as _s
