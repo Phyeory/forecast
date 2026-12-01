@@ -1,9 +1,9 @@
 {
- "saved_at": 1796118596.4486868,
+ "saved_at": 1796149018.8959737,
  "book": {
-  "equity": 97004.23,
-  "cash": 67236.28,
-  "buying_power": 338108.66,
+  "equity": 96947.43,
+  "cash": 67013.06,
+  "buying_power": 337938.92,
   "positions": [
    {
     "asset_id": "2ac633b5-b3a7-4ba6-975d-f0f1e12dd1e4",
@@ -11,19 +11,19 @@
     "exchange": "NASDAQ",
     "asset_class": "us_equity",
     "asset_marginable": true,
-    "qty": "31",
-    "qty_available": "31",
-    "avg_entry_price": "244.592581",
+    "qty": "32",
+    "qty_available": "32",
+    "avg_entry_price": "243.899688",
     "side": "long",
-    "market_value": "7024.6",
-    "cost_basis": "7582.370011",
-    "unrealized_pl": "-557.770011",
-    "unrealized_plpc": "-0.07356",
-    "unrealized_intraday_pl": "5.27",
-    "unrealized_intraday_plpc": "0.00075",
-    "current_price": "226.6",
+    "market_value": "7115.84",
+    "cost_basis": "7804.790016",
+    "unrealized_pl": "-688.950016",
+    "unrealized_plpc": "-0.08827",
+    "unrealized_intraday_pl": "-129.92",
+    "unrealized_intraday_plpc": "-0.01793",
+    "current_price": "222.37",
     "lastday_price": "226.43",
-    "change_today": "0.00075"
+    "change_today": "-0.01793"
    },
    {
     "asset_id": "c00df298-9fb1-49e6-b9d9-92e3749ec5be",
@@ -35,15 +35,15 @@
     "qty_available": "11",
     "avg_entry_price": "650.043636",
     "side": "long",
-    "market_value": "7248.56",
+    "market_value": "7266.93",
     "cost_basis": "7150.479996",
-    "unrealized_pl": "98.080004",
-    "unrealized_plpc": "0.01372",
-    "unrealized_intraday_pl": "0",
-    "unrealized_intraday_plpc": "0",
-    "current_price": "658.96",
+    "unrealized_pl": "116.450004",
+    "unrealized_plpc": "0.01629",
+    "unrealized_intraday_pl": "18.37",
+    "unrealized_intraday_plpc": "0.00253",
+    "current_price": "660.63",
     "lastday_price": "658.96",
-    "change_today": "0"
+    "change_today": "0.00253"
    },
    {
     "asset_id": "fc6a5dcd-4a70-4b8d-b64f-d83a6dae9ba4",
@@ -55,15 +55,15 @@
     "qty_available": "12",
     "avg_entry_price": "618.73",
     "side": "long",
-    "market_value": "7613.28",
+    "market_value": "7812.96",
     "cost_basis": "7424.76",
-    "unrealized_pl": "188.52",
-    "unrealized_plpc": "0.02539",
-    "unrealized_intraday_pl": "11.64",
-    "unrealized_intraday_plpc": "0.00153",
-    "current_price": "634.44",
+    "unrealized_pl": "388.2",
+    "unrealized_plpc": "0.05228",
+    "unrealized_intraday_pl": "211.32",
+    "unrealized_intraday_plpc": "0.0278",
+    "current_price": "651.08",
     "lastday_price": "633.47",
-    "change_today": "0.00153"
+    "change_today": "0.0278"
    },
    {
     "asset_id": "a9be5ee1-9ac7-4dbc-a09e-bb4ba98a3a19",
@@ -72,18 +72,18 @@
     "asset_class": "us_equity",
     "asset_marginable": true,
     "qty": "91",
-    "qty_available": "89",
-    "avg_entry_price": "114.742088",
+    "qty_available": "91",
+    "avg_entry_price": "114.089734",
     "side": "long",
-    "market_value": "7881.51",
-    "cost_basis": "10441.530008",
-    "unrealized_pl": "-2560.020008",
-    "unrealized_plpc": "-0.24518",
-    "unrealized_intraday_pl": "642.46",
-    "unrealized_intraday_plpc": "0.08875",
-    "current_price": "86.61",
+    "market_value": "7738.64",
+    "cost_basis": "10382.165794",
+    "unrealized_pl": "-2643.525794",
+    "unrealized_plpc": "-0.25462",
+    "unrealized_intraday_pl": "499.59",
+    "unrealized_intraday_plpc": "0.06901",
+    "current_price": "85.04",
     "lastday_price": "79.55",
-    "change_today": "0.08875"
+    "change_today": "0.06901"
    }
   ],
   "paper": true
@@ -231,8 +231,8 @@
    "desired": 1,
    "reason": "state_sync",
    "submitted": true,
-   "order_id": "7c341a64-0d4f-4c6f-ad6d-b3fd008617b0",
-   "target_qty": 30.91172284484596,
+   "order_id": "6ac4afee-e64e-4331-a4a3-54ccfc744da3",
+   "target_qty": 32.09025552760493,
    "late": false,
    "booked_qty": 1.0
   },
@@ -240,9 +240,10 @@
    "desired": 1,
    "reason": "state_sync",
    "submitted": true,
-   "order_id": "7cf04180-604c-420d-b5db-9db1aaf387ad",
-   "target_qty": 88.94988977342315,
-   "late": false
+   "order_id": "52328c53-d713-491e-bfd6-942b3f0c6663",
+   "target_qty": 91.35985676592537,
+   "late": false,
+   "booked_qty": 1.0
   }
  }
 }
