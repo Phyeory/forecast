@@ -306,12 +306,14 @@ DEFAULT_CONFIG = {
     # construction (invariant 1).  Default OFF — opt-in with
     # {"v2_percoin_cal_enable": 1.0}; bare-{} batches never silently change.
     "v2_percoin_cal_enable":      1.0,  # ADOPTED 2026-09-13 (iter86b combined stack: refines the mint-history/population start mid-session; standalone-rejected, adopted in combination)
-    # iter86c: per-coin refinement is evidence-backed ONLY on top of the
-    # mint-history layer (long prior tape → meaningful online estimates).
-    # On thin-mint/popcal sessions it is noise (true full-DB burn: −0.94
-    # train vs +1.64 holdout imbalance).  1.0 = per-coin fires only when the
-    # mint-history layer actually supplied the session's coefficients.
-    "v2_percoin_requires_mintcal": 1.0,
+    # 2026-12-01 (user directive): the online layer must fit EACH TOKEN on its
+    # own tape; the 50-tape population start is only the fallback prior.
+    # Setting this to 0 disables the iter86c "mint-history sessions only"
+    # gate, so population-started sessions also refine mid-session.  The
+    # calibration sentinel (calibration_startup) marks population starts as
+    # calibration-sourced, so the online layer is allowed to move their SDE
+    # coefficients; explicitly-set engine params are still never overridden.
+    "v2_percoin_requires_mintcal": 0.0,
     "v2_percoin_cal_min_candles": 120,  # tape length before first recalibration
     "v2_percoin_cal_every":       100,  # legacy count diagnostic; scheduling uses seconds
     "v2_percoin_cal_interval_seconds": 100.0,  # elapsed candle-clock time between attempts

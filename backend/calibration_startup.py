@@ -141,12 +141,20 @@ def _finalize_base(base: dict, explicit: dict, audit: dict,
     """
     base = dict(base or {})
     source = audit.get('source')
-    if source == 'mint_history':
+    # 2026-12-01 (user directive): BOTH per-token (mint_history) and population
+    # starts are CALIBRATION output, never user intent.  Marking population
+    # starts with the sentinel lets the per-coin online layer refine the 13 SDE
+    # coefficients on THIS token's own tape mid-session — population is only
+    # the fallback prior when the token has no prior tape of its own.  Without
+    # this, population-sourced sessions (23/27 on 2026-11-30) had their
+    # coefficients treated as explicit and the online layer was inert.
+    if source in ('mint_history', 'population'):
         if not any(key in explicit for key in _CLIP):
             base['_calibration_sourced'] = 1
-        if not geom_user_explicit:
+        if source == 'mint_history' and not geom_user_explicit:
             base['_geometry_sourced'] = 1
-    elif not geom_user_explicit and any(k in base for k in GEOMETRY_KEYS):
+    if (source != 'mint_history' and not geom_user_explicit
+            and any(k in base for k in GEOMETRY_KEYS)):
         base['_geometry_sourced'] = 1
 
     if not harvest_on:

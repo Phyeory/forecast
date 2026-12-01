@@ -319,6 +319,10 @@ class Candidate:
     website:               str = ""
     creator:               str = ""   # dev wallet (holder forensics / blacklist)
     reason:                str = "gmgn_organic"
+    # Dual-window (2026-12-01): the 5m liveness row's metrics, persisted with
+    # the candidate so the selection can be audited against the OG tape
+    # profile (spike_ratio = 5m_volume*12 / 1h_volume; steady tape ≈ 1).
+    live_metrics:          dict = field(default_factory=dict)
     first_seen:            float = field(default_factory=time.time)
     # Preserved across re-parses so the feed TTL measures true candidate age,
     # not "time since the last trending row mentioned it".
@@ -1303,6 +1307,7 @@ class AutoFeed:
             buy_tax=buy_tax, sell_tax=sell_tax,
             is_open_source=open_source,
             history_highest_market_cap=hist_high_mcap,
+            live_metrics=raw.get("_live") or {},
         )
 
     def _excluded_set(self) -> set[str]:
@@ -1385,6 +1390,12 @@ class AutoFeed:
             if v1 > 0 and v5 * 12.0 > float(cf.spike_ratio_max) * v1:
                 funnel["spike_rejected"] += 1
                 continue
+            # Persisted with the fed row (feed_events.vector_json) for audits.
+            row["_live"] = {
+                "swaps_5m": live_by_mint[mint].get("swaps"),
+                "volume_5m": v5,
+                "spike_ratio": (v5 * 12.0 / v1) if v1 > 0 else None,
+            }
             selected.append(row)
         funnel["selected"] = len(selected)
         self._reject_tally_total["not_live_5m"] = (

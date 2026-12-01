@@ -158,21 +158,21 @@ class TestAdapterPerCoin:
             assert eng.core.cfg[k] == DEFAULT_CONFIG[k], f"{k} changed while OFF"
         assert eng.core._recal_count == 0
 
-    def test_bare_engine_gated_off_without_mint_layer(self):
-        """iter86c: bare-constructed engines (no calibration kwargs) run with
-        per-coin GATED OFF (requires-mintcal default ON — online estimates on
-        thin-mint/popcal tapes are noise).  Mint-sourced sessions arm it."""
+    def test_percoin_on_by_default_per_token_fitting(self):
+        """2026-12-01 (user directive): per-token calibration is the default.
+        Every session — population-started included — refines its 13 SDE
+        coefficients from its own tape; the 50-recording population start is
+        only the fallback prior.  Explicit opt-out still wins."""
         eng = create_engine(engine_version=2)
-        assert eng._v2_percoin_enable is False, (
-            "bare engine has per-coin active without a mint layer — the "
-            "requires-mintcal gate is not gating"
+        assert eng._v2_percoin_enable is True, (
+            "bare engine must run per-coin: population start is only a prior"
         )
         eng2 = create_engine(engine_version=2, lambda_mu=0.25,
                              _calibration_sourced=1)
         assert eng2._v2_percoin_enable is True, (
             "mint-sourced session lost the per-coin refinement"
         )
-        # explicit opt-out still wins for mint-sourced sessions
+        # explicit opt-out still wins
         eng3 = create_engine(engine_version=2, lambda_mu=0.25,
                              _calibration_sourced=1, v2_percoin_cal_enable=0.0)
         assert eng3._v2_percoin_enable is False
@@ -300,12 +300,17 @@ class TestMintHistoryLayer:
     def test_estimates_bounded_and_deterministic(self):
         from session_calibrator import calibrate_from_mint_history, _CLIP
         import sqlite3 as _s
-        conn = _s.connect(str(data_store.PRICE_DB))
-        mint, last = conn.execute(
+        # Use the frozen OG corpus: the live corpus is reset per feed era
+        # (2026-12-01 reset leaves it empty), while price_data.db is stable.
+        conn = _s.connect(str(data_store.ORIGINAL_DB))
+        row = conn.execute(
             "SELECT mint, MAX(started_at) FROM recordings WHERE status='completed' "
             "GROUP BY mint ORDER BY COUNT(*) DESC LIMIT 1"
         ).fetchone()
         conn.close()
+        if row is None:
+            pytest.skip("no completed recordings in the reference corpus")
+        mint, last = row
         a = calibrate_from_mint_history(mint, float(last) + 3600.0)
         b = calibrate_from_mint_history(mint, float(last) + 3600.0)
         assert a == b, "mint-history estimator not deterministic"
