@@ -230,10 +230,12 @@ Removed (graveyard — need a new data channel to resurrect): futures, sniper, M
   armed-only · warmup 100 · confidence_high 0.79 · popcal/mintcal/per-coin(gated) ON ·
   harvestcal OFF · **τ program = VR horizon** (`v2_tau_vr_enable/scale` 1.0/1.0, iter90e:
   `tau_max=clip(H*×scale,10,60)`; +3.935 p=0.00014, breadth 60%, holdout p=0.017) ·
-  **spike guard ON @ 8.0** (iter101: quote > signal-state anchor ×1.08 skips cleanly;
-  EV breakeven ≈ +9–10% on the g16-instant offset curve) · **live calibration from `{}`**
+  **live calibration from `{}`**
   (iter101 `strip_stale_sde_echo`: stale dashboard SDE echoes never win the merge;
-  `calibration_audit` journalled in `session_open`).
+  `calibration_audit` journalled in `session_open`). **Spike guard REMOVED 2026-12-01**
+  (user directive: no non-engine-side entry/exit decision gates; only watchdogs and
+  stale-entry/execution-integrity protections may override the engine. Live now takes
+  every BT signal; `entry_quote_premium` stays as journal-only forensics).
 
 ## Holder flow
 
@@ -259,12 +261,13 @@ post-iter72 ~full.
   full-DB reference = `iter101_full_confirm` **+10.6626/62.6%/2483** (937 recs).
   Revised iter101 live target at measured fill premiums (mean +0.17% vs state,
   guard cuts the +13.8%-mean tail): honest +10.66 → live ≈ +10.2 pre-rent →
-  **≈ +9–12 net cash after rent**.
+  **≈ +9–12 net cash after rent**. (Guard since REMOVED 2026-12-01 — live now takes
+  the full BT signal set; this target's guard-selection term no longer applies.)
   **Causal verdict (user directive 2026-10-23): the live cash shortfall was NEVER
   caused by god candles.** The god-bucket booked→honest table is only a map of
   where the OLD book's candle-open anchor measurement was inflated — god-candle
   harvesting is honestly profitable on the current stack+g16 (confirm +10.66).
-  SPIKE_GUARD @8 gates the FILL premium (execution timing), never the entry class.
+  SPIKE_GUARD @8 gated the FILL premium (execution timing), never the entry class.
 - **Tick-0 calibration parity (2026-11-23)** — live resolves the session start from the
   token's own PRE-session tape: DB mint history → on-chain fetch (`mint_chain_history.py`)
   → population → defaults. The chain leg was silently dead (129/138 live sessions recorded
@@ -303,8 +306,9 @@ post-iter72 ~full.
   stashed iter92/93 `buy_wallet_delta_sol` API (never merged) — see iter94/95 in
   RESEARCH_LOG before resurrecting. iter101 rot: `test_iter98_fill_attribution.py`
   (import error, `execution_attribution` removed) + `test_iter100_tuner.py` (8 fails,
-  tuner unbuilt) now ignored in the standard run; `test_spike_premium_guard.py`
-  prefetch/ceiling tests skip-noted (APIs removed pre-HEAD f860a79).
+  tuner unbuilt) now ignored in the standard run; `test_spike_premium_guard.py` deleted
+  2026-12-01 with the guard itself (it imported the removed `SPIKE_GUARD_*` symbols;
+  `iter104_live_exec_sim.py` keeps its own local threshold constant for the model).
   **Full-suite triage (2026-10-23, verified against a pristine f860a79 worktree):**
   all 51 standard-run failures fail IDENTICALLY at HEAD — zero caused by iter101.
   Clusters: untracked (gitignored `backend/analysis/*`) test files from the parallel

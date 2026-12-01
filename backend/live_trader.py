@@ -238,26 +238,6 @@ JUPITER_SWAP_URL  = "https://lite-api.jup.ag/swap/v1/swap"
 JUPITER_API_TIMEOUT_S = 8.0
 WSOL_MINT         = "So11111111111111111111111111111111111111112"
 
-# ── Spike-premium skip guard (2026-09-30 handoff) ──────────────────────────
-# Vertical spikes move 5–50% in the ~2 s signal→fill window while the
-# backtester books the pre-spike print — buying them manufactures
-# model-positive/chain-negative flips (TRENCHDOTS #4, KAEDE #1, both proven
-# on-chain: accurate quotes, violent tape).  After a successful Jupiter
-# quote and BEFORE building the swap, compare the quote-implied price to
-# the BT-imprint anchor frozen at detection; skip (cleanly, no re-entry
-# block, no fail bookkeeping) when the premium exceeds the threshold.
-# OFF by default until a full-DB batch validates the selection effect
-# (it takes fewer trades than BT by design — report BT-all vs live-taken).
-# iter101 (2026-10-23): ON at 8.0.  The g16-instant cohort offset curve
-# (uniform buy repricing) stays positive to +5% (+0.68 SOL, PF 1.32) and
-# breaks even ≈ +9-10% (−0.153 at off10); live fills >8% over the
-# signal-state measured cashWR 0.29 (151 trades, iter98 traits).  Under the
-# entry-instant decouple the anchor is the signal-state close × 1.01, so an
-# 8% anchor premium ≈ 9% over state — just inside the EV breakeven.
-SPIKE_GUARD_ENABLE = True
-SPIKE_GUARD_MAX_PREMIUM_PCT = 8.0
-
-
 def jupiter_quote_price_sol(amount_lamports: int, out_amount_raw,
                             decimals: int) -> Optional[float]:
     """Quoted price (SOL per token) from a Jupiter quote. None on bad input."""
@@ -268,20 +248,6 @@ def jupiter_quote_price_sol(amount_lamports: int, out_amount_raw,
         if amount_lamports <= 0 or out_amount_raw <= 0 or decimals < 0:
             return None
         return (amount_lamports / 1e9) / (out_amount_raw / (10 ** decimals))
-    except (TypeError, ValueError):
-        return None
-
-
-def spike_premium_pct(quote_price_sol: float,
-                      anchor_price: Optional[float]) -> Optional[float]:
-    """Premium (%) of the executable quote over the BT-imprint anchor.
-    None when either side is unknown — callers must fail OPEN (trade)."""
-    try:
-        if not quote_price_sol or quote_price_sol <= 0:
-            return None
-        if not anchor_price or anchor_price <= 0:
-            return None
-        return (float(quote_price_sol) / float(anchor_price) - 1.0) * 100.0
     except (TypeError, ValueError):
         return None
 
@@ -863,7 +829,7 @@ class LiveTrader:
         self._last_price: float = 0.0
         self._token_decimals: int = 6  # pump.fun default
         # 2026-09-30: True once decimals were confirmed by an on-chain read
-        # (the spike-premium guard refuses to price quotes otherwise).
+        # (entry-premium attribution refuses to price quotes otherwise).
         self._token_decimals_verified: bool = False
         self._token_balance: int = 0   # raw token units held
         # True once the cached figure is on-chain-proven (balance probe or TX
@@ -2057,7 +2023,7 @@ class LiveTrader:
                     logger.info(f"[BAL] Token decimals detected: {decimals} (was {self._token_decimals})")
                     self._token_decimals = decimals
                 # 2026-09-30: decimals confirmed from an on-chain read (the
-                # spike-premium guard needs trustworthy decimals).
+                # entry-premium attribution needs trustworthy decimals).
                 self._token_decimals_verified = True
                 return amount
             except Exception:
@@ -2308,8 +2274,7 @@ class LiveTrader:
             # (signal-candle open × engine slippage).  On launch-candle
             # spikes the book holds the pre-launch print while the
             # executable tape has already moved — this number itemizes that
-            # divergence per trade.  No skip, no behavior change; the skip
-            # remains behind SPIKE_GUARD_ENABLE below.
+            # divergence per trade for forensics.  It never gates.
             try:
                 _ct = self.current_trade
                 if _ct is not None and _ct.entry_price > 0 \
@@ -2329,66 +2294,6 @@ class LiveTrader:
                             quote_out_amount=quote.get("outAmount"))
             except Exception:
                 pass  # attribution must never break the buy path
-
-            # ── Spike-premium skip guard (2026-09-30 handoff; iter101 ON) ───
-            # A vertical spike moves the executable price far past the BT
-            # booking between signal and quote; buying it manufactures
-            # model-positive/chain-negative flips.  Skip CLEANLY here (before
-            # swap build/broadcast): no re-entry block, no fail bookkeeping,
-            # release the SOL reservation, unwind any engine-open the
-            # boundary hook may already have notified, journal the skip.
-            # Fail-open: any unknown (unverified decimals, missing
-            # anchor/quote) trades normally.
-            #
-            # iter101 sizing: on the frozen 200-token g16-instant cohort a
-            # uniform entry premium costs ≈0.19 SOL per +1% (off0 +1.680 →
-            # off2 +1.222 → off5 +0.682 → off10 −0.153), EV breakeven ≈
-            # +9-10%; the live >8%-vs-state bucket measured cashWR 0.29
-            # (151 trades).  Threshold 8.0 vs the anchor (= signal-state
-            # close × 1.01 under the entry-instant decouple) sits just
-            # inside that breakeven.  Anchor source: `_pending_buy_anchor`
-            # in deferred-entry mode; in instant mode the launch cleared it,
-            # so fall back to the booked entry price (the same frozen
-            # anchor) — without this the decouple would silently disarm
-            # the guard.
-            if SPIKE_GUARD_ENABLE and self._token_decimals_verified:
-                _anchor = self._pending_buy_anchor
-                if _anchor is None and self.current_trade is not None \
-                        and getattr(self.current_trade, "entry_price", None):
-                    _anchor = float(self.current_trade.entry_price)
-                _qpx = jupiter_quote_price_sol(
-                    amount_lam, quote.get("outAmount", 0),
-                    self._token_decimals)
-                _prem = spike_premium_pct(_qpx, _anchor)
-                if _prem is not None and _prem > SPIKE_GUARD_MAX_PREMIUM_PCT:
-                    logger.warning(
-                        f"[BUY SKIP] spike premium {_prem:.1f}% > "
-                        f"{SPIKE_GUARD_MAX_PREMIUM_PCT:.0f}% "
-                        f"(quote {_qpx:.4e} vs anchor {_anchor:.4e}) — skipping"
-                    )
-                    self._journal_event(
-                        "buy_skipped_spike_premium", reason=reason,
-                        quote_price_sol=_qpx, anchor_price=float(_anchor),
-                        premium_pct=round(_prem, 2),
-                        threshold_pct=SPIKE_GUARD_MAX_PREMIUM_PCT,
-                        quote_out_amount=quote.get("outAmount"),
-                    )
-                    self._release_sol_reserve()
-                    # Only unwind our own still-pending launch (never touch an
-                    # open/closing trade — e.g. an mcap emergency racing us).
-                    _ct = self.current_trade
-                    if _ct is not None and getattr(_ct, "status", "") == "pending" \
-                            and not getattr(_ct, "tx_hash_buy", ""):
-                        self.current_trade = None
-                    self._pending_buy = False
-                    self._pending_buy_reason = ""
-                    self._pending_buy_anchor = None
-                    self._buy_engine_open_pending = False
-                    self._buy_engine_open_boundary_t = None
-                    self._pending_buy_sig_t = None
-                    if getattr(self.engine, "in_position", False):
-                        self.engine.notify_trade_closed()
-                    return None
 
             swap_tx = await self._get_swap_tx(quote, priority_fee_override=fee)
             if not swap_tx:
