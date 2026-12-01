@@ -143,9 +143,9 @@ AUTO_TUNE_MAX_CONDITION_AGE  = 6 * 3600.0   # older conditions → user-only gat
 AUTO_TUNE_MOMENTUM_WEIGHT    = 0.3
 AUTO_TUNE_RATIO_MIN          = 0.5
 AUTO_TUNE_RATIO_MAX          = 1.5
-AUTO_TUNE_VOL_FLOOR_USD      = 800.0
+AUTO_TUNE_VOL_FLOOR_USD      = 5_000.0
 AUTO_TUNE_VOL_CAP_USD        = 200_000.0
-AUTO_TUNE_SWAPS_FLOOR        = 70
+AUTO_TUNE_SWAPS_FLOOR        = 120
 AUTO_TUNE_SWAPS_CAP          = 5_000
 AUTO_TUNE_LIQ_FLOOR_USD      = 1_000.0
 AUTO_TUNE_LIQ_CAP_USD        = 100_000.0
@@ -173,20 +173,33 @@ DEFAULT_MIN_HOLDERS               = 20             # enough wallets for distribu
 DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate retired 2026-11-28)
 # OP: "lots of motion - trending coins" — require minimum USD volume over the
 # trending interval to ensure a token is actively traded (not idle rope).
-# 2026-11-30 (dead-feed fix): the interval moved 1h → 5m, so these gates are
-# 5-MINUTE sums.  Calibration on the 2026-11-29..30 feed population (49 fed
-# recordings, dead = <100 candles, alive = >=100):
-#   dead  swaps/1h p50=87  p90=458   volume/1h p50=$3.1k  p90=$9.5k
-#   alive swaps/1h p50=1107 p10=115  volume/1h p50=$38.2k p10=$4.4k
-# ⇒ dead p90 ≈ 38 swaps / $0.8k per 5m; alive p50 ≈ 92 swaps / $3.2k per 5m.
-# Live confirmation 2026-11-30 evening (13 sessions on the 5m feed): every
-# tape fed at >=100 swaps/5m survived; the 42-65/5m band was ~50% dead, so
-# the gate sits at the original-DB era's activity rate (900 swaps/h ≈
-# 15/min ≈ 75/5m).  The 1h-era gate (100 swaps/h ≈ 1.7/min) was ~9x looser
-# than the original era and admitted corpses.
-DEFAULT_MIN_VOLUME_USD            = 1_000.0
+# 2026-11-30 (edge-restore, dual-window discovery):
+#   The OG-era feed (Sep 2026, inside the 3,567-tape profitable corpus) ran
+#   interval=1h with volume>=25k and swaps>=900 (15/min sustained).  That
+#   selection admitted mid-wave tapes: the recording usually still had a
+#   later peak (peak at 27% of the tape; 24% of entries pre-peak).  The
+#   2026-11-28 loosening (100 swaps/1h ≈ 1.7/min) fed corpses; the 5m-only
+#   fix restored liveness but selects the terminal spike (peak at 10-17%,
+#   only 6% pre-peak) — and the OG decomposition shows pre-peak entries
+#   carry 70% of the edge (+14.5%/trade vs +1.9% post-peak).
+#   Therefore discovery now requires BOTH windows:
+#     * sustained: 1h row passes these gates (25k USD / 900 swaps)
+#     * live:      5m row passes >=1k USD / >=75 swaps (same 15/min rate)
+#     * not a spike: 5m volume*12 <= SPIKE_RATIO_MAX * 1h volume
+#   so a token must have traded steadily for an hour AND still be trading.
+DEFAULT_MIN_VOLUME_USD            = 25_000.0
 # Trending activity gate — require minimum swaps in the interval for real motion.
-DEFAULT_MIN_SWAPS                 = 75
+DEFAULT_MIN_SWAPS                 = 900
+# 5m liveness window (second gmgn-cli call per tick).  A token must appear in
+# both the sustained (interval) list and this live list to be fed.
+DEFAULT_LIVE_MIN_VOLUME_USD       = 1_000.0
+DEFAULT_LIVE_MIN_SWAPS            = 75
+# Reject tokens whose last 5 minutes contain more than this multiple of the
+# hourly rate (5m * 12 > K * 1h): that is a vertical blow-off, i.e. the pump
+# apex the recording would start at.  Steady tape => ratio ~1.
+DEFAULT_SPIKE_RATIO_MAX           = 3.0
+# Interval for the sustained discovery call (the live call is always 5m).
+DEFAULT_INTERVAL                  = "1h"
 DEFAULT_ORDER_BY                  = "volume"     # rank by motion (highest traded volume first)
 # GMGN manipulation-INDICATOR defaults are RETIRED (user directive
 # 2026-11-28): the organic screen computes holder forensics from the chain
@@ -230,14 +243,8 @@ DEFAULT_MIGRATION_EXCHANGES         = "pump_amm,meteora_dlmm,meteora_damm_v2,met
 # graduated/migrated (since we require motion + smart-money which only appear
 # post-graduation on the open market).
 DEFAULT_PLATFORMS                 = "Pump.fun"
-# 2026-11-30 (dead-feed fix): 1h → 5m.  The 1h window kept nominating tokens
-# whose pump was up to an hour old (fed population 2026-11-29/30: median age
-# 157h, 0/50 younger than 1h); their order flow was already dead (median
-# 3 swaps/min), and 57% of sessions died on [NO-MOTION STOP].  The 5m window
-# is the freshest GMGN interval that still has enough depth for the motion
-# gates; it also rotates much faster, which raises unique-candidate supply
-# (the quantity the feed was missing) instead of lowering it.
-DEFAULT_INTERVAL                  = "5m"
+# (DEFAULT_INTERVAL is defined with the motion gates above — the sustained
+# discovery call is 1h; the live liveness call is always 5m.)
 # Concurrency budget (2026-11-27).  This is the number of CONCURRENT sessions,
 # not the per-tick burst.  The Nov-24 calibration storm was 19 PARALLEL chain
 # walks; that is now impossible (`_CALIBRATION_CONCURRENCY=1` serializes every
@@ -338,8 +345,12 @@ class AutofeedConfig:
     min_liquidity_usd:      float = DEFAULT_MIN_LIQUIDITY_USD
     min_holders:            int = DEFAULT_MIN_HOLDERS
     min_smart_degen_count:  int = DEFAULT_MIN_SMART_DEGEN_COUNT
-    min_volume_usd:         float = DEFAULT_MIN_VOLUME_USD       # OP: motion gate (USD traded)
-    min_swaps:              int = DEFAULT_MIN_SWAPS              # OP: motion gate (swap count)
+    min_volume_usd:         float = DEFAULT_MIN_VOLUME_USD       # sustained 1h motion gate
+    min_swaps:              int = DEFAULT_MIN_SWAPS              # sustained 1h swap gate
+    # 5m liveness companion call (must ALSO pass).  2026-11-30.
+    live_min_volume_usd:    float = DEFAULT_LIVE_MIN_VOLUME_USD
+    live_min_swaps:         int = DEFAULT_LIVE_MIN_SWAPS
+    spike_ratio_max:        float = DEFAULT_SPIKE_RATIO_MAX
     order_by:               str = DEFAULT_ORDER_BY               # server-side ranking key
     require_migration_exchange: bool = DEFAULT_REQUIRE_MIGRATION_EXCHANGE
     migration_exchanges:    str = DEFAULT_MIGRATION_EXCHANGES    # comma-separated exchange allow-list
@@ -827,18 +838,28 @@ class AutoFeed:
 
     # ── gmgn-cli invocation ──────────────────────────────────────────────────
 
-    def _build_cli_args(self) -> list[str]:
+    def _build_cli_args(self, interval: Optional[str] = None,
+                        min_volume: Optional[float] = None,
+                        min_swaps: Optional[int] = None) -> list[str]:
         """Build the gmgn-cli `market trending` argv. Run server-side filters.
 
         Only flags that the gmgn-cli actually accepts are sent. Risk metrics
         not exposed as server-side flags (rug_ratio, rat_trader_amount_rate,
         bot_degen_rate) are filtered locally in `_to_candidate` instead.
+
+        ``interval`` / ``min_volume`` / ``min_swaps`` override the config for
+        the dual-window discovery (sustained 1h call + live 5m call); the
+        defaults remain the sustained call.
         """
         cf = self.config
         eff = self.effective_gates()   # auto-tuned when enabled & conditions live
+        _interval = interval or cf.interval or DEFAULT_INTERVAL
+        _min_volume = (eff["min_volume_usd"] if min_volume is None
+                       else float(min_volume))
+        _min_swaps = int(eff["min_swaps"] if min_swaps is None else min_swaps)
         args = ["market", "trending", "--chain", "sol", "--raw"]
 
-        args += ["--interval", cf.interval or DEFAULT_INTERVAL]
+        args += ["--interval", _interval]
         # OP: "trending coins with lots of motion" — rank by USD trading volume
         # ensures the top results are the most actively traded right now.
         args += ["--order-by", cf.order_by or "volume", "--direction", "desc"]
@@ -855,8 +876,8 @@ class AutoFeed:
         args += ["--min-holder-count", str(int(cf.min_holders))]
         args += ["--min-smart-degen-count", str(int(cf.min_smart_degen_count))]
         # Motion gates (OP: "lots of motion - trending coins"):
-        args += ["--min-volume", str(int(eff["min_volume_usd"]))]
-        args += ["--min-swaps", str(int(eff["min_swaps"]))]
+        args += ["--min-volume", str(int(_min_volume))]
+        args += ["--min-swaps", str(int(_min_swaps))]
 
         # On-chain FACTS (mint/freeze authority — verifiable, not scores).
         args += ["--filter", "renounced", "--filter", "frozen"]
@@ -939,7 +960,9 @@ class AutoFeed:
                 except Exception:
                     pass
 
-    async def _fetch_candidates(self) -> list[dict]:
+    async def _fetch_candidates(self, interval: Optional[str] = None,
+                                min_volume: Optional[float] = None,
+                                min_swaps: Optional[int] = None) -> list[dict]:
         """Fetch raw token list from gmgn.ai. Returns raw rank rows on any failure."""
         # Skip the CLI invocation entirely while GMGN is rate-limited —
         # calling `npx gmgn-cli` during a ban just extends it.
@@ -948,7 +971,7 @@ class AutoFeed:
             logger.info(f"[AutoFeed] Skipping poll — GMGN rate-limited ({rem:.0f}s remaining)")
             self.last_error = f"GMGN rate-limited ({rem:.0f}s remaining)"
             return []
-        data = await self._run_cli(self._build_cli_args())
+        data = await self._run_cli(self._build_cli_args(interval, min_volume, min_swaps))
         if not data:
             return []
         # gmgn-cli `--raw` convention: { code:0, data: { rank: [...] } }
@@ -1323,10 +1346,66 @@ class AutoFeed:
                 pass
         logger.info("[AutoFeed] Poll loop exited")
 
+    @staticmethod
+    def _row_mint(row: dict) -> str:
+        return str(row.get("address") or row.get("mint")
+                   or row.get("token_address") or "").strip()
+
+    async def _fetch_dual_window(self) -> tuple[list[dict], dict]:
+        """Sustained (interval) ∧ live (5m) candidate selection.
+
+        2026-11-30 (edge restore): one window cannot separate the OG
+        selection from the 5m spike selection.  A token must pass the
+        sustained call's gates AND still be trading on the live 5m call AND
+        not be a vertical blow-off (5m volume × 12 ≤ spike_ratio_max × 1h
+        volume).  Fail-closed when the live call returns nothing.
+        """
+        cf = self.config
+        sustained = await self._fetch_candidates()
+        live = await self._fetch_candidates(
+            interval="5m",
+            min_volume=float(cf.live_min_volume_usd),
+            min_swaps=int(cf.live_min_swaps),
+        )
+        funnel = {"sustained": len(sustained), "live": len(live),
+                  "not_live_5m": 0, "spike_rejected": 0, "selected": 0}
+        if not sustained or not live:
+            # Fail-closed: without the liveness window we cannot certify the
+            # sustained names are still trading.  Skip the tick.
+            return [], funnel
+        live_by_mint = {self._row_mint(r): r for r in live if self._row_mint(r)}
+        selected: list[dict] = []
+        for row in sustained:
+            mint = self._row_mint(row)
+            if not mint or mint not in live_by_mint:
+                funnel["not_live_5m"] += 1
+                continue
+            v1 = float(row.get("volume") or 0.0)
+            v5 = float(live_by_mint[mint].get("volume") or 0.0)
+            if v1 > 0 and v5 * 12.0 > float(cf.spike_ratio_max) * v1:
+                funnel["spike_rejected"] += 1
+                continue
+            selected.append(row)
+        funnel["selected"] = len(selected)
+        self._reject_tally_total["not_live_5m"] = (
+            self._reject_tally_total.get("not_live_5m", 0) + funnel["not_live_5m"])
+        self._reject_tally_total["spike_ratio"] = (
+            self._reject_tally_total.get("spike_ratio", 0) + funnel["spike_rejected"])
+        self._last_funnel = funnel
+        return selected, funnel
+
     async def _tick(self):
         self.last_poll_at = time.time()
-        rows = await self._fetch_candidates()
+        rows, funnel = await self._fetch_dual_window()
+        if funnel["sustained"] or funnel["live"]:
+            logger.info(
+                f"[AutoFeed] Window: sustained={funnel['sustained']} "
+                f"live={funnel['live']} selected={funnel['selected']} "
+                f"(not_live_5m={funnel['not_live_5m']} "
+                f"spike={funnel['spike_rejected']})")
         if not rows:
+            if funnel["sustained"] and not funnel["live"]:
+                self.last_error = "live 5m window empty — tick skipped (fail-closed)"
             return
         await self._process_rows(rows)
 
@@ -1623,6 +1702,9 @@ class AutoFeed:
             "min_smart_degen_count": self.config.min_smart_degen_count,
             "min_volume_usd": self.config.min_volume_usd,
             "min_swaps": self.config.min_swaps,
+            "live_min_volume_usd": self.config.live_min_volume_usd,
+            "live_min_swaps": self.config.live_min_swaps,
+            "spike_ratio_max": self.config.spike_ratio_max,
             "order_by": self.config.order_by,
             "require_migration_exchange": self.config.require_migration_exchange,
             "migration_exchanges": [s.strip() for s in (self.config.migration_exchanges or "").split(",") if s.strip()],

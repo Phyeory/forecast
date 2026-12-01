@@ -476,8 +476,8 @@
                 <label class="form-label">Trending Interval</label>
                 <select id="af-interval" class="form-select">
                   <option value="1m">1m</option>
-                  <option value="5m" selected>5m</option>
-                  <option value="1h">1h</option>
+                  <option value="5m">5m</option>
+                  <option value="1h" selected>1h</option>
                   <option value="6h">6h</option>
                   <option value="24h">24h</option>
                 </select>
@@ -504,14 +504,29 @@
                 <input id="af-min-smart" type="number" class="form-input" value="0" step="1" min="0" />
               </div>
               <div class="form-group">
-                <label class="form-label">Min Volume ($) — motion over the trending interval</label>
-                <input id="af-min-volume" type="number" class="form-input" value="1000" step="100" min="0"
-                  title="5-minute USD volume. 1h-era value was 25k; the 5m equivalent is ~2k, 1k is the measured dead/alive boundary." />
+                <label class="form-label">Min Volume ($) — sustained (trending interval)</label>
+                <input id="af-min-volume" type="number" class="form-input" value="25000" step="1000" min="0"
+                  title="Sustained 1h USD volume — the OG-era gate (900 swaps/1h + $25k/1h selected mid-wave tapes). Must ALSO pass the 5m live gate below." />
               </div>
               <div class="form-group">
-                <label class="form-label">Min Swaps — motion over the trending interval</label>
-                <input id="af-min-swaps" type="number" class="form-input" value="75" step="5" min="0"
-                  title="5-minute swap count. Measured dead tapes: p90 ≈ 38/5m; alive: p50 ≈ 92/5m." />
+                <label class="form-label">Min Swaps — sustained (trending interval)</label>
+                <input id="af-min-swaps" type="number" class="form-input" value="900" step="50" min="0"
+                  title="Sustained 1h swap count (15/min) — the OG-era rate that selected mid-wave tapes." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Live Min Volume ($) — 5m liveness</label>
+                <input id="af-live-min-volume" type="number" class="form-input" value="1000" step="100" min="0"
+                  title="5-minute USD volume. Second discovery call; a token must pass BOTH the sustained and live gates." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Live Min Swaps — 5m liveness</label>
+                <input id="af-live-min-swaps" type="number" class="form-input" value="75" step="5" min="0"
+                  title="5-minute swap count. Rejects corpses that pass the 1h aggregates but stopped trading." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Max 5m/1h Spike Ratio</label>
+                <input id="af-spike-ratio" type="number" class="form-input" value="3.0" step="0.5" min="0"
+                  title="Reject tokens whose 5m volume x12 exceeds this multiple of 1h volume — that is a vertical blow-off (the pump apex). Steady tape ≈ 1." />
               </div>
               <div class="form-group">
                 <label class="form-label">Rank By</label>

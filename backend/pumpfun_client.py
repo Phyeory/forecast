@@ -1318,6 +1318,16 @@ class PumpSwapRPCClient:
         sol_vault_raw = (self._quote_amount_raw if quote_is_sol
                          else (self._base_amount_raw if base_is_sol else 0)) or 0
         pool_sol = sol_vault_raw / (10 ** 9)
+        # 2026-11-30 recorder fix: a non-trade delta (single vault moved, LP
+        # add/remove, or a quote/base pair with neither leg in WSOL) must NOT
+        # be booked as volume.  It used to return the raw vault delta with
+        # tx_type="update", which main.py maps to is_buy=None → the candle
+        # carried volume with buy_volume=sell_volume=0 and the V2 flow/volume
+        # layers were blind on those tapes (21% of the 2026-11-30 corpus;
+        # one fully side-less tape produced a -49.5% trade).
+        if tx_type not in ("buy", "sell"):
+            sol_amount = 0.0
+            token_amount = 0.0
         return {
             "mint": self._pool["base_mint"],
             "tx_type":        tx_type,
