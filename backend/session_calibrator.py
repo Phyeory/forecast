@@ -89,18 +89,17 @@ def _select_corpora(source: str, db_path: str) -> dict[str, str]:
 
 # ── Number of recent recordings to use as population sample ──────────────────
 N_POPULATION_RECS = 50
-
-# ── Per-corpus quota inside the pooled population sample ─────────────────────
-# 2026-11-30 (freeze fix): the "50 newest across the pool" rule silently
-# evicted the OG corpus from live calibration once the active DB held >=50
-# recordings (audit: per_corpus {unseen: 50, original: 0}), and the live
-# coefficients drifted alpha 0.21 -> 0.30, lambda_mu 0.21 -> 0.25 on a
-# 30-tape one-night sample.  Replaying the 2026-11-30 corpus with the OG-era
-# coefficients nearly halved the loss (-5.94 -> -2.66 %/trade), so the pool
-# must always keep a stable contribution from BOTH corpora.  Each corpus
-# contributes at most this many of the n_recs slots; a short corpus is
-# backfilled from the other (never the reverse of the old starvation).
-POPCAL_PER_CORPUS_QUOTA = int(os.environ.get("PUMPCHART_POPCAL_CORPUS_QUOTA", "25"))
+# NOTE (2026-12-01): a fixed per-corpus quota (25/25) was tried and REVERTED.
+# It lowers last night's loss only by forcing outdated Jul-Oct tapes into the
+# calibration sample of Nov sessions (every traded tape had >=52 live
+# recordings before its cutoff, so the newest-50 pool is pure era-matched
+# live tapes; q10 and q40 both collapse to the same 40/10 mix and the 25/25
+# "win" is a 4-tape in-sample lottery — per-tape winners differ between
+# coefficient sets).  The newest-50 merge IS the era-first rule: it uses the
+# live corpus when it can fill the sample and backfills from the frozen OG
+# corpus only while the live corpus is small.  Calibrating old physics into
+# new tapes is not a fix; fixing the TAPES is (see the autofeed dual-window
+# selection).
 
 # ── Minimum recordings required to output calibrated values ──────────────────
 MIN_RECS_REQUIRED = 10
@@ -641,19 +640,19 @@ def estimate_geometry_from_candles(
 def _fetch_candidate_recordings(
     corpora: dict[str, str], before_unix: float, n_recs: int,
 ) -> list[dict]:
-    """Newest recordings across every corpus (merged pool, per-corpus quota).
+    """Newest n_recs completed recordings across every corpus (merged pool).
 
     Recording ids are NOT unique across corpora, so each candidate carries
     the corpus it came from; candles are later read from that same DB.
 
-    2026-11-30 freeze fix: a plain "newest n_recs overall" merge lets the
-    active corpus evict the frozen OG cohort as soon as it holds n_recs
-    recordings (observed: 31 unseen / 0 original, alpha drift 0.21→0.30).
-    Each corpus now contributes at most ``POPCAL_PER_CORPUS_QUOTA`` slots
-    before the merge, so the pooled physics always contains a stable OG
-    contribution; a short corpus is backfilled from the other.
+    The newest-first merge IS the era rule: when the live corpus can fill
+    the sample it wins outright (era-matched); the frozen OG corpus is
+    backfilled only while the live corpus is smaller than n_recs.  Do not
+    add a fixed per-corpus quota (tried 2026-12-01, reverted): forcing
+    outdated tapes into new sessions' calibration "improved" one 4-tape
+    in-sample night by lottery, not by physics.
     """
-    per_corpus: dict[str, list[dict]] = {}
+    candidates: list[dict] = []
     for corpus, path in corpora.items():
         if not path or not os.path.exists(path):
             logger.info("[SessionCalibrator] corpus %s missing at %s — skipped",
@@ -667,31 +666,18 @@ def _fetch_candidate_recordings(
             ).fetchall()
         finally:
             conn.close()
-        per_corpus[corpus] = [{
-            "corpus": corpus,
-            "id": r["id"],
-            "started_at": float(r["started_at"]),
-            "duration_s": max(
-                float(r["stopped_at"] or 0) - float(r["started_at"]), 0.0
-            ),
-        } for r in rows]
-
-    names = sorted(per_corpus)
-    if not names:
-        return []
-
-    if len(names) == 1:
-        # Single-corpus ("selected") call — byte-identical legacy behaviour.
-        return per_corpus[names[0]][:n_recs]
-
-    quota = max(1, min(int(POPCAL_PER_CORPUS_QUOTA), n_recs))
-    chosen = [c for name in names for c in per_corpus[name][:quota]]
-    rest = [c for name in names for c in per_corpus[name][quota:]]
-    # Newest-first inside both groups keeps the backfill meaningful.
-    key = lambda c: (-c["started_at"], c["corpus"], c["id"])
-    chosen.sort(key=key)
-    rest.sort(key=key)
-    return (chosen + rest)[:n_recs]
+        for r in rows:
+            candidates.append({
+                "corpus": corpus,
+                "id": r["id"],
+                "started_at": float(r["started_at"]),
+                "duration_s": max(
+                    float(r["stopped_at"] or 0) - float(r["started_at"]), 0.0
+                ),
+            })
+    # Deterministic merge: newest first, corpus/id as tie-breaks (ids collide).
+    candidates.sort(key=lambda c: (-c["started_at"], c["corpus"], c["id"]))
+    return candidates[:n_recs]
 
 
 def _fetch_pool_candles(
