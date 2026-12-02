@@ -394,12 +394,13 @@ class AutofeedConfig:
     auto_tune_enabled:       bool = DEFAULT_AUTO_TUNE_ENABLED
     auto_tune_refresh_seconds: float = DEFAULT_AUTO_TUNE_REFRESH_SECONDS
     auto_tune_mcap_grad_discount: float = DEFAULT_AUTO_TUNE_MCAP_GRAD_DISCOUNT
-    # Organic holder forensics (organic_screen.py).  Runs in SHADOW by default
-    # (2026-12-02: enforce_hard=False — the OG GMGN risk gates are the gate
-    # set; Setuh verdicts are still logged with reasons).  Flip to True to
-    # make the Setuh hard rules blocking again.
+    # Organic holder forensics (organic_screen.py).  HARD RULES ENFORCE
+    # (2026-12-02 user directive: no obviously bundled tokens may trade —
+    # the shadow window fed identical_holdings_x8 / launch_bundle_x8 /
+    # fresh_wallets_x10@25% / top1 40-45% names).  The Setuh tiers stay
+    # disabled (they required smart_degen_count>=100 and starved the feed).
     organic_screen_enabled:      bool = True
-    organic_screen_enforce_hard: bool = False
+    organic_screen_enforce_hard: bool = True
     organic_screen_enforce_score: bool = False
     organic_screen_score_threshold: float = 70.0
     organic_screen_require_data: bool = False
