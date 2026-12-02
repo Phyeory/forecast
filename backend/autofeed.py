@@ -166,10 +166,10 @@ DEFAULT_POLL_SECONDS              = 60.0
 # static $20k floor silently sat 32% BELOW the graduation mcap when SOL fell
 # to ~$72 (grad ≈ $29.5k), so the feed deliberately targeted post-graduation
 # bleeders.  Setuh's blueprint uses the same line: migrated mcap ≥ $30k.
-DEFAULT_MIN_MCAP_USD              = 10_000.0
+DEFAULT_MIN_MCAP_USD              = 20_000.0       # OG-era gate (proven cohort)
 DEFAULT_MAX_MCAP_USD              = 10_000_000.0   # OP: allow up to $10M
-DEFAULT_MIN_LIQUIDITY_USD         = 2_000.0        # graduated pools bleed; the screen judges organicity
-DEFAULT_MIN_HOLDERS               = 20             # enough wallets for distribution stats
+DEFAULT_MIN_LIQUIDITY_USD         = 5_000.0        # OG-era gate
+DEFAULT_MIN_HOLDERS               = 50             # OG-era gate (enough distribution)
 DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate retired 2026-11-28)
 # OP: "lots of motion - trending coins" — require minimum USD volume over the
 # trending interval to ensure a token is actively traded (not idle rope).
@@ -201,22 +201,24 @@ DEFAULT_SPIKE_RATIO_MAX           = 3.0
 # Interval for the sustained discovery call (the live call is always 5m).
 DEFAULT_INTERVAL                  = "1h"
 DEFAULT_ORDER_BY                  = "volume"     # rank by motion (highest traded volume first)
-# GMGN manipulation-INDICATOR defaults are RETIRED (user directive
-# 2026-11-28): the organic screen computes holder forensics from the chain
-# itself, so GMGN's rug/bundler/insider/top10 scores no longer gate anything.
-# The constants are kept as legacy overrides (config can re-enable them).
-DEFAULT_MAX_TOP10_HOLDER_RATE     = None
+# 2026-12-02 (volume restore): re-enable the OG-era feed's GMGN risk gates.
+# The Setuh screen stays wired but runs in SHADOW (enforce_hard=False): 19 of
+# 24 of last night's rejects passed these OG gates, and the OG corpus that
+# produced +12.69 SOL was collected with exactly this gate set.  Set
+# organic_screen_enforce_hard=True to restore strict Setuh gating.
+DEFAULT_MAX_TOP10_HOLDER_RATE     = 0.50         # OG gate
 DEFAULT_MAX_RUG_RATIO            = None
-DEFAULT_MAX_BUNDLER_RATE         = None
-DEFAULT_MAX_INSIDER_RATE          = None
+DEFAULT_MAX_BUNDLER_RATE         = 0.30         # OG gate
+DEFAULT_MAX_INSIDER_RATE          = 0.50         # OG gate
 DEFAULT_MAX_RAT_TRADER_RATE       = None
-DEFAULT_MAX_ENTRAPMENT_RATIO      = None
+DEFAULT_MAX_ENTRAPMENT_RATIO      = 0.50         # OG gate
 DEFAULT_MAX_BOT_DEGEN_RATE        = None
 # Organic-only booleans: renounced/freeze stay (on-chain FACTS).  Wash-trading
-# was GMGN's own classification — the screen + tape tripwire replace it.
+# was GMGN's own classification — re-enabled with the OG gate set; the tape
+# tripwire + rug blacklist remain the final backstop.
 DEFAULT_REQUIRE_RENOUNCED_MINT        = True
 DEFAULT_REQUIRE_RENOUNCED_FREEZE      = True
-DEFAULT_REJECT_WASH_TRADING           = False
+DEFAULT_REJECT_WASH_TRADING           = True
 DEFAULT_REJECT_HONEYPOT               = True
 DEFAULT_REQUIRE_HAS_SOCIAL        = False        # too strict on Pump.fun — many clean tokens lack social
 DEFAULT_MAX_CREATED_AGE           = ""           # no age cap by default (PumpSwap tokens can be days old)
@@ -375,7 +377,7 @@ class AutofeedConfig:
     max_buy_sell_tax_pct:        Optional[float] = None
     require_renounced_mint:  bool = DEFAULT_REQUIRE_RENOUNCED_MINT
     require_renounced_freeze: bool = DEFAULT_REQUIRE_RENOUNCED_FREEZE
-    reject_wash_trading:     bool = False   # GMGN indicator; screen + tripwire instead
+    reject_wash_trading:     bool = DEFAULT_REJECT_WASH_TRADING  # OG gate (2026-12-02)
     reject_honeypot:         bool = DEFAULT_REJECT_HONEYPOT
     require_has_social:      bool = DEFAULT_REQUIRE_HAS_SOCIAL
     max_created_age:         str = DEFAULT_MAX_CREATED_AGE
@@ -392,11 +394,12 @@ class AutofeedConfig:
     auto_tune_enabled:       bool = DEFAULT_AUTO_TUNE_ENABLED
     auto_tune_refresh_seconds: float = DEFAULT_AUTO_TUNE_REFRESH_SECONDS
     auto_tune_mcap_grad_discount: float = DEFAULT_AUTO_TUNE_MCAP_GRAD_DISCOUNT
-    # Organic holder forensics (organic_screen.py).  Hard bundle rules enforce;
-    # the composite score is logged in shadow until its thresholds are fitted
-    # from the outcome loop.
+    # Organic holder forensics (organic_screen.py).  Runs in SHADOW by default
+    # (2026-12-02: enforce_hard=False — the OG GMGN risk gates are the gate
+    # set; Setuh verdicts are still logged with reasons).  Flip to True to
+    # make the Setuh hard rules blocking again.
     organic_screen_enabled:      bool = True
-    organic_screen_enforce_hard: bool = True
+    organic_screen_enforce_hard: bool = False
     organic_screen_enforce_score: bool = False
     organic_screen_score_threshold: float = 70.0
     organic_screen_require_data: bool = False
@@ -870,15 +873,22 @@ class AutoFeed:
         args += ["--limit", "100"]
 
         # Server-side numeric range filters (supported by gmgn-cli): market
-        # SHAPE only.  GMGN's manipulation indicators (top10/rug/bundler/
-        # insider/entrapment/bot) are deliberately NOT sent — per user
-        # directive 2026-11-28 the filtering is done by our own on-chain
-        # holder forensics (organic_screen.py), not by GMGN's scores.
+        # SHAPE + the OG-era manipulation gates (2026-12-02 volume restore:
+        # the OG corpus was collected with these exact server-side limits;
+        # the Setuh screen runs in shadow).  None = gate disabled.
         args += ["--min-marketcap", str(int(eff["min_mcap_usd"]))]
         args += ["--max-marketcap", str(int(cf.max_mcap_usd))]
         args += ["--min-liquidity", str(int(eff["min_liquidity_usd"]))]
         args += ["--min-holder-count", str(int(cf.min_holders))]
         args += ["--min-smart-degen-count", str(int(cf.min_smart_degen_count))]
+        for flag, val in (
+            ("--max-top10-holder-rate", cf.max_top10_holder_rate),
+            ("--max-insider-rate", cf.max_insider_rate),
+            ("--max-bundler-rate", cf.max_bundler_rate),
+            ("--max-entrapment-ratio", cf.max_entrapment_ratio),
+        ):
+            if val is not None and float(val) > 0:
+                args += [flag, str(float(val))]
         # Motion gates (OP: "lots of motion - trending coins"):
         args += ["--min-volume", str(int(_min_volume))]
         args += ["--min-swaps", str(int(_min_swaps))]

@@ -484,7 +484,7 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min MCap ($) — absolute floor</label>
-                <input id="af-min-mcap" type="number" class="form-input" value="10000" step="1000" min="0"
+                <input id="af-min-mcap" type="number" class="form-input" value="20000" step="1000" min="0"
                   title="Lower bound only. The live floor is the SOL-anchored graduation mcap (~$30k at SOL=$72)." />
               </div>
               <div class="form-group">
@@ -493,11 +493,11 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min Liquidity ($)</label>
-                <input id="af-min-liq" type="number" class="form-input" value="2000" step="500" min="0" />
+                <input id="af-min-liq" type="number" class="form-input" value="5000" step="500" min="0" />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Holders</label>
-                <input id="af-min-holders" type="number" class="form-input" value="20" step="10" min="0" />
+                <input id="af-min-holders" type="number" class="form-input" value="50" step="10" min="0" />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Smart Money</label>
@@ -546,7 +546,7 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Max Top10 Holdings</label>
-                <input id="af-max-top10" type="number" class="form-input" value="0.4" step="0.05" min="0" max="1" />
+                <input id="af-max-top10" type="number" class="form-input" value="0.5" step="0.05" min="0" max="1" />
               </div>
               <div class="form-group">
                 <label class="form-label">Max Rug Ratio</label>
@@ -636,7 +636,7 @@
             <h4 class="af-subhead">Organic Holder Screen (Setuh / Padre-style)</h4>
             <div class="af-gates">
               <label><input type="checkbox" id="af-screen-enabled" checked /> Holder forensics ON</label>
-              <label><input type="checkbox" id="af-screen-enforce-hard" checked /> Enforce bundle rules</label>
+              <label><input type="checkbox" id="af-screen-enforce-hard" /> Enforce bundle rules</label>
               <label><input type="checkbox" id="af-screen-enforce-score" /> Enforce risk score (shadow otherwise)</label>
             </div>
 
