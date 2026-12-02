@@ -77,16 +77,16 @@ class ScreenConfig:
     # vs "multiple different wallets holding 6% clusters" = bad; identical
     # top-10 holdings (2.5/2.5/2.5) = "stay away immediately"; all top
     # holders at ~1 SOL = bundle; all funded from the same place = bundle.
-    max_top1_pct: float = 0.04            # top non-pool holder >4% -> avoid
+    max_top1_pct: float = 0.10            # price-control: single holder >10%
     max_top10_pct: float = 0.50           # (no Setuh number; safety net)
-    dominant_cluster_supply: float = 0.06  # one cluster >6% of supply = bad
-    max_dev_hold_pct: float = 0.04        # the dev is just a holder: 4% rule
+    dominant_cluster_supply: float = 0.15  # only a cluster that can move price
+    max_dev_hold_pct: float = 0.08        # dev >8% is a dump risk; small stakes fine
     identical_min_holders: int = 3        # 2.5/2.5/2.5 = "stay away immediately"
     identical_rel_tol: float = 0.02
 
     # ── Setuh check 2: funding source ─────────────────────────────────────
     funder_cluster_min: int = 3           # >=3 holders from one funder ...
-    funder_cluster_max_supply: float = 0.04   # ... holding >4% ⇒ reject
+    funder_cluster_max_supply: float = 0.10   # funded cluster >10% = control
     funding_burst_window_s: float = 600.0
     funding_burst_min: int = 3            # >=3 funded inside 10 min
     # ── Setuh check 3: SOL-balance similarity ─────────────────────────────
@@ -96,19 +96,19 @@ class ScreenConfig:
     # ── Setuh check 4 / launch bundle ─────────────────────────────────────
     launch_window_s: float = 60.0
     launch_bundle_min: int = 4
-    launch_bundle_max_supply: float = 0.06
+    launch_bundle_max_supply: float = 0.15
     # ── Fresh wallets ─────────────────────────────────────────────────────
     fresh_min_pct: float = 0.015          # each fresh wallet holds >=1.5%
     fresh_min_count: int = 4              # "a fuck ton of leaves" in the top 10
-    fresh_max_supply: float = 0.06
+    fresh_max_supply: float = 0.15
     # ── Aged-token scaling: on a week-old token the top holders are
     # legitimately recent wallets and accumulated whales, so the dominance
     # limits relax further.  Coordination evidence stays score-only at every
     # age; cluster dominance tightens slightly (aged supply is more settled).
     aged_token_hours: float = 24.0
-    aged_top1_pct: float = 0.04
+    aged_top1_pct: float = 0.10
     aged_top10_pct: float = 0.65
-    aged_dominant_cluster_supply: float = 0.06
+    aged_dominant_cluster_supply: float = 0.15
     aged_fresh_min_count: int = 6
     aged_fresh_max_supply: float = 0.20
 
@@ -289,8 +289,9 @@ def evaluate_holders(
                             for c in ident_clusters), default=0.0)
     metrics["identical_cluster"] = identical_max
     metrics["identical_supply"] = round(identical_supply, 6)
-    if identical_max >= cfg.identical_min_holders:
-        reasons.append(f"identical_holdings_x{identical_max}")
+    # 2026-12-02: identical holdings are evidence only — a small identical
+    # cluster is allowed; the dominant-cluster supply cap rejects control.
+    # (was: reasons.append, which rejected any 3 identical holdings)
 
     # SOL-balance similarity (Setuh: 1 SOL / 1 SOL / 1 SOL)
     with_sol = [h for h in top if h["sol"] > 0]
@@ -305,8 +306,8 @@ def evaluate_holders(
                 bal_max = max(bal_max, len(c))
     metrics["similar_balance_cluster"] = bal_max
     metrics["similar_balance_supply"] = round(bal_supply, 6)
-    if bal_max >= cfg.balance_cluster_min and bal_supply > 0.02:
-        reasons.append(f"similar_sol_balances_x{bal_max}_{bal_supply*100:.1f}pct")
+    # 2026-12-02: balance clusters are evidence only (supply gate is the
+    # dominant-cluster cap below).  (was: reject at >2% supply)
 
     # funding-source clusters (Setuh: all funded from the same place)
     by_funder: dict[str, list[dict]] = {}
@@ -362,8 +363,9 @@ def evaluate_holders(
     fresh_supply = sum(h["pct"] for h in fresh)
     metrics["fresh_wallets"] = len(fresh)
     metrics["fresh_supply"] = round(fresh_supply, 6)
-    if len(fresh) >= fresh_min:
-        reasons.append(f"fresh_wallets_x{len(fresh)}")
+    # 2026-12-02: a handful of fresh wallets is fine; only the cluster's
+    # SUPPLY SHARE gates (fresh_supply cap + dominant-cluster cap).
+    # (was: reasons.append on count >= fresh_min regardless of supply)
     if fresh_supply > fresh_supply_cap:
         reasons.append(f"fresh_supply_{fresh_supply*100:.1f}pct")
 
