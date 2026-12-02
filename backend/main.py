@@ -1427,7 +1427,11 @@ class _LiveSession:
                             # iter77 fleet: every engine sees the same mcap
                             # floor; the FIRST breach stops the session after
                             # ALL engines' positions are emergency-sold.
-                            if await _tr.update_market_cap(float(mcap_usd)):
+                            # 2026-12-02: pass pool_sol so the fast rug guard
+                            # (pool drain) runs on the same tick.
+                            if await _tr.update_market_cap(
+                                    float(mcap_usd),
+                                    pool_sol=float(trade.get("pool_sol") or 0.0)):
                                 _mcap_stop = True
                         if _mcap_stop:
                             logger.warning(

@@ -675,6 +675,14 @@ class LiveTrader:
         self.mcap_floor_frac: float = float(mcap_floor_frac)
         self._mcap_ref_usd: float = 0.0
         self._last_market_cap_usd: float = 0.0
+        # 2026-12-02 fast rug guard: a pool-liquidity collapse inside a short
+        # window is the on-chain rug signature (LP pull / dev dump).  50%
+        # drain within 90 s triggers the SAME emergency path as the mcap
+        # floor, but at the drain instead of at ref x 0.15 (-85%).
+        self._pool_sol_win: list[tuple[float, float]] = []
+        self.rug_pool_drain_pct: float = 0.50
+        self.rug_pool_drain_window_s: float = 90.0
+        self.rug_pool_drain_min_span_s: float = 10.0
         self.mcap_stop_triggered: bool = False   # set True once triggered
         self.no_motion_stop_triggered: bool = False  # set True once idle no-motion condition fires
 
@@ -4265,7 +4273,8 @@ class LiveTrader:
 
     # ── Market-cap safety floor ───────────────────────────────────────────────
 
-    async def update_market_cap(self, market_cap_usd: float) -> bool:
+    async def update_market_cap(self, market_cap_usd: float,
+                                pool_sol: float = 0.0) -> bool:
         """
         Called every tick with the latest USD market cap.
 
@@ -4286,13 +4295,35 @@ class LiveTrader:
         so the session can shut down and the background watchdog
         (_monitor_trade) keeps trying to settle.
         """
+        if self.mcap_stop_triggered:
+            return True  # Already handled
+
+        # ── Fast rug guard: pool-liquidity collapse (LP pull / dev dump) ──
+        # Runs before the mcap floor because a rug drains the vaults first;
+        # the mcap floor only fires at ref x 0.15 (about -85%).
+        if pool_sol > 0 and self.rug_pool_drain_pct > 0:
+            _now = time.time()
+            self._pool_sol_win.append((_now, float(pool_sol)))
+            _cut = _now - self.rug_pool_drain_window_s
+            self._pool_sol_win = [x for x in self._pool_sol_win if x[0] >= _cut]
+            _peak_ts, _peak = max(self._pool_sol_win, key=lambda x: x[1])
+            if (_peak > 0 and (_now - _peak_ts) >= self.rug_pool_drain_min_span_s
+                    and pool_sol <= _peak * (1.0 - self.rug_pool_drain_pct)):
+                logger.warning(
+                    f"[POOL DRAIN STOP] pool SOL {_peak:.2f} -> {pool_sol:.2f} "
+                    f"({pool_sol/_peak*100:.0f}% of peak in ≤{self.rug_pool_drain_window_s:.0f}s) "
+                    f"for {self.token_mint[:8]}… — emergency sell + terminate")
+                await self._handle_emergency_stop(
+                    "pool_drain_stop", "pool_drain_stop",
+                    f"Pool drained {_peak:.2f}->{pool_sol:.2f} SOL — session stopped",
+                    f"pool SOL {_peak:.2f} -> {pool_sol:.2f} for {self.token_mint[:8]}…",
+                )
+                return True
+
         if market_cap_usd <= 0:
             return False  # No data yet — don't act on 0
 
         self._last_market_cap_usd = market_cap_usd
-
-        if self.mcap_stop_triggered:
-            return True  # Already handled
 
         # Relative rug floor: anchor once at the first observed market cap
         # (the feed-time basis), then floor = max(absolute, ref x frac).
@@ -4311,77 +4342,66 @@ class LiveTrader:
             return False  # All good
 
         # ── Threshold breached ────────────────────────────────────────────
-        logger.warning(
-            f"[MCAP STOP] Market cap ${market_cap_usd:,.0f} dropped below "
-            f"floor ${effective_floor:,.0f} for {self.token_mint[:8]}… "
-            f"(ref ${self._mcap_ref_usd:,.0f})"
+        await self._handle_emergency_stop(
+            "mcap_floor_stop", "mcap_stop",
+            f"Market cap ${market_cap_usd:,.0f} below ${self.min_market_cap_usd:,.0f} floor — session stopped",
+            f"Market cap ${market_cap_usd:,.0f} dropped below floor for {self.token_mint[:8]}… (ref ${self._mcap_ref_usd:,.0f})",
         )
+        return True
+
+    async def _handle_emergency_stop(self, exit_reason: str, event: str,
+                                     detail: str, log_detail: str) -> None:
+        """Emergency sell + terminate, shared by the mcap floor and pool-drain
+        guards (2026-12-02).  Sets mcap_stop_triggered (entry block), waits
+        for any in-flight swap to clear, awaits the sell to completion, then
+        broadcasts the stop event."""
+        logger.warning(f"[STOP] {log_detail}")
         self.mcap_stop_triggered = True
 
         if self.current_trade is not None:
             if self._swap_in_flight:
-                # A swap (buy or sell) is already in flight.  Poll until it
-                # clears, then run the emergency sell if a position remains.
-                # This avoids execute_sell's "swap already in flight" early
-                # return, which would otherwise skip the emergency sell
-                # entirely and terminate the session with tokens still held.
                 logger.warning(
-                    "[MCAP STOP] Swap already in flight — waiting for it to "
-                    "clear before emergency sell"
-                )
+                    "[STOP] Swap already in flight — waiting for it to "
+                    "clear before emergency sell")
                 wait_start = time.time()
                 while self._swap_in_flight:
                     if time.time() - wait_start > MCAP_STOP_SELL_TIMEOUT_SECONDS:
                         logger.error(
-                            f"[MCAP STOP] In-flight swap did not clear within "
+                            f"[STOP] In-flight swap did not clear within "
                             f"{MCAP_STOP_SELL_TIMEOUT_SECONDS:.0f}s — "
                             f"terminating session; watchdog will continue "
-                            f"attempting to settle"
-                        )
+                            f"attempting to settle")
                         break
                     await asyncio.sleep(0.1)
 
             if self.current_trade is not None and not self._swap_in_flight:
                 logger.warning(
-                    "[MCAP STOP] Position open — awaiting emergency sell "
-                    "confirmation before session termination"
-                )
+                    "[STOP] Position open — awaiting emergency sell "
+                    "confirmation before session termination")
                 self.current_trade.status = "closing"
-                self.current_trade.exit_reason = "mcap_floor_stop"
+                self.current_trade.exit_reason = exit_reason
                 try:
-                    # Await the sell to completion.  execute_sell only returns
-                    # once the swap is confirmed on-chain (sig), the wallet is
-                    # verified empty ("verified_empty"), or an unrecoverable
-                    # error occurred (None).  It never returns while a retry
-                    # is still pending.
                     sig = await asyncio.wait_for(
-                        self.execute_sell("mcap_floor_stop"),
+                        self.execute_sell(exit_reason),
                         timeout=MCAP_STOP_SELL_TIMEOUT_SECONDS,
                     )
                     if sig:
                         logger.info(
-                            f"[MCAP STOP] Emergency sell settled (sig={sig}) — "
-                            f"safe to terminate session"
-                        )
+                            f"[STOP] Emergency sell settled (sig={sig}) — "
+                            f"safe to terminate session")
                     else:
                         logger.error(
-                            "[MCAP STOP] Emergency sell returned without a "
+                            "[STOP] Emergency sell returned without a "
                             "signature — terminating session anyway; watchdog "
-                            "will continue attempting to settle"
-                        )
+                            "will continue attempting to settle")
                 except asyncio.TimeoutError:
                     logger.error(
-                        f"[MCAP STOP] Emergency sell exceeded "
+                        f"[STOP] Emergency sell exceeded "
                         f"{MCAP_STOP_SELL_TIMEOUT_SECONDS:.0f}s timeout — "
                         f"terminating session; watchdog will continue attempting "
-                        f"to settle"
-                    )
+                        f"to settle")
 
-        await self._broadcast_status(
-            "mcap_stop",
-            f"Market cap ${market_cap_usd:,.0f} below ${self.min_market_cap_usd:,.0f} floor — session stopped",
-        )
-        return True
+        await self._broadcast_status(event, detail)
 
     # ── Intra-candle 4-state expansion (matches ForwardTester exactly) ──────
 
