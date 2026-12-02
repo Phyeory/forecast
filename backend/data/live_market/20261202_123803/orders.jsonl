@@ -1,0 +1,3 @@
+{"t": 1796215109.2460809, "ts": "2026-12-02T12:38:29Z", "symbol": "MSTR", "side": "sell", "qty": 6.0, "price": 85.44, "notional": 512.64, "fee": 0.0, "time": 1796215109.2460556, "order_id": "b96674bd-875e-4f97-abfa-4444a694ca9a", "reason": "state_sync", "synthetic": false, "event": "sync_submit"}
+{"t": 1796215114.5734587, "ts": "2026-12-02T12:38:34Z", "event": "order_status", "symbol": "ADBE", "order_id": "6ac4afee-e64e-4331-a4a3-54ccfc744da3", "status": "filled", "filled_qty": 1.0, "avg_price": 222.42, "reason": "state_sync"}
+{"t": 1796215114.7735379, "ts": "2026-12-02T12:38:34Z", "event": "order_status", "symbol": "MSTR", "order_id": "b96674bd-875e-4f97-abfa-4444a694ca9a", "status": "new", "filled_qty": 0.0, "avg_price": 85.44, "reason": "state_sync"}
