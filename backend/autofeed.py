@@ -415,7 +415,11 @@ class AutofeedConfig:
     # migrated (older):    pro traders >=100, mcap >= $30k
     # ("pro traders" maps to GMGN smart_degen_count; new-pairs tier skipped —
     # we only feed graduated tokens)
-    setuh_tiers_enabled: bool = True
+    # 2026-12-02 (volume restore): DISABLED by default.  The migrated tier
+    # requires smart_degen_count>=100, which rejected every selected candidate
+    # (`migrated_smart` gate starvation, 0 feeds despite 8 candidates/tick).
+    # The OG gate set had no such requirement.  Set True to re-enable.
+    setuh_tiers_enabled: bool = False
     setuh_soon_max_age_minutes: float = 30.0
     setuh_soon_min_mcap_usd: float = 8_500.0
     setuh_soon_min_smart_degen_count: int = 20
