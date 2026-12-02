@@ -1,0 +1,2 @@
+{"t": 1796254325.4157104, "ts": "2026-12-02T23:32:05Z", "event": "order_status", "symbol": "ADBE", "order_id": "6ac4afee-e64e-4331-a4a3-54ccfc744da3", "status": "filled", "filled_qty": 1.0, "avg_price": 222.42, "reason": "state_sync"}
+{"t": 1796254325.4385366, "ts": "2026-12-02T23:32:05Z", "event": "order_status", "symbol": "MSTR", "order_id": "b96674bd-875e-4f97-abfa-4444a694ca9a", "status": "filled", "filled_qty": 6.0, "avg_price": 84.771667, "reason": "state_sync"}
