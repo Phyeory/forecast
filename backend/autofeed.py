@@ -469,6 +469,10 @@ class AutoFeed:
         # holder-screen budget yet.  Kept across ticks so a rotating trending
         # list cannot lose them (2026-11-27 throughput fix).
         self._pending_screen: dict[str, Candidate] = {}
+        # Hard 6h re-feed guard (2026-12-02): a mint fed once must not be
+        # fed again within `dedupe_recent_hours`, even if its recording row is
+        # still being created (the DB-based guard races session spawn).
+        self._fed_mints: dict[str, float] = {}
         self._last_fed_at: float = 0.0
         self.last_error: str = ""
         self.last_poll_at: float = 0.0
@@ -1639,9 +1643,13 @@ class AutoFeed:
                            >= self.config.cooldown_after_feed_minutes)
 
         fed_mints: set[str] = set()
+        _dedupe_h = float(getattr(self.config, "dedupe_recent_hours", 0) or 0)
+        _now = time.time()
         for cand, score, _unavail in screened:
             if not cooldown_ok:
                 break
+            if _dedupe_h > 0 and (_now - self._fed_mints.get(cand.mint, 0.0)) < _dedupe_h * 3600.0:
+                continue
             if active >= self.config.max_concurrent_feed:
                 break
             if len(fed_mints) >= budget:
@@ -1682,6 +1690,7 @@ class AutoFeed:
                 self._seen.pop(cand.mint, None)
                 continue
             fed_mints.add(cand.mint)
+            self._fed_mints[cand.mint] = time.time()
             self.total_fed += 1
             self._last_fed_at = time.time()
             feed_store.record_event(
