@@ -4,9 +4,9 @@
  "buffer_pct": 0.005,
  "state": {
   "phase": 0,
-  "day": "2026-12-01",
-  "day_start_equity": 96867.44,
-  "equity": 96846.51,
+  "day": "2026-12-02",
+  "day_start_equity": 95789.49,
+  "equity": 95783.66,
   "peak_equity": 102180.67,
   "start_equity": 100000.0,
   "total_profit": 0.0,
