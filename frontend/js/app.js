@@ -245,9 +245,11 @@ let engineParamsV2 = {
   // Gates vs the population stack (adopted 2026-09-12): affected cohort
   // (702 recs) Δ+0.71 SOL p=0.0057 CI+ breadth 62%; full-DB Δ+0.68 p=0.0027
   // breadth 71%; HOLDOUT +0.26 p=0.0033 breadth 78%; WR 63.8→76.8%,
-  // expectancy ×8 at equal trade count.  Thin mints (<120 prior candles)
-  // fall through to the population layer.
+  // expectancy ×8 at equal trade count.  Thin mints below the configurable
+  // minimum use the population prior only in replay; live refuses if required.
   v2_mintcal_enable:          1.0,  // ADOPTED default 1.0 = ON; 0.0 = OFF (population-layer fallback only)
+  v2_mintcal_min_candles:     20,   // minimum prior same-mint 1s candles for a mint-history fit
+  v2_mintcal_require:         1.0,  // 1.0 = live V2 refuses to trade without a same-mint fit; backtests can replay old fallback tapes
   // v2_percoin_cal_enable is deliberately NOT broadcast here (iter86c): a
   // transmitted explicit value would bypass the requires-mintcal gate on
   // every session.  The layer arms itself on mint-history sessions; surgical
@@ -255,7 +257,7 @@ let engineParamsV2 = {
   v2_percoin_cal_min_candles: 120,  // full candles before the first recalibration
   v2_percoin_cal_interval_seconds: 100.0,
   v2_percoin_cal_blend:       1.0,
-  v2_calibration_history_seconds: 6000.0,
+  v2_calibration_history_seconds: 86400.0,  // 24h pre-session lookback (2026-12-04: was 6000s)
   v2_calibration_history_lag_seconds: 0.0,
   v2_percoin_cal_window:      600,  // rolling tape length (full candles) used per estimation
   v2_percoin_requires_mintcal: 0.0, // 2026-12-01 (user directive): per-coin refinement fits EACH token on its own tape; population start is only the fallback prior (1.0 = old iter86c gate, mint-history sessions only)
@@ -534,8 +536,10 @@ function renderSettings() {
     v2_percoin_cal_every:                 "Full candles between per-coin recalibrations",
     v2_percoin_cal_window:                "Rolling tape length (full candles) used for each per-coin estimation — older candles fall out of the estimate",
     v2_percoin_requires_mintcal:           "2026-12-01 (user directive): default 0.0 = the per-coin online layer fits EACH token on its own rolling tape; the 50-recording population start is only the fallback prior. 1.0 = old iter86c gate (per-coin fires only when the mint-history layer supplied the session's coefficients). Explicitly-set engine params are still never overridden",
-    v2_popcal_enable:                      "ADOPTED 1.0 = ON (2026-09-12): all 13 free SDE coefficients estimated from the last 50 completed recordings at session start. Fallback layer under mint-history: used only when THIS token has <120 prior same-mint candles. 0.0 = OFF (pre-adoption DEFAULT_CONFIG byte-parity)",
+    v2_popcal_enable:                      "ADOPTED 1.0 = ON (2026-09-12): all 13 free SDE coefficients estimated from the last 50 completed recordings at session start. Fallback layer under mint-history: used only when THIS token has fewer than the mint-calibration minimum (default 20) prior same-mint candles. 0.0 = OFF (pre-adoption DEFAULT_CONFIG byte-parity)",
     v2_mintcal_enable:                     "ADOPTED default 1.0 = ON (2026-09-13, iter86b combined stack, user proposal): estimate all 13 SDE coefficients from THIS TOKEN's own prior recorded tape (prior completed recordings of the same mint — no lookahead) at tick 0. Gates: affected cohort Δ+0.71 SOL p=0.0057 CI+ breadth 62%, full-DB Δ+0.68 p=0.0027 breadth 71%, holdout +0.26 p=0.0033 breadth 78%, WR 63.8→76.8%, expectancy ×8 at equal trade count. 0.0 = OFF (population layer only)",
+    v2_mintcal_min_candles:                "2026-12-04 user directive: minimum prior same-mint 1s candles accepted for a mint-history fit. 20 = estimator floor; every available sample at/above it is used instead of falling through to population at the old 120-candle gate",
+    v2_mintcal_require:                    "2026-12-04 user directive: 1.0 = live V2 sessions refuse to start trading unless tick-0 calibration came from THIS token's own pre-session tape. Tokens without recoverable mint history are skipped rather than traded on the population prior. Backtests must set 0.0 to replay historical fallback starts",
   };
 
   // ── V3 parameter hints (newborn dump-bottom engine) ──

@@ -637,17 +637,28 @@ class TestMintChainHistory:
             assert lo <= v <= hi
 
     def test_no_lookahead_excludes_at_or_after_session(self, tmp_path):
+        import sqlite3
         import mint_chain_history as _m
         import session_calibrator as sc
         db = str(tmp_path / "t2.db")
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE recordings (id INTEGER PRIMARY KEY, mint TEXT, status TEXT, started_at REAL)")
+        conn.execute("""CREATE TABLE candles (recording_id INTEGER, time INTEGER, open REAL, high REAL,
+                       low REAL, close REAL, volume REAL, buy_volume REAL,
+                       sell_volume REAL, pool_sol REAL)""")
+        conn.commit(); conn.close()
         candles = [{"time": 1_700_000_000 + i, "open": 1.0, "high": 1.1,
                     "low": 0.9, "close": 1.05, "volume": 1.0,
                     "buy_volume": 0.6, "sell_volume": 0.4,
                     "pool_sol": 10.0} for i in range(150)]
         _m.persist_mint_history("MintL", candles, db_path=db)
-        # session starts mid-tape: only candles BEFORE start count
+        # session starts mid-tape: only candles BEFORE start count.  100 and
+        # 50 prior candles are both ≥ the 20-candle estimator floor now.
         out = sc.calibrate_from_mint_history("MintL", 1_700_000_000 + 100,
                                              db_path=db)
-        assert out == {} or out  # 100 candles < 120 min → empty; boundary honored
+        assert out, "100 prior candles must fit under the 20-candle floor"
         assert sc.calibrate_from_mint_history("MintL", 1_700_000_000 + 50,
+                                              db_path=db), \
+            "50 prior candles must fit under the 20-candle floor"
+        assert sc.calibrate_from_mint_history("MintL", 1_700_000_000 + 10,
                                               db_path=db) == {}

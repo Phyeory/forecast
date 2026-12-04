@@ -392,17 +392,26 @@ DEFAULT_CONFIG = {
     # recorded tape (all candles from prior completed recordings of the same
     # mint, backtest-safe).  A coin re-visited by the platform gets its own
     # physics at tick 0 instead of a cross-population prior.  Falls through
-    # to the population layer when the mint has <120 prior candles (~71% of
-    # sessions).
+    # to the population layer only when fewer than v2_mintcal_min_candles
+    # prior 1s samples are recoverable (2026-12-04: was a 120-candle gate).
     # ADOPTED 2026-09-13 as iter86b COMBINED STACK (mint-history tick-0 +
     # per-coin online recalibration refining it): affected-cohort (702 recs)
     # Δ+0.71 SOL p=0.0057 CI[+0.0002,+0.0019] breadth 62.1%; full-DB Δ+0.68
     # p=0.0027 CI[+0.0001,+0.0005] breadth 70.7%; HOLDOUT +0.26 p=0.0033
     # breadth 77.8%; PRE-era p=0.0036 CI+ breadth 80% — every gate passed vs
     # the adopted population stack.  WR 63.8→76.8%, expectancy ×8 (both
-    # 69-trade: decision quality, not throttling).  Thin mints (<120 prior
-    # candles) fall through to population — byte-identical there.
+    # 69-trade: decision quality, not throttling).
     "v2_mintcal_enable":         1.0,
+    # 2026-12-04 (user directive): any available same-mint tape at or above
+    # the estimator's 20-candle floor now supplies the tick-0 base; the
+    # population layer is only reached when the token genuinely has <20
+    # recoverable prior seconds (no history at all).
+    "v2_mintcal_min_candles":    20,
+    # 2026-12-04 (user directive): LIVE V2 sessions may not start trading on
+    # the cross-population prior.  If no same-mint fit can be recovered at
+    # tick 0, session creation is refused (logged) rather than falling back.
+    # Backtests remain able to replay historical population-started tapes.
+    "v2_mintcal_require":        1.0,
 
     # ── iter86d: live chain fetch of full mint history (user proposal) ──
     # Thin-mint live sessions fetch the token's COMPLETE bonding-curve trade

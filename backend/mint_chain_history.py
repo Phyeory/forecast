@@ -3,7 +3,8 @@
 Callers must freeze ``before_unix`` at session start / the first replay candle.
 Only complete seconds in [ceil(before - lookback), floor(before)) are retained;
 the current wall-clock second is also excluded. Defaults freeze now once and
-use a 6000-second lookback. Signature cursors walk backwards from the provider's
+use a 24-hour lookback (the public-RPC retention bound; was 6000 s before
+2026-12-04). Signature cursors walk backwards from the provider's
 head to the requested historical window, independently of the transaction cap.
 
 Coverage is best effort, NOT a claim of complete mint history: public RPCs may
@@ -63,7 +64,7 @@ _SUPPLY_TOKENS = 1_000_000_000.0
 
 _MAX_SIGS = 1000          # in-window transaction cap per account
 _MAX_SIGNATURE_PAGES = 32  # independent budget for walking past newer history
-_DEFAULT_LOOKBACK_SECONDS = 6000.0
+_DEFAULT_LOOKBACK_SECONDS = 86400.0
 _FETCH_CONCURRENCY = 4    # parallel getTransaction calls across endpoints
 _TX_TIMEOUT = 8.0
 
@@ -603,7 +604,7 @@ async def _fetch_account_history(session: aiohttp.ClientSession,
         # population.  Keep the NEWEST gap-free prefix instead: the signature
         # walk is newest-first, so stopping at the first transaction that was
         # not fetched yields a contiguous recent surface — exactly the tail
-        # the estimator wants (MIN_MINT_CANDLES=120).  Only a total loss
+        # the estimator wants (MIN_MINT_CANDLES=20 since 2026-12-04).  Only a total loss
         # still fails closed.
         keep = 0
         for i in range(len(sigs)):

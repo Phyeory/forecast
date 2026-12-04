@@ -2633,6 +2633,28 @@ async def _create_live_session(
                 str(real_mint), calibration_started_at, _primary_kwargs,
                 persist_result=True,
             )
+        # 2026-12-04 (user directive): live V2 may not trade a token on the
+        # cross-population prior.  If no same-mint fit was recoverable at
+        # tick 0, refuse the session BEFORE a recording/trader exists.  The
+        # replay path retains the snapshot/fallback ladder for old tapes.
+        from strategy_engineV2 import DEFAULT_CONFIG as _V2_DEFAULTS
+        _require_mintcal = bool(primary_kwargs.get(
+            "v2_mintcal_require",
+            _V2_DEFAULTS.get("v2_mintcal_require", 1.0)))
+        if _require_mintcal and calibration_audit.get("source") != "mint_history":
+            logger.warning(
+                "[Calibration] %s REFUSING live session: mint-history required "
+                "but source=%s (chain_attempted=%s chain_inserted=%s, "
+                "min_candles=%s, lookback=%ss) — no population-prior trading",
+                real_mint[:8], calibration_audit.get("source"),
+                calibration_audit.get("chain_attempted"),
+                calibration_audit.get("chain_inserted"),
+                calibration_audit.get("min_mint_candles"),
+                calibration_audit.get("cutoff", 0)
+                - calibration_audit.get("window_start", 0))
+            raise RuntimeError(
+                "mint_history_required: no pre-session same-mint calibration "
+                f"(source={calibration_audit.get('source')})")
         if _stripped:
             calibration_audit['stripped_stale_echo'] = _stripped
             logger.warning(

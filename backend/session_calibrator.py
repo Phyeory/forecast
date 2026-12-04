@@ -829,10 +829,16 @@ def calibrate_from_population(
 # ── iter86: mint-history calibration (user proposal — full token picture) ───
 
 # Minimum prior same-mint candles required for a mint-history estimate.
-MIN_MINT_CANDLES = 120
+# 2026-12-04 (user directive): use every available pre-session sample rather
+# than demanding 120 and falling straight to the population prior.  20 is the
+# estimator's hard minimum (_compute_rec_stats needs two 10-candle windows).
+# Thin fits are noisier but token-specific, which is the requested policy.
+MIN_MINT_CANDLES = 20
 # Cap on prior same-mint candles fed to the estimator (rolling tail — the
 # most recent history is the relevant physics; also bounds query cost).
-MAX_MINT_CANDLES = 6000
+# A full 24-hour 1 s history is 86,400 rows; the 2-day public-RPC retention
+# is the real upper bound on recoverable history.
+MAX_MINT_CANDLES = 86400
 
 _MINT_CANDLE_QUERY = """
 SELECT c.time, c.open, c.high, c.low, c.close, c.volume,
@@ -853,9 +859,10 @@ def calibrate_from_mint_history(
     mint: str,
     started_at_unix: float,
     db_path: str = _DB_PATH,
-    lookback_seconds: float = 6000.0,
+    lookback_seconds: float = 86400.0,
     tau_vr: bool = False,
     tau_scale: float = TAU_VR_SCALE,
+    min_candles: int = MIN_MINT_CANDLES,
 ) -> dict:
     """Estimate SDE coefficients from THIS TOKEN's own prior tape.
 
@@ -868,8 +875,10 @@ def calibrate_from_mint_history(
     play the same role; a chain-fetch path can extend coverage for mints the
     DB has never seen.
 
-    Returns {} when this mint has < MIN_MINT_CANDLES prior candles — the
-    caller falls through to the next calibration layer (population / DEFAULT).
+    ``min_candles`` defaults to the estimator's 20-sample floor (2026-12-04:
+    use as much prior tape as exists instead of requiring 120).  A fit below
+    that floor, or an empty history, returns ``{}`` and the caller uses the
+    next calibration layer.
     """
     if not mint:
         return {}
@@ -879,6 +888,9 @@ def calibrate_from_mint_history(
         lower = math.ceil(float(started_at_unix) - float(lookback_seconds))
         if not math.isfinite(lookback_seconds) or lookback_seconds <= 0:
             raise ValueError("lookback_seconds must be positive and finite")
+        min_candles = int(min_candles)
+        if min_candles < 20:
+            min_candles = 20
         rows = conn.execute(
             _MINT_CANDLE_QUERY, (mint, before, lower, before)
         ).fetchall()
@@ -908,7 +920,7 @@ def calibrate_from_mint_history(
         merged.setdefault(cr[0], tuple(cr))
     rows = [merged[t] for t in sorted(merged)]
 
-    if len(rows) < MIN_MINT_CANDLES:
+    if len(rows) < min_candles:
         return {}
 
     # Keep only the rolling tail (most recent physics), then build the

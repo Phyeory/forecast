@@ -32,8 +32,10 @@ from session_calibrator import (
     calibrate_from_population,
 )
 
-# Lookback default: 100 minutes of the token's prior tape.
-DEFAULT_CALIBRATION_LOOKBACK_SECONDS = 6000.0
+# Lookback default: 24 hours of the token's prior tape (public-RPC retention
+# bound).  2026-12-04 (user directive): the old 100-minute window truncated
+# aged tokens even though their pre-session history was still available.
+DEFAULT_CALIBRATION_LOOKBACK_SECONDS = 86400.0
 
 
 def calibration_window(started_at: float, params: dict) -> tuple[float, float]:
@@ -49,12 +51,15 @@ def calibration_window(started_at: float, params: dict) -> tuple[float, float]:
 
 def _init_cache_key(mint: str, cutoff: float, lookback_seconds: float,
                     tau_vr: bool, tau_scale: float, popcal_source: str,
-                    mint_enabled: bool) -> str:
+                    mint_enabled: bool, min_mint_candles: int = 20) -> str:
     """Stable snapshot key covering every input that can change the BASE.
 
     The anchor second is part of the key: a different cutoff is a different
     calibration input, not a cache hit.  Policy/merge knobs (delays, gates,
     harvest switch) are merged over the snapshot per call and are not keyed.
+    ``min_mint_candles`` IS keyed: lowering it changes which layer supplies
+    the base, so a snapshot fitted under a different floor must not be
+    replayed as if it were the same calibration.
     """
     raw = '|'.join((
         str(mint or ''),
@@ -64,6 +69,7 @@ def _init_cache_key(mint: str, cutoff: float, lookback_seconds: float,
         repr(float(tau_scale)),
         str(popcal_source or ''),
         '1' if mint_enabled else '0',
+        str(int(min_mint_candles)),
     ))
     return hashlib.sha1(raw.encode('utf-8')).hexdigest()
 
@@ -227,8 +233,15 @@ async def initialize_calibration(mint: str, started_at: float, params: dict | No
     audit['popcal_source'] = popcal_source
 
     mint_on = bool(explicit.get('v2_mintcal_enable', DEFAULT_CONFIG['v2_mintcal_enable']))
+    # 2026-12-04: use every available same-mint sample down to the estimator's
+    # 20-candle floor instead of requiring 120 and falling to population.
+    mint_min = int(explicit.get(
+        'v2_mintcal_min_candles',
+        DEFAULT_CONFIG.get('v2_mintcal_min_candles', 20)))
+    mint_min = max(20, mint_min)
+    audit['min_mint_candles'] = mint_min
     cache_key = _init_cache_key(mint, cutoff, lookback, tau_vr, tau_scale,
-                                popcal_source, mint_on)
+                                popcal_source, mint_on, mint_min)
     audit['cache_key'] = cache_key
 
     # ── replay: the live session's own snapshot wins ──────────────────────
@@ -245,7 +258,8 @@ async def initialize_calibration(mint: str, started_at: float, params: dict | No
     if not base:
         if mint_on and mint:
             base = await asyncio.to_thread(calibrate_from_mint_history, mint, cutoff,
-                                          db_path, lookback, tau_vr, tau_scale)
+                                          db_path, lookback, tau_vr, tau_scale,
+                                          mint_min)
             # Live calibrates now, while the tape still exists on chain.
             # Replay is offline by default (the RPC has pruned it anyway);
             # an explicit v2_chain_fetch_enable is the escape hatch.
@@ -278,7 +292,7 @@ async def initialize_calibration(mint: str, started_at: float, params: dict | No
                                           timeout_s=40.0), timeout=55.0)
                     base = await asyncio.to_thread(calibrate_from_mint_history, mint,
                                                   cutoff, db_path, lookback,
-                                                  tau_vr, tau_scale)
+                                                  tau_vr, tau_scale, mint_min)
                 except Exception as exc:
                     audit['chain_error'] = type(exc).__name__
             if base:
