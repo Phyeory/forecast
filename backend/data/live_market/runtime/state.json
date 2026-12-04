@@ -1,9 +1,9 @@
 {
- "saved_at": 1796380629.5416396,
+ "saved_at": 1796420208.8414605,
  "book": {
-  "equity": 95313.98,
-  "cash": 67521.64,
-  "buying_power": 330029.87,
+  "equity": 94706.39,
+  "cash": 60345.38,
+  "buying_power": 326793.81,
   "positions": [
    {
     "asset_id": "2ac633b5-b3a7-4ba6-975d-f0f1e12dd1e4",
@@ -35,15 +35,35 @@
     "qty_available": "11",
     "avg_entry_price": "650.043636",
     "side": "long",
-    "market_value": "7323.69",
+    "market_value": "7371.76",
     "cost_basis": "7150.479996",
-    "unrealized_pl": "173.210004",
-    "unrealized_plpc": "0.02422",
-    "unrealized_intraday_pl": "0",
-    "unrealized_intraday_plpc": "0",
-    "current_price": "665.79",
+    "unrealized_pl": "221.280004",
+    "unrealized_plpc": "0.03095",
+    "unrealized_intraday_pl": "48.07",
+    "unrealized_intraday_plpc": "0.00656",
+    "current_price": "670.16",
     "lastday_price": "665.79",
-    "change_today": "0"
+    "change_today": "0.00656"
+   },
+   {
+    "asset_id": "21d40833-6d13-4031-9af3-02f6a516d791",
+    "symbol": "IBM",
+    "exchange": "NYSE",
+    "asset_class": "us_equity",
+    "asset_marginable": true,
+    "qty": "26",
+    "qty_available": "26",
+    "avg_entry_price": "276.01",
+    "side": "long",
+    "market_value": "7040.8",
+    "cost_basis": "7176.26",
+    "unrealized_pl": "-135.46",
+    "unrealized_plpc": "-0.01888",
+    "unrealized_intraday_pl": "-135.46",
+    "unrealized_intraday_plpc": "-0.01888",
+    "current_price": "270.8",
+    "lastday_price": "274.67",
+    "change_today": "-0.01409"
    },
    {
     "asset_id": "fc6a5dcd-4a70-4b8d-b64f-d83a6dae9ba4",
@@ -55,15 +75,15 @@
     "qty_available": "12",
     "avg_entry_price": "618.73",
     "side": "long",
-    "market_value": "7479.96",
+    "market_value": "7508.0088",
     "cost_basis": "7424.76",
-    "unrealized_pl": "55.2",
-    "unrealized_plpc": "0.00743",
-    "unrealized_intraday_pl": "-50.16",
-    "unrealized_intraday_plpc": "-0.00666",
-    "current_price": "623.33",
+    "unrealized_pl": "83.2488",
+    "unrealized_plpc": "0.01121",
+    "unrealized_intraday_pl": "-22.1112",
+    "unrealized_intraday_plpc": "-0.00294",
+    "current_price": "625.6674",
     "lastday_price": "627.51",
-    "change_today": "-0.00666"
+    "change_today": "-0.00294"
    },
    {
     "asset_id": "a9be5ee1-9ac7-4dbc-a09e-bb4ba98a3a19",
@@ -75,15 +95,15 @@
     "qty_available": "85",
     "avg_entry_price": "112.135059",
     "side": "long",
-    "market_value": "6012.05",
+    "market_value": "5463.8",
     "cost_basis": "9531.480015",
-    "unrealized_pl": "-3519.430015",
-    "unrealized_plpc": "-0.36924",
-    "unrealized_intraday_pl": "-19.55",
-    "unrealized_intraday_plpc": "-0.00324",
-    "current_price": "70.73",
+    "unrealized_pl": "-4067.680015",
+    "unrealized_plpc": "-0.42676",
+    "unrealized_intraday_pl": "-567.8",
+    "unrealized_intraday_plpc": "-0.09414",
+    "current_price": "64.28",
     "lastday_price": "70.96",
-    "change_today": "-0.00324"
+    "change_today": "-0.09414"
    }
   ],
   "paper": true
@@ -186,7 +206,7 @@
   "GS": 0,
   "HD": 0,
   "HON": 0,
-  "IBM": 0,
+  "IBM": 1,
   "INTC": 0,
   "JNJ": 0,
   "JPM": 0,
@@ -236,25 +256,13 @@
    "late": false,
    "booked_qty": 1.0
   },
-  "IBM": {
-   "desired": 1,
-   "reason": "signal_1796274000",
-   "signal_close": 274.835,
-   "late": false,
-   "submitted": true,
-   "order_id": "c9b230a2-5c6a-4dec-86bc-9f1bcaa56961",
-   "target_qty": 26.013575417978068,
-   "stroke_price": 274.835,
-   "stroke_qty": 26.0
-  },
   "MSTR": {
    "desired": 1,
    "reason": "state_sync",
    "submitted": true,
-   "order_id": "b96674bd-875e-4f97-abfa-4444a694ca9a",
-   "target_qty": 84.99842872191013,
-   "late": false,
-   "booked_qty": 6.0
+   "order_id": "652b5a05-adfe-48eb-a0dd-5da8e62218cb",
+   "target_qty": 100.12810869871706,
+   "late": false
   }
  }
 }
