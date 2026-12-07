@@ -133,6 +133,11 @@ graph TD
   mint AND its creator in `feed_data.db::rug_blacklist` (self-computed — our own tape
   verdict), and the feed also refuses mints already recorded in the last
   `dedupe_recent_hours` (6 h), so a restart cannot re-feed a rug or a duplicate tape.
+  **2026-12-06 final-pass blacklist:** the collapse almost always lands in the tape's
+  FINAL 60 s (all 14 fed rugs), so when another guard won the race (mcap floor /
+  pool drain) the old loop exited on cancellation before scoring the finished tape
+  (3/14 blacklisted). After cancellation the loop now runs ONE final verdict pass and
+  blacklists the rug without stopping anything (`final_pass: true` in the event vector).
   Recordings are never auto-deleted. The mcap floor is now RELATIVE as well as
   absolute (`mcap_floor_frac` 0.15, hot-swappable): effective floor =
   max($3k, first-observed mcap × frac) — the hardcoded $3k never caught e.g. a
@@ -150,10 +155,80 @@ graph TD
   10-min cache (a cached verdict is a miss when the screen params changed). Hard
   limits: top1 5% / top10 30% / dev 3% (Setuh's 4% is the score's full-weight point;
   4.2% is measurement noise, not a bundle).
+  **2026-12-06 feed-quality policy** (user directive: feed as much as possible with
+  good volume, eliminate rugs; slightly clustered/bundled is fine as long as it does
+  not govern the price dynamic). Measured on the 7-day feed+tape join: **every fed
+  rug was a vertical-pump apex** (14 rug tapes median 1h change +2,808% vs +68% clean)
+  and had LOW cluster metrics (top1 ≤4.9%, launch/fresh clusters ≤15%) — the bundle
+  caps were costing volume without preventing rugs. Therefore: single-fingerprint
+  caps relaxed to ≤22% (aged 25%) and a **union cap** added — the union of the
+  identical/balance/funder/launch/fresh member sets over the top-20 window must stay
+  ≤35% (aged 40%) of supply; only a complex that can own the price dynamic is
+  rejected. The chase gate is BACK: `max_price_change_1h_pct` 300% plus
+  `max_price_change_5m_pct` 25% (the 5m apex gate); every fed rug was a vertical
+  pump, so both windows are enforced at discovery. Shape floors are now
+  mcap $75k / liquidity $15k / 750 holders / 300 swaps (the measured bad cohort
+  was $34k / 557 holders; the good cohort $140k / 1,557 holders), and
+  `min_liquidity_usd` is never auto-tuned DOWN. Non-WSOL PumpSwap quotes
+  (xStock / WBTC / PUMP) are now priceable end-to-end: the RPC client converts
+  quote volume/price/depth via `quote_usd/SOL_usd`, and the chain parser takes
+  `quote_mint/quote_to_sol` so calibration candles land on the same SOL basis.
+  They reach the same tape/holder screen—no venue-level discard. Read-only
+  recheck of 115 labelled outcomes: 33 had a ≥50% drawdown or price death
+  before the floors; among the tokens passing the floors, zero did.
+  **Policy is FROZEN (2026-12-06)** — these are plateau bounds, not per-token
+  fits. Chronological audit: early half 0 severe failures in 6 selected vs
+  19/57 baseline; late half 0 in 14 vs 14/58; Fisher p=0.0036 on the full
+  cohort. Moving any single floor ±20% shifts the selected set smoothly.
+  Do not retune against this same `feed_outcomes` table; future changes need a
+  genuinely forward holdout. Three implementation fixes followed from live
+  audits, not outcome fitting: (1) GMGN's own top10/bundler/insider/entrapment/
+  dev/sniper indicator gates are actually OFF now (defaults None, dashboard
+  fields blank) — they were dropping rows before the chain screen ran;
+  (2) auto-tune may tighten volume/swaps but never lower them below the user's
+  quality floors (Suzy: $16k/h, 255 swaps had been admitted by a 0.5× cold-
+  venue scale); (3) candidates are ranked by CURRENT traded volume, with the
+  bundle proxy only as a tie-break, so probe/screen budget goes to real movers.
+  Dead-coin guard: autofeed spawns whose live source is DexScreener price-polling
+  are REFUSED (retry once) — that stream emits constant-price, zero-volume candles;
+  and an idle session with no REAL trade for `no_trade_stop_seconds` (180 s) stops
+  via `no_trade_volume`.
+  **`market_quality.py`** — pre-feed tape probe (newest 200 PumpSwap swaps, ≤20 s):
+  rejects thin tape (<20 swaps), dust farms, single-actor tapes (<15 distinct
+  signer wallets) and one-wallet volume control (>65%); an unavailable probe never
+  feeds. The probe runs before the holder screen, six candidates CONCURRENTLY per
+  tick, with a 90 s retry backoff and a 300 s pass cache so flaky RPC does not
+  starve the queue. The GMGN 5m membership/enrichment call is RETIRED: it was
+  only a liveness proxy and discarded healthy tapes on arbitrary bucket edges
+  (67 swaps vs a 75 cutoff). Liveness is the token's own tape probe. The loop
+  schedules the next tick from TICK START, so a slow screen cannot silently halve
+  the discovery cadence. **Graduation firehose:** `pumpfun_client.MigrationStream`
+  subscribes global PumpPortal `subscribeMigration`; mints are buffered for 30 min
+  and the 20 s qualifier requalifies each from its own WSOL PumpSwap pair
+  (mcap/liq/1h volume/1h swaps), spending a GMGN `token info` call only after the
+  pool shape passes, then queues the Candidate ahead of the GMGN backlog. The
+  top-100 trending list alone saturates after its first pass and was the reason
+  the feed went to zero once its initial ~9 SOL names were fed/rejected. Only
+  `pump_amm` is admitted: the tape/calibration parser cannot price other venues.
+  **`market trenches --type completed`** now uses the GMGN call previously spent
+  on the 5m window (discovery stays at two calls/min). Rows are filtered to
+  pump_amm pools (any quote asset priceable to SOL), no age cap;
+  every survivor is enriched from its own DexScreener pool and re-gated on the
+  CURRENT 1h/5m volume, swaps and price change (the old volume_24h/24 average
+  promoted stale names), then the direct tape probe is the liveness check. This
+  found WBTC and QROLL while both passed the tape probe and were absent from the
+  trending top-100. Discovery is now exactly ONE trending + ONE trenches call
+  per minute (the retired 5m call's budget); never add a third poll — that burst
+  returns HTTP 429.
 - **`pumpfun_client.py`** — mint/pool resolution + streaming (PumpPortal WS, pump.fun REST,
   RPC `accountSubscribe` vault-diff, DexScreener), `Semaphore(8)`. FD-leak fix (4731969):
   `stop()` force-closes the aiohttp session — do not remove. Hub resolves per-mint
   PumpSwap virtual quote reserves (iter94) so pool-era prints are on the executable basis.
+  Non-WSOL quotes (xStock/WBTC/PUMP) are converted onto the SOL basis via
+  `quote_usd/SOL_usd`; the same conversion is used by the chain parser
+  (`quote_mint/quote_to_sol`) and the pre-feed tape probe. Gate:
+  `analysis/test_pumpswap_non_wsol.py` (6/6 green), plus a live OPCAT probe
+  showing 120 historical swaps/79 calibration candles end-to-end.
 - **`pool_virtual_reserves.py`** — iter94 V resolver (DexScreener pair → pool decode),
   sidecar cache (`pool_virtual_resolves` in price_data.db), `prewarm_mints()` for batch
   workers (hooked in `run_backtest_batch`).
@@ -165,7 +240,10 @@ graph TD
   `holder_flow_latency_seconds`, per-trade JSON).
 - **`live_trader.py`** — Jupiter V1 Lite + `solders`. Blocked launches retry every
   state/boundary/settle; BUY may queue while prior trade settles. Mcap-floor breach =
-  emergency sell + entry block + terminate (idle breach = immediate terminate). Fill-anchor
+  emergency sell + entry block + terminate (idle breach = immediate terminate).
+  Fast rug guard (2026-12-02, tightened 2026-12-06): pool quote-vault drain ≥35% in
+  90 s (was 50% — above every observed rug) = the same emergency path, at the drain
+  instead of at ref×0.15 (−85%). Fill-anchor
   booking (iter91b): books BT-identical fills, journals wallet truth as `cash_*`;
   first-buy account rent journaled separately (`rent_sol`), `exit_price_actual` = ledger
   price (iter94). Display truth (iter95, GLM-FIX): `starting_balance` set-once
@@ -278,6 +356,17 @@ post-iter72 ~full.
   vault parse on the executable `(quote_vault+V)/base_vault` basis (pool_sol = raw quote
   vault), `max_sigs` truncates the newest window instead of dropping the account, and
   cutoffs older than `_RETENTION_SECONDS` (2 d) skip the fetch.
+  **2026-12-06 "as much mint history as possible" (user directive after the
+  `mint_history_required` refusals):** (1) indexed methods — `getSignaturesForAddress`,
+  `getTokenLargestAccounts`, … — are rejected when a leg answers HTTP-200 with an
+  EMPTY page and the next endpoint is tried (`_INDEXED_METHODS` in `_rpc_call`;
+  measured: a hot curve PDA returned 0 from publicnode and 1000 from mainnet-beta at
+  the same second — that silent degradation was the refusal cause, not missing
+  history); (2) every early-ended scan KEEPS its newest contiguous prefix (failed
+  page / unknown blockTime / repeated cursor / page budget) instead of discarding the
+  surface — `usable=True`; only a scan with zero signatures falls through;
+  (3) the PumpSwap pool is resolved BEFORE the scans and both surfaces run
+  CONCURRENTLY, so a hot curve walk can no longer starve the pool surface.
   Live snapshots the RAW layer output into `calibration_init_cache` (`main.py` passes
   `persist_result=True`; anchor = the auto-recording's `started_at`). Rows are
   PERMANENT (no TTL/pruning — delete manually with SQL); the chain window is gone
@@ -300,6 +389,7 @@ post-iter72 ~full.
 - `test_live_parity.py` (parity gate), `test_exit_delay_hold_reset.py`,
   `test_signal_capture.py`, `test_client_fd_leak.py`,
   `test_pool_virtual_reserves.py` (iter94 effective-basis gate),
+  `test_pumpswap_non_wsol.py` (quote→SOL basis gate),
   `test_display_truth.py` (iter95 wallet-Δ gate), `test_first_buy_rent_preflight.py`.
   Standard run = command block above. Rot note (verified 2026-09-27 on pristine tree):
   8 failures in `test_live_chain_parity.py` + `test_real_entry_basis.py` target the

@@ -676,11 +676,16 @@ class LiveTrader:
         self._mcap_ref_usd: float = 0.0
         self._last_market_cap_usd: float = 0.0
         # 2026-12-02 fast rug guard: a pool-liquidity collapse inside a short
-        # window is the on-chain rug signature (LP pull / dev dump).  50%
-        # drain within 90 s triggers the SAME emergency path as the mcap
-        # floor, but at the drain instead of at ref x 0.15 (-85%).
+        # window is the on-chain rug signature (LP pull / dev dump).  A drain
+        # within 90 s triggers the SAME emergency path as the mcap floor, but
+        # at the drain instead of at ref x 0.15 (-85%).
+        # 2026-12-06: 50% was calibrated above every observed rug — all 14
+        # fed rug tapes lost 6-49% of pool SOL at the collapse, so the guard
+        # fired on NONE of them.  35% (≈one third of the quote vault gone in
+        # 90 s) is still far beyond ordinary sell pressure on a live tape and
+        # catches 8/14 without touching the mcap floor.
         self._pool_sol_win: list[tuple[float, float]] = []
-        self.rug_pool_drain_pct: float = 0.50
+        self.rug_pool_drain_pct: float = 0.35
         self.rug_pool_drain_window_s: float = 90.0
         self.rug_pool_drain_min_span_s: float = 10.0
         self.mcap_stop_triggered: bool = False   # set True once triggered

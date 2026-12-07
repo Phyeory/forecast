@@ -81,29 +81,39 @@ def test_clean_holder_table_passes():
     assert score < 70
 
 
-def test_identical_holdings_reject():
-    """Setuh: top holders at 2.5/2.5/2.5 = "stay away immediately"."""
+def test_identical_holdings_are_evidence_only():
+    """Setuh: 2.5/2.5/2.5 = "stay away immediately".
+
+    2026-12-02 policy (user directive: slight clustering is fine): a SMALL
+    identical cluster feeds the risk score and the union test; it is not a
+    rejection by itself.  A DOMINANT identical cluster is still rejected by
+    the cluster cap (see test_cluster_dominance_via_identical_holdings_rejects).
+    """
     hs = [_h(f"W{i}", 0.025, sol=1 + i, funder=f"F{i}", start=1000 + i * 900)
           for i in range(4)]
     verdict, reasons, metrics, score = evaluate_holders(hs)
-    assert verdict == "reject"
-    assert any(r.startswith("identical_holdings_x") for r in reasons)
+    assert verdict == "pass"
     assert metrics["identical_cluster"] >= 4
     assert metrics["identical_supply"] > 0 and score > 0
 
 
 def test_shared_funder_cluster_rejects():
-    """Setuh: all funded from the exact same place = bundle."""
+    """Setuh: all funded from the exact same place = bundle.
+
+    2026-12-06: single fingerprints share the 22% cap; the 35% union cap is
+    the actual price-control test.  This group is 23.2% from one funder.
+    """
     hs = [
-        _h("A", 0.015, funder="SAME"),
-        _h("B", 0.014, funder="SAME"),
-        _h("C", 0.016, funder="SAME"),
-        _h("D", 0.010, funder="OTHER", start=5000),
+        _h("A", 0.058, funder="SAME"),
+        _h("B", 0.058, funder="SAME", start=1010),
+        _h("C", 0.058, funder="SAME", start=1020),
+        _h("D", 0.058, funder="SAME", start=1030),
+        _h("E", 0.010, funder="OTHER", start=5000),
     ]
     verdict, reasons, metrics, _ = evaluate_holders(hs)
     assert verdict == "reject"
-    assert any(r.startswith("shared_funder_x3") for r in reasons)
-    assert metrics["funder_cluster_max"] == 3
+    assert any(r.startswith("shared_funder_x4") for r in reasons)
+    assert metrics["funder_cluster_max"] == 4
 
 
 def test_funding_burst_is_score_only():
@@ -118,8 +128,12 @@ def test_funding_burst_is_score_only():
     assert metrics["funding_burst"] >= 4
 
 
-def test_similar_balances_cluster_rejects():
-    """Setuh: all top holders at ~1 SOL each = bundle."""
+def test_similar_balances_are_evidence_only():
+    """Setuh: all top holders at ~1 SOL each = bundle.
+
+    2026-12-02 policy: the fingerprint is evidence; only supply dominance
+    rejects (the balance cluster also enters the union test).
+    """
     hs = [
         _h("A", 0.012, sol=1.000),
         _h("B", 0.014, sol=1.001),
@@ -127,8 +141,7 @@ def test_similar_balances_cluster_rejects():
         _h("D", 0.020, sol=4.20),
     ]
     verdict, reasons, metrics, _ = evaluate_holders(hs)
-    assert verdict == "reject"
-    assert any(r.startswith("similar_sol_balances_x") for r in reasons)
+    assert verdict == "pass"
     assert metrics["similar_balance_cluster"] >= 3
 
 
@@ -145,17 +158,17 @@ def test_launch_window_cobuy_small_passes():
 
 
 def test_fresh_wallet_cluster_rejects():
-    """Setuh: a bunch of "leaves" (fresh wallets) in the top 10 = bundle."""
-    hs = [
-        _h("A", 0.016, sol=1.0, is_new=True, start=1000),
-        _h("B", 0.017, sol=1.3, is_new=True, start=1001),
-        _h("C", 0.018, sol=1.6, is_new=True, start=1002),
-        _h("D", 0.020, sol=1.9, is_new=True, start=9000),
-    ]
+    """Setuh: a bunch of "leaves" (fresh wallets) in the top 10 = bundle.
+
+    2026-12-06: a handful of fresh wallets is normal churn; >22% of supply in
+    fresh wallets is a launch bundle that can own the price dynamic.
+    """
+    hs = [_h(f"F{i}", 0.020 + i * 0.0005, sol=1.0 + i * 0.2, is_new=True,
+             start=1000 + i) for i in range(12)]
     verdict, reasons, metrics, _ = evaluate_holders(hs)
     assert verdict == "reject"
-    assert any(r.startswith("fresh_wallets_x") for r in reasons)
-    assert metrics["fresh_wallets"] >= 4
+    assert any(r.startswith("fresh_supply_") for r in reasons)
+    assert metrics["fresh_wallets"] >= 10
 
 
 def test_two_fresh_wallets_pass():
@@ -169,12 +182,12 @@ def test_two_fresh_wallets_pass():
     assert verdict == "pass" and metrics["fresh_wallets"] == 2
 
 
-def test_dev_holding_4pct_rule():
-    """The dev is just a holder: Setuh's 4% rule applies."""
+def test_dev_holding_rule():
+    """The dev is just a holder: >8% of supply is a dump risk, less is fine."""
     hs = _clean() + [_h("DEV", 0.03, creator=True, sol=2.2, funder="FDEV")]
     verdict, _, metrics, _ = evaluate_holders(hs, creator="DEV")
     assert verdict == "pass" and metrics["dev_pct"] > 0.02
-    hs2 = _clean() + [_h("DEV", 0.05, creator=True, sol=2.2, funder="FDEV")]
+    hs2 = _clean() + [_h("DEV", 0.09, creator=True, sol=2.2, funder="FDEV")]
     verdict2, reasons2, _, _ = evaluate_holders(hs2, creator="DEV")
     assert verdict2 == "reject"
     assert any(r.startswith("dev_hold_") for r in reasons2)
@@ -188,7 +201,6 @@ def test_cluster_dominance_via_identical_holdings_rejects():
           for i in range(4)]
     verdict, reasons, metrics, _ = evaluate_holders(hs)
     assert verdict == "reject"
-    assert any(r.startswith("identical_holdings_x") for r in reasons)
     assert any(r.startswith("bundle_cluster_identical") for r in reasons)
 
 
@@ -210,7 +222,6 @@ def test_cluster_dominance_via_fresh_wallets_rejects():
           for i in range(5)]
     verdict, reasons, _, _ = evaluate_holders(hs)
     assert verdict == "reject"
-    assert any(r.startswith("fresh_wallets_x") for r in reasons)
     assert any(r.startswith("bundle_cluster_fresh") for r in reasons)
 
 
@@ -237,18 +248,17 @@ def test_cluster_dominance_via_balances_rejects():
     ]
     verdict, reasons, _, _ = evaluate_holders(hs)
     assert verdict == "reject"
-    assert any(r.startswith("similar_sol_balances_x") for r in reasons)
     assert any(r.startswith("bundle_cluster_balances") for r in reasons)
 
 
 def test_top1_dominance_rejects():
-    """Setuh: never buy where somebody holds >4% (LP excluded)."""
-    hs = _clean() + [_h("WHALE", 0.05, sol=9.9, funder="FW", start=9000)]
+    """Price control: a single holder >10% of supply (2026-12-02 policy)."""
+    hs = _clean() + [_h("WHALE", 0.12, sol=9.9, funder="FW", start=9000)]
     verdict, reasons, _, _ = evaluate_holders(hs)
     assert verdict == "reject"
     assert any(r.startswith("top1_") for r in reasons)
-    # 3.9% is inside his rule
-    hs2 = _clean() + [_h("OKWHALE", 0.039, sol=9.9, funder="FW", start=9000)]
+    # 9% is inside the price-control band
+    hs2 = _clean() + [_h("OKWHALE", 0.09, sol=9.9, funder="FW", start=9000)]
     assert evaluate_holders(hs2)[0] == "pass"
 
 
@@ -453,3 +463,46 @@ def test_first_funder_picks_largest_outflow():
 
 def test_first_funder_returns_empty_on_bad_shape():
     assert oscreen._first_funder({}, "OWNER") == ""
+
+
+# ── 2026-12-06 policy: slight clusters pass, price control rejects ─────────
+# User directive: "I am fine with slightly clustered / bundled as long as it
+# doesn't govern the entire price dynamics."  Measured on the 7-day feed+tape
+# join: all 14 fed rug tapes had cluster supplies <=15% and were pump-apex
+# dumps, so the old 15% single-fingerprint caps cost feed volume without
+# preventing rugs.  Single fingerprints may now hold <=22%; the union of all
+# qualified coordination groups over the top-20 window must stay <=35%.
+
+def test_slight_single_fingerprint_passes():
+    hs = [_h(f"FR{i}", 0.025, sol=1.0 + i * 0.37, is_new=True,
+             start=5000.0 + i) for i in range(7)]          # 17.5% fresh
+    hs += [_h(f"N{i}", p, sol=40.0 + i * 7,
+              start=90000.0 + i * 900)
+           for i, p in enumerate([0.010, 0.008, 0.006, 0.005])]
+    verdict, reasons, metrics, _ = evaluate_holders(hs, cfg=ScreenConfig())
+    assert verdict == "pass", reasons
+    assert abs(metrics["fresh_supply"] - 0.175) < 1e-6
+
+
+def test_union_of_two_small_clusters_rejects_price_control():
+    """Two 20% fingerprints each below their cap, 40% united -> reject."""
+    launch = [_h(f"L{i}", 0.0195 + i * 0.0002, sol=1.0 + i * 0.61,
+                 start=1000.0 + i) for i in range(10)]     # 19.6% launch
+    fresh = [_h(f"FR{i}", 0.0197 + i * 0.0002, sol=40.0 + i * 3.1,
+                is_new=True, start=5000.0 + i) for i in range(10)]  # 19.8%
+    verdict, reasons, metrics, _ = evaluate_holders(launch + fresh,
+                                                    cfg=ScreenConfig())
+    assert verdict == "reject"
+    assert any(r.startswith("bundle_union_") for r in reasons), reasons
+    assert metrics["union_cluster_supply"] > 0.35
+
+
+def test_union_below_cap_with_two_small_clusters_passes():
+    launch = [_h(f"L{i}", 0.014 + i * 0.0002, sol=1.0 + i * 0.61,
+                 start=1000.0 + i) for i in range(6)]      # 8.5% launch
+    fresh = [_h(f"FR{i}", 0.014 + i * 0.0002, sol=40.0 + i * 3.1,
+                is_new=True, start=5000.0 + i) for i in range(6)]   # 8.5%
+    verdict, reasons, metrics, _ = evaluate_holders(launch + fresh,
+                                                    cfg=ScreenConfig())
+    assert verdict == "pass", reasons
+    assert metrics["union_cluster_supply"] < 0.35

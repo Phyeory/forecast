@@ -77,16 +77,30 @@ class ScreenConfig:
     # vs "multiple different wallets holding 6% clusters" = bad; identical
     # top-10 holdings (2.5/2.5/2.5) = "stay away immediately"; all top
     # holders at ~1 SOL = bundle; all funded from the same place = bundle.
+    #
+    # 2026-12-06 policy (user directive: "I am fine with slightly clustered /
+    # bundled as long as it doesn't govern the entire price dynamics"):
+    # a SINGLE coordination fingerprint up to 22% of supply is allowed; what
+    # rejects is a coordinated complex that TOGETHER controls the float
+    # (`union_cluster_max_supply`, computed over the top-20 window) or one
+    # holder/dev that can single-handedly move price.  The old 15% caps
+    # rejected 15.1-17.6% clusters — measured benign for these tapes: all 14
+    # fed rug tapes had cluster supplies ≤15% and were pump-apex dumps, so
+    # the bundle caps were costing feed volume without preventing rugs.
     max_top1_pct: float = 0.10            # price-control: single holder >10%
     max_top10_pct: float = 0.50           # (no Setuh number; safety net)
-    dominant_cluster_supply: float = 0.15  # only a cluster that can move price
+    dominant_cluster_supply: float = 0.22  # one fingerprint may hold ≤22%
     max_dev_hold_pct: float = 0.08        # dev >8% is a dump risk; small stakes fine
     identical_min_holders: int = 3        # 2.5/2.5/2.5 = "stay away immediately"
     identical_rel_tol: float = 0.02
 
     # ── Setuh check 2: funding source ─────────────────────────────────────
     funder_cluster_min: int = 3           # >=3 holders from one funder ...
-    funder_cluster_max_supply: float = 0.10   # funded cluster >10% = control
+    # 2026-12-06 consistency: same 22% single-fingerprint bound as
+    # identical/balance/launch/fresh.  The 35% UNION cap remains the actual
+    # price-control test; 15-20% shared funding is a slight cluster allowed
+    # by the user directive.
+    funder_cluster_max_supply: float = 0.22
     funding_burst_window_s: float = 600.0
     funding_burst_min: int = 3            # >=3 funded inside 10 min
     # ── Setuh check 3: SOL-balance similarity ─────────────────────────────
@@ -96,11 +110,19 @@ class ScreenConfig:
     # ── Setuh check 4 / launch bundle ─────────────────────────────────────
     launch_window_s: float = 60.0
     launch_bundle_min: int = 4
-    launch_bundle_max_supply: float = 0.15
+    launch_bundle_max_supply: float = 0.22
     # ── Fresh wallets ─────────────────────────────────────────────────────
     fresh_min_pct: float = 0.015          # each fresh wallet holds >=1.5%
     fresh_min_count: int = 4              # "a fuck ton of leaves" in the top 10
-    fresh_max_supply: float = 0.15
+    fresh_max_supply: float = 0.22
+    # ── Union cluster (price control) ─────────────────────────────────────
+    # The price-control test: the UNION of every qualified coordination group
+    # (identical / balance / funder / launch / fresh) over the top-20 holders,
+    # each wallet counted once.  Individual fingerprints below the cap are
+    # fine; a coordinated complex above `union_cluster_max_supply` can dump
+    # enough of the float to own the price dynamic — rejected.
+    union_cluster_window: int = 20
+    union_cluster_max_supply: float = 0.35
     # ── Aged-token scaling: on a week-old token the top holders are
     # legitimately recent wallets and accumulated whales, so the dominance
     # limits relax further.  Coordination evidence stays score-only at every
@@ -108,9 +130,10 @@ class ScreenConfig:
     aged_token_hours: float = 24.0
     aged_top1_pct: float = 0.10
     aged_top10_pct: float = 0.65
-    aged_dominant_cluster_supply: float = 0.15
+    aged_dominant_cluster_supply: float = 0.25
     aged_fresh_min_count: int = 6
-    aged_fresh_max_supply: float = 0.20
+    aged_fresh_max_supply: float = 0.25
+    aged_union_cluster_max_supply: float = 0.40
 
     # ── Data path ─────────────────────────────────────────────────────────
     require_holder_data: bool = False
@@ -395,6 +418,65 @@ def evaluate_holders(
         reasons.append(
             f"bundle_cluster_{dom_kind}_{dom_supply*100:.1f}pct")
 
+    # ── Union cluster: does the coordinated complex CONTROL the float? ────
+    # User policy 2026-12-06: a single small fingerprint is acceptable; what
+    # is not acceptable is a coordinated complex that can dump enough supply
+    # to own the price dynamic.  Union over the top-N window (default 20 —
+    # a bundle can sit just below the top 10), each wallet counted once.
+    win = hs[:max(0, int(cfg.union_cluster_window))]
+    union_owners: set[str] = set()
+    if win:
+        # identical holdings
+        w_pcts = [h["pct"] for h in win]
+        for c in _cluster_by(w_pcts, cfg.identical_rel_tol):
+            if len(c) >= cfg.identical_min_holders:
+                union_owners.update(win[i]["owner"] for i in c)
+        # similar SOL balances
+        w_sol = [h for h in win if h["sol"] > 0]
+        if len(w_sol) >= cfg.balance_cluster_min:
+            sols = [h["sol"] for h in w_sol]
+            for c in _cluster_by(sols, cfg.balance_rel_tol):
+                if len(c) >= cfg.balance_cluster_min \
+                        and min(sols[i] for i in c) <= cfg.balance_max_sol:
+                    union_owners.update(w_sol[i]["owner"] for i in c)
+        # shared funder
+        w_by_funder: dict[str, list[dict]] = {}
+        for h in win:
+            if not h.get("funder"):
+                continue
+            fname = (h.get("funder_name") or "").lower()
+            if any(tok in fname for tok in EXCHANGE_FUNDER_TOKENS):
+                continue
+            w_by_funder.setdefault(h["funder"], []).append(h)
+        for group in w_by_funder.values():
+            if len(group) >= cfg.funder_cluster_min:
+                union_owners.update(g["owner"] for g in group)
+        # launch-window co-buys
+        w_starts = sorted(h["start_holding_at"] for h in win
+                          if h["start_holding_at"] > 0)
+        if w_starts:
+            w0 = w_starts[0]
+            w_launch = [h for h in win
+                        if h["start_holding_at"] > 0
+                        and h["start_holding_at"] - w0 <= cfg.launch_window_s]
+            if len(w_launch) >= cfg.launch_bundle_min:
+                union_owners.update(h["owner"] for h in w_launch)
+        # fresh wallets
+        w_fresh = [h for h in win
+                   if (h["is_new"] or "fresh_wallet" in h["tags"])
+                   and h["pct"] >= cfg.fresh_min_pct]
+        if len(w_fresh) >= fresh_min:
+            union_owners.update(h["owner"] for h in w_fresh)
+    union_supply = sum(h["pct"] for h in win if h["owner"] in union_owners)
+    union_cap = (cfg.aged_union_cluster_max_supply if aged
+                 else cfg.union_cluster_max_supply)
+    metrics["union_cluster_members"] = len(union_owners)
+    metrics["union_cluster_supply"] = round(union_supply, 6)
+    metrics["union_cluster_max_supply"] = union_cap
+    if union_supply > union_cap:
+        reasons.append(
+            f"bundle_union_{len(union_owners)}x_{union_supply*100:.1f}pct")
+
     # dev dominance (Setuh: a dev can only naturally buy 3-4%)
     if dev_pct > cfg.max_dev_hold_pct:
         reasons.append(f"dev_hold_{dev_pct*100:.1f}pct")
@@ -405,12 +487,13 @@ def evaluate_holders(
     score_funder = funder_supply if funder_max >= 2 else 0.0
     score_launch = launch_supply if launch_max >= 2 else 0.0
     score = 100.0 * (
-        0.20 * ratio(top1, max_top1)
-        + 0.15 * ratio(top10_sum, max_top10)
-        + 0.25 * ratio(max(dom_supply, score_funder), cluster_cap)
-        + 0.15 * ratio(fresh_supply, fresh_supply_cap)
-        + 0.15 * ratio(score_launch, cfg.launch_bundle_max_supply)
+        0.18 * ratio(top1, max_top1)
+        + 0.12 * ratio(top10_sum, max_top10)
+        + 0.20 * ratio(max(dom_supply, score_funder), cluster_cap)
+        + 0.12 * ratio(fresh_supply, fresh_supply_cap)
+        + 0.13 * ratio(score_launch, cfg.launch_bundle_max_supply)
         + 0.10 * ratio(identical_supply, cluster_cap)
+        + 0.15 * ratio(union_supply, union_cap)
     )
     if bal_max >= cfg.balance_cluster_min:
         score = min(100.0, score + 10.0)
@@ -801,7 +884,11 @@ class OrganicScreen:
             "fresh_min_pct": c.fresh_min_pct,
             "fresh_min_count": c.fresh_min_count,
             "fresh_max_supply": c.fresh_max_supply,
-            "max_dev_hold_pct": c.max_dev_hold_pct,
+            "aged_fresh_max_supply": c.aged_fresh_max_supply,
+            "aged_fresh_min_count": c.aged_fresh_min_count,
+            "union_cluster_window": c.union_cluster_window,
+            "union_cluster_max_supply": c.union_cluster_max_supply,
+            "aged_union_cluster_max_supply": c.aged_union_cluster_max_supply,
             "enforce_hard": c.enforce_hard,
             "enforce_score": c.enforce_score,
             "score_threshold": c.score_threshold,
@@ -876,6 +963,15 @@ class OrganicScreen:
             "max_fetches_per_tick": self.cfg.max_fetches_per_tick,
             "max_top1_pct": self.cfg.max_top1_pct,
             "max_top10_pct": self.cfg.max_top10_pct,
+            # 2026-12-06 price-control policy: single fingerprints ≤22%,
+            # union of the top-20 coordination sets ≤35% (aged: 25%/40%).
+            "dominant_cluster_supply": self.cfg.dominant_cluster_supply,
+            "fresh_max_supply": self.cfg.fresh_max_supply,
+            "launch_bundle_max_supply": self.cfg.launch_bundle_max_supply,
+            "funder_cluster_max_supply": self.cfg.funder_cluster_max_supply,
+            "union_cluster_window": self.cfg.union_cluster_window,
+            "union_cluster_max_supply": self.cfg.union_cluster_max_supply,
+            "aged_union_cluster_max_supply": self.cfg.aged_union_cluster_max_supply,
             "fetches": self.fetches,
             "cache_hits": self.cache_hits,
             "last_error": self.last_error,

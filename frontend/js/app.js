@@ -2723,6 +2723,7 @@ function afHandleStatus(snap) {
       .map(([k, v]) => `${k}:${v}`).join("  ");
     afScreenSummary.textContent =
       `Screen pass=${vt.pass || 0} reject=${vt.reject || 0} unavailable=${vt.unavailable || 0}` +
+      ` · tape-rejected=${snap.total_rejected_tape || 0}` +
       ` · fed-not-started=${snap.total_fed_not_started || 0}` +
       ` · stale-dropped=${(snap.total_dropped_stale || 0) + (snap.spawn_dropped_stale || 0)}` +
       ` · spawn-failed=${snap.spawn_failed || 0}` +
@@ -2815,9 +2816,11 @@ function afRenderRowHTML(c) {
   };
   const fmtPct = (n) => (n != null && n > 0) ? (n * 100).toFixed(1) + "%" : "—";
   const fmtBool = (b, okWhenFalse = true) => {
-    const cls = (b === false) ? (okWhenFalse ? "af-flag-ok" : "af-flag-bad") : "af-flag-bad";
-    const lbl = (b === false) ? "✓" : "✗";
-    return `<span class="${cls}">${lbl}</span>`;
+    // "okWhenFalse" describes the *good* state: false is good for
+    // is_wash_trading, true is good for renounced_mint/freeze.
+    const good = okWhenFalse ? (b === false) : (b === true);
+    const cls = good ? "af-flag-ok" : "af-flag-bad";
+    return `<span class="${cls}">${good ? "✓" : "✗"}</span>`;
   };
   return `
     <div class="af-candidate" data-mint="${c.mint}">
@@ -2965,6 +2968,7 @@ const AF_FIELD_MAP = [
   ["af-min-age-min", "min_migrated_age_minutes", "float"],
   ["af-max-age-min", "max_migrated_age_minutes", "float"],
   ["af-max-1h-pump", "max_price_change_1h_pct", "float"],
+  ["af-max-5m-pump", "max_price_change_5m_pct", "float"],
   ["af-max-dev-hold", "max_dev_team_hold_rate", "float"],
   ["af-max-sniper-hold", "max_top70_sniper_hold_rate", "float"],
   ["af-screen-enabled", "organic_screen_enabled", "bool"],

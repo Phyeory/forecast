@@ -32,7 +32,7 @@ def _row(**over) -> dict:
     base = {
         "address": MINT,
         "name": "Test Token", "symbol": "TST",
-        "market_cap": 200_000.0, "liquidity": 6_000.0, "holder_count": 60,
+        "market_cap": 200_000.0, "liquidity": 20_000.0, "holder_count": 1_000,
         "smart_degen_count": 150, "swaps": 1_000, "volume": 30_000.0,
         "exchange": "pump_amm", "top_10_holder_rate": 0.2, "rug_ratio": 0.05,
         "bundler_rate": 0.05, "insider_rate": 0.1, "rat_trader_amount_rate": 0.1,
@@ -40,6 +40,8 @@ def _row(**over) -> dict:
         "is_wash_trading": False, "is_honeypot": False,
         "renounced_mint": True, "renounced_freeze_account": True,
         "creator": "Creator" + "c" * 30,
+        "price_change_percent1h": 10.0,   # chase gate (2026-12-06)
+        "price_change_percent5m": 2.0,    # blow-off gate (2026-12-06)
         "creation_timestamp": int(time.time()) - 600,
         "open_timestamp": int(time.time()) - 600,
     }
@@ -67,6 +69,7 @@ def test_cap_allows_start_below_limit_and_unlimited():
 def _make_feed(monkeypatch, **over) -> AutoFeed:
     cfg = AutofeedConfig()
     cfg.organic_screen_enabled = False       # no GMGN CLI in unit tests
+    cfg.tape_quality_enabled = False         # no RPC in unit tests
     for k, v in over.items():
         setattr(cfg, k, v)
     monkeypatch.setattr(autofeed.feed_store, "record_event",

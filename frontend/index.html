@@ -484,8 +484,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min MCap ($) — absolute floor</label>
-                <input id="af-min-mcap" type="number" class="form-input" value="20000" step="1000" min="0"
-                  title="Lower bound only. The live floor is the SOL-anchored graduation mcap (~$30k at SOL=$72)." />
+                <input id="af-min-mcap" type="number" class="form-input" value="75000" step="5000" min="0"
+                  title="Quality floor: tokens below this market cap were the dead/rug cohort in the labelled feed outcomes." />
               </div>
               <div class="form-group">
                 <label class="form-label">Max MCap ($)</label>
@@ -493,11 +493,11 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min Liquidity ($)</label>
-                <input id="af-min-liq" type="number" class="form-input" value="5000" step="500" min="0" />
+                <input id="af-min-liq" type="number" class="form-input" value="15000" step="1000" min="0" />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Holders</label>
-                <input id="af-min-holders" type="number" class="form-input" value="50" step="10" min="0" />
+                <input id="af-min-holders" type="number" class="form-input" value="750" step="50" min="0" />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Smart Money</label>
@@ -510,8 +510,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min Swaps — sustained (trending interval)</label>
-                <input id="af-min-swaps" type="number" class="form-input" value="900" step="50" min="0"
-                  title="Sustained 1h swap count (15/min) — the OG-era rate that selected mid-wave tapes." />
+                <input id="af-min-swaps" type="number" class="form-input" value="300" step="50" min="0"
+                  title="Sustained 1h swap count. 900 selected mid-wave tapes; 300 keeps real markets while the tape probe verifies recent two-sided flow." />
               </div>
               <div class="form-group">
                 <label class="form-label">Live Min Volume ($) — 5m liveness</label>
@@ -541,32 +541,32 @@
               <div class="form-group span-2">
                 <label class="form-label">Migration Exchanges (comma-sep, lower-case)</label>
                 <input id="af-migration-exchanges" type="text" class="form-input"
-                  value="pump_amm,meteora_dlmm,meteora_damm_v2,raydium,raydium_cpmm,orca_whirlpool" autocomplete="off"
+                  value="pump_amm" autocomplete="off"
                   spellcheck="false" />
               </div>
               <div class="form-group">
-                <label class="form-label">Max Top10 Holdings</label>
-                <input id="af-max-top10" type="number" class="form-input" value="0.5" step="0.05" min="0" max="1" />
+                <label class="form-label">Max Top10 Holdings (GMGN — off)</label>
+                <input id="af-max-top10" type="number" class="form-input" value="" placeholder="off" step="0.05" min="0" max="1" />
               </div>
               <div class="form-group">
-                <label class="form-label">Max Rug Ratio</label>
-                <input id="af-max-rug" type="number" class="form-input" value="0.3" step="0.05" min="0" max="1" />
+                <label class="form-label">Max Rug Ratio (GMGN — off)</label>
+                <input id="af-max-rug" type="number" class="form-input" value="" placeholder="off" step="0.05" min="0" max="1" />
               </div>
               <div class="form-group">
-                <label class="form-label">Max Bundler Rate</label>
-                <input id="af-max-bundler" type="number" class="form-input" value="0.3" step="0.05" min="0" max="1" />
+                <label class="form-label">Max Bundler Rate (GMGN — off)</label>
+                <input id="af-max-bundler" type="number" class="form-input" value="" placeholder="off" step="0.05" min="0" max="1" />
               </div>
               <div class="form-group">
-                <label class="form-label">Max Insider Rate</label>
-                <input id="af-max-insider" type="number" class="form-input" value="0.5" step="0.05" min="0" max="1" />
+                <label class="form-label">Max Insider Rate (GMGN — off)</label>
+                <input id="af-max-insider" type="number" class="form-input" value="" placeholder="off" step="0.05" min="0" max="1" />
               </div>
               <div class="form-group">
-                <label class="form-label">Max Entrapment Ratio</label>
-                <input id="af-max-entrap" type="number" class="form-input" value="0.5" step="0.05" min="0" max="1" />
+                <label class="form-label">Max Entrapment Ratio (GMGN — off)</label>
+                <input id="af-max-entrap" type="number" class="form-input" value="" placeholder="off" step="0.05" min="0" max="1" />
               </div>
               <div class="form-group">
-                <label class="form-label">Max Bot Degen Rate</label>
-                <input id="af-max-bot-degen" type="number" class="form-input" value="0.8" step="0.05" min="0" max="1" />
+                <label class="form-label">Max Bot Degen Rate (GMGN — off)</label>
+                <input id="af-max-bot-degen" type="number" class="form-input" value="" placeholder="off" step="0.05" min="0" max="1" />
               </div>
               <div class="form-group">
                 <label class="form-label">Max Created Age (e.g. 4h, 7d)</label>
@@ -601,16 +601,21 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Max 1h Pump (%)</label>
-                <input id="af-max-1h-pump" type="number" class="form-input" value="" placeholder="off" step="10" min="0"
-                  title="Don't chase a token already up this much in the trending interval." />
+                <input id="af-max-1h-pump" type="number" class="form-input" value="300" placeholder="off" step="10" min="0"
+                  title="Reject vertical-pump apexes. Every fed rug was a +300% (or more) 1h pump at discovery." />
               </div>
               <div class="form-group">
-                <label class="form-label">Max Dev Hold (supply)</label>
-                <input id="af-max-dev-hold" type="number" class="form-input" value="0.03" step="0.01" min="0" max="1" />
+                <label class="form-label">Max 5m Pump (%)</label>
+                <input id="af-max-5m-pump" type="number" class="form-input" value="25" placeholder="off" step="5" min="0"
+                  title="Don't chase a token that is vertical RIGHT NOW (blow-off). 25% in 5 minutes is the default." />
               </div>
               <div class="form-group">
-                <label class="form-label">Max Top70 Sniper Hold</label>
-                <input id="af-max-sniper-hold" type="number" class="form-input" value="0.15" step="0.01" min="0" max="1" />
+                <label class="form-label">Max Dev Hold (GMGN — off)</label>
+                <input id="af-max-dev-hold" type="number" class="form-input" value="" placeholder="off" step="0.01" min="0" max="1" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Max Top70 Sniper Hold (GMGN — off)</label>
+                <input id="af-max-sniper-hold" type="number" class="form-input" value="" placeholder="off" step="0.01" min="0" max="1" />
               </div>
               <div class="form-group">
                 <label class="form-label">Feed Cooldown (min)</label>
@@ -979,7 +984,7 @@
       setTimeout(check, 1000);
     })();
   </script>
-  <script src="/static/js/app.js?v=144"></script>
+  <script src="/static/js/app.js?v=146"></script>
 </body>
 
 </html>

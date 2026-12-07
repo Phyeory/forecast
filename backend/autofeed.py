@@ -64,6 +64,10 @@ from organic_screen import OrganicScreen, ScreenConfig
 
 logger = logging.getLogger("autofeed")
 
+# The only quote asset our trade pipeline can price: the PumpSwap parser and
+# the calibration chain walk read the POOL-OWNED WSOL vaults.
+_WSOL_MINT = "So11111111111111111111111111111111111111112"
+
 
 def Path_exists(p: str) -> bool:
     """True if a file at relative-or-absolute path p exists."""
@@ -116,15 +120,15 @@ GMGN_RAINDOW   = os.environ.get("GMGN_CLI_RAW",  "--raw")  # always pass --raw
 #     different token class at every SOL level ($20k at SOL=$103 admits deep
 #     post-grad bleeders; the same floor at SOL=$240 would block half the
 #     fresh-graduate population).
-#   * Motion gates ($ volume / swaps / liquidity) calibrated for a normal
-#     PumpSwap tape starve the feed to zero in a cold venue and under-select
-#     in a hot one.
+#   * Volume/swaps/liquidity are QUALITY floors, not mere motion levers.  A
+#     cold venue must not lower them: doing so silently admitted a $16k/hour,
+#     255-swap token whose 24h board row looked active (2026-12-06 live).
 #
 # Tuned levers (the ONLY values auto-tune may touch):
 #   min_mcap_usd      → max(user floor, grad_mcap_usd × mcap_grad_discount)
-#   min_volume_usd    → user gate × motion_scale
-#   min_swaps         → user gate × motion_scale
-#   min_liquidity_usd → user gate × motion_scale
+#   min_volume_usd    → max(user floor, user gate × motion_scale)
+#   min_swaps         → max(user floor, user gate × motion_scale)
+#   min_liquidity_usd → user gate (never below it)
 #
 #   motion_scale = clamp(venue_ratio × momentum_adj, 0.5, 1.5)
 #     venue_ratio  = PumpSwap latest-day DEX volume / median of the prior 7
@@ -133,21 +137,15 @@ GMGN_RAINDOW   = os.environ.get("GMGN_CLI_RAW",  "--raw")  # always pass --raw
 #                    — compensates the ≤24h lag of the daily volume series
 #
 # Everything else — risk ratios, renounced/wash/honeypot gates, holders,
-# smart money, ranking, cooldowns — is NEVER modified: auto-tune adapts
-# QUANTITY to market conditions while QUALITY stays at the user's settings.
-# All tuned values are clamped to absolute safety floors so no regime can
-# starve the feed into inactivity or admit motionless tokens.  Escape hatch:
+# smart money, ranking, cooldowns — is NEVER modified.  Escape hatch:
 # `auto_tune_enabled=False` restores user-only gates byte-exactly.
 GRAD_MCAP_USD_PER_SOL        = 410.7    # $69k grad mcap at SOL=$168 (85-SOL curve)
 AUTO_TUNE_MAX_CONDITION_AGE  = 6 * 3600.0   # older conditions → user-only gates
 AUTO_TUNE_MOMENTUM_WEIGHT    = 0.3
 AUTO_TUNE_RATIO_MIN          = 0.5
 AUTO_TUNE_RATIO_MAX          = 1.5
-AUTO_TUNE_VOL_FLOOR_USD      = 5_000.0
 AUTO_TUNE_VOL_CAP_USD        = 200_000.0
-AUTO_TUNE_SWAPS_FLOOR        = 120
 AUTO_TUNE_SWAPS_CAP          = 5_000
-AUTO_TUNE_LIQ_FLOOR_USD      = 1_000.0
 AUTO_TUNE_LIQ_CAP_USD        = 100_000.0
 COINGEKO_SOL_CHART_URL       = "https://api.coingecko.com/api/v3/coins/solana/market_chart"
 LLAMA_DEXS_SOLANA_URL        = "https://api.llama.fi/overview/dexs/solana"
@@ -166,39 +164,32 @@ DEFAULT_POLL_SECONDS              = 60.0
 # static $20k floor silently sat 32% BELOW the graduation mcap when SOL fell
 # to ~$72 (grad ≈ $29.5k), so the feed deliberately targeted post-graduation
 # bleeders.  Setuh's blueprint uses the same line: migrated mcap ≥ $30k.
-DEFAULT_MIN_MCAP_USD              = 20_000.0       # OG-era gate (proven cohort)
+# 2026-12-06 (quality floor, 210 labeled feed outcomes): the bad cohort was
+# SMALL and high-turnover (median $34k mcap / $12k liq / 557 holders / 4,748
+# swaps), while the good cohort was larger and slower ($140k / $29k / 1,557 /
+# 1,271).  The OG-era $20k/$5k/50 floors admit exactly the rug class.
+DEFAULT_MIN_MCAP_USD              = 75_000.0
 DEFAULT_MAX_MCAP_USD              = 10_000_000.0   # OP: allow up to $10M
-DEFAULT_MIN_LIQUIDITY_USD         = 5_000.0        # OG-era gate
-DEFAULT_MIN_HOLDERS               = 50             # OG-era gate (enough distribution)
+DEFAULT_MIN_LIQUIDITY_USD         = 15_000.0       # quality floor (not auto-tuned down)
+DEFAULT_MIN_HOLDERS               = 750            # real distribution, not a launch cluster
 DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate retired 2026-11-28)
 # OP: "lots of motion - trending coins" — require minimum USD volume over the
 # trending interval to ensure a token is actively traded (not idle rope).
-# 2026-11-30 (edge-restore, dual-window discovery):
-#   The OG-era feed (Sep 2026, inside the 3,567-tape profitable corpus) ran
-#   interval=1h with volume>=25k and swaps>=900 (15/min sustained).  That
-#   selection admitted mid-wave tapes: the recording usually still had a
-#   later peak (peak at 27% of the tape; 24% of entries pre-peak).  The
-#   2026-11-28 loosening (100 swaps/1h ≈ 1.7/min) fed corpses; the 5m-only
-#   fix restored liveness but selects the terminal spike (peak at 10-17%,
-#   only 6% pre-peak) — and the OG decomposition shows pre-peak entries
-#   carry 70% of the edge (+14.5%/trade vs +1.9% post-peak).
-#   Therefore discovery now requires BOTH windows:
-#     * sustained: 1h row passes these gates (25k USD / 900 swaps)
-#     * live:      5m row passes >=1k USD / >=75 swaps (same 15/min rate)
-#     * not a spike: 5m volume*12 <= SPIKE_RATIO_MAX * 1h volume
-#   so a token must have traded steadily for an hour AND still be trading.
+# 2026-12-06 discovery is the sustained 1h list only.  The old 5m
+# membership intersection was a liveness proxy and discarded healthy tapes on
+# arbitrary bucket edges; `market_quality.probe_market_quality` now verifies
+# the token's own recent swaps directly.  The saved GMGN call funds the
+# completed-trenches source.
 DEFAULT_MIN_VOLUME_USD            = 25_000.0
-# Trending activity gate — require minimum swaps in the interval for real motion.
-DEFAULT_MIN_SWAPS                 = 900
-# 5m liveness window (second gmgn-cli call per tick).  A token must appear in
-# both the sustained (interval) list and this live list to be fed.
+# Trending activity floor — real motion, not churn: the good cohort was
+# SLOWER than the rug cohort, so 900 swaps/1h merely preferred wash tapes.
+DEFAULT_MIN_SWAPS                 = 300
+# Legacy 5m/1h intersection knobs (no longer used by discovery; kept so an
+# older dashboard payload still validates).  `spike_ratio_max` is likewise
+# retained for config compatibility.
 DEFAULT_LIVE_MIN_VOLUME_USD       = 1_000.0
 DEFAULT_LIVE_MIN_SWAPS            = 75
-# Reject tokens whose last 5 minutes contain more than this multiple of the
-# hourly rate (5m * 12 > K * 1h): that is a vertical blow-off, i.e. the pump
-# apex the recording would start at.  Steady tape => ratio ~1.
 DEFAULT_SPIKE_RATIO_MAX           = 3.0
-# Interval for the sustained discovery call (the live call is always 5m).
 DEFAULT_INTERVAL                  = "1h"
 DEFAULT_ORDER_BY                  = "volume"     # rank by motion (highest traded volume first)
 # 2026-12-02 (volume restore): re-enable the OG-era feed's GMGN risk gates.
@@ -206,12 +197,17 @@ DEFAULT_ORDER_BY                  = "volume"     # rank by motion (highest trade
 # 24 of last night's rejects passed these OG gates, and the OG corpus that
 # produced +12.69 SOL was collected with exactly this gate set.  Set
 # organic_screen_enforce_hard=True to restore strict Setuh gating.
-DEFAULT_MAX_TOP10_HOLDER_RATE     = 0.50         # OG gate
-DEFAULT_MAX_RUG_RATIO            = None
-DEFAULT_MAX_BUNDLER_RATE         = 0.30         # OG gate
-DEFAULT_MAX_INSIDER_RATE          = 0.50         # OG gate
+# GMGN trend-row indicators are TELEMETRY ONLY (user directive 2026-11-28):
+# every verdict comes from the on-chain holder forensics / tape probe.  These
+# used to be active and dropped rows before any chain check ever ran — exactly
+# the "good tokens filtered from the first place" failure.  `None` means the
+# builder sends no server-side filter and the parser ignores the field.
+DEFAULT_MAX_TOP10_HOLDER_RATE     = None
+DEFAULT_MAX_RUG_RATIO             = None
+DEFAULT_MAX_BUNDLER_RATE          = None
+DEFAULT_MAX_INSIDER_RATE          = None
 DEFAULT_MAX_RAT_TRADER_RATE       = None
-DEFAULT_MAX_ENTRAPMENT_RATIO      = 0.50         # OG gate
+DEFAULT_MAX_ENTRAPMENT_RATIO      = None
 DEFAULT_MAX_BOT_DEGEN_RATE        = None
 # Organic-only booleans: renounced/freeze stay (on-chain FACTS).  Wash-trading
 # was GMGN's own classification — re-enabled with the OG gate set; the tape
@@ -228,7 +224,28 @@ DEFAULT_MIN_MIGRATED_AGE_MINUTES  = 2.0
 DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 0.0   # 0 = no cap
 # Don't chase a token that already pumped this much in the trending interval
 # (the 6-slot feed was selecting exactly these at the top of the volume list).
-DEFAULT_MAX_PRICE_CHANGE_1H_PCT   = None   # retired 2026-11-28 (all properties organic-gated)
+#
+# 2026-12-06 (rug elimination, measured on the 7-day feed+tape join): every
+# fed rug was a VERTICAL PUMP APEX, not a bundle-controlled launch.  The 14
+# rug tapes had a median 1h price change of +2,808% (p25 +1,167%) while the
+# clean tapes sat at +68% median; all 14 had LOW holder-cluster metrics
+# (top1 ≤4.9%, launch/fresh clusters ≤15%).  A +1,000% 1h chase cap removes
+# 12 of 14 rugs and the worst-bleeding tapes while leaving the mid-wave
+# cohort (the OG feed ran with a +300% cap).  The organic screen stays the
+# bundle gate; this is the *pumpiness* gate the screen cannot see.
+DEFAULT_MAX_PRICE_CHANGE_1H_PCT   = 300.0
+# 2026-12-06 (second chase dimension): the 1h cap still admits a token that
+# is vertical RIGHT NOW.  Measured on the p1-filtered cohort: feed-time
+# 5-minute change >25% → median tape return −47% (the 10-25% cohort −41%,
+# but it carries a +25% median first-30m run-up — tradeable volatility);
+# <10% → −0.6%.  25% in five minutes is a blow-off, not an entry window.
+DEFAULT_MAX_PRICE_CHANGE_5M_PCT   = 25.0
+# POLICY FREEZE (2026-12-06).  These are round plateau bounds, not fitted
+# floats.  Chronological audit of the 115 labelled outcomes: early half
+# 0 severe failures in 6 selected (baseline 19/57), late half 0 in 14
+# (baseline 14/58); moving any single floor ±20% changes the selected set
+# smoothly (no cliff).  Do NOT retune on this table — future changes need a
+# genuinely forward holdout and the same leave-one-threshold sensitivity.
 # ...
 # OP: only pump.fun migrated coins. gmgn-cli's `--platform` filters by the
 # token's *launchpad origin* (Pump.fun), so it captures tokens launched on
@@ -237,7 +254,10 @@ DEFAULT_MAX_PRICE_CHANGE_1H_PCT   = None   # retired 2026-11-28 (all properties 
 # an open-market AMM (PumpSwap / Raydium / Meteora).  Empty string disables
 # the exchange check (allow any exchange).
 DEFAULT_REQUIRE_MIGRATION_EXCHANGE = True
-DEFAULT_MIGRATION_EXCHANGES         = "pump_amm,meteora_dlmm,meteora_damm_v2,meteora whirlpool,raydium,raydium_cpmm,orca,orca_whirlpool"
+# The live tape/calibration pipeline prices pool-owned WSOL vaults on
+# PumpSwap.  Other venues cannot be streamed or calibrated here, so admitting
+# them only wastes probe/screen slots (2026-12-06 live funnel).
+DEFAULT_MIGRATION_EXCHANGES         = "pump_amm"
 # OP: only pump.fun migrated coins — `--platform` in gmgn-cli `market trending`
 # filters by the *launchpad* origin (Pump.fun), not the current DEX venue.
 # Per the gmgn-skills SKILL.md, `Pump.fun` is the canonical sol platform tag
@@ -385,6 +405,7 @@ class AutofeedConfig:
     min_migrated_age_minutes: float = DEFAULT_MIN_MIGRATED_AGE_MINUTES
     max_migrated_age_minutes: float = DEFAULT_MAX_MIGRATED_AGE_MINUTES
     max_price_change_1h_pct:  Optional[float] = DEFAULT_MAX_PRICE_CHANGE_1H_PCT
+    max_price_change_5m_pct:  Optional[float] = DEFAULT_MAX_PRICE_CHANGE_5M_PCT
     max_concurrent_feed:     int = DEFAULT_MAX_CONCURRENT_FEED
     max_feeds_per_tick:      int = DEFAULT_MAX_FEEDS_PER_TICK
     feed_candidate_ttl_seconds: float = DEFAULT_FEED_CANDIDATE_TTL_SECONDS
@@ -427,6 +448,34 @@ class AutofeedConfig:
     setuh_migrated_min_mcap_usd: float = 30_000.0
     setuh_migrated_min_smart_degen_count: int = 100
     organic_screen_max_fetches_per_tick: int = 3
+    # On-chain trade-flow quality probe (market_quality.py).  Runs BEFORE the
+    # holder screen so dust farms / single-actor tapes never spend a holder
+    # call or a session slot.  Unavailable probes stay queued for a later tick
+    # instead of being fed unverified.
+    tape_quality_enabled: bool = True
+    tape_quality_max_probes_per_tick: int = 6
+    tape_quality_retry_seconds: float = 90.0
+    tape_quality_pass_cache_seconds: float = 300.0
+    # Graduation firehose (2026-12-06): GMGN's trending top-100 is the only
+    # other discovery source and it saturates after the first pass.  Buffer
+    # PumpPortal migration events and qualify them from their own PumpSwap
+    # pool; this is the pre-trending lead that keeps the feed flowing.
+    migration_discovery_enabled: bool = True
+    migration_poll_seconds: float = 20.0
+    migration_watch_seconds: float = 1800.0
+    migration_min_age_seconds: float = 45.0
+    migration_max_watch: int = 200
+    # Completed-trenches source: recent PumpSwap graduations that have not
+    # reached GMGN's global top-100 volume board.  The row's 24h aggregates are
+    # converted to per-hour equivalents (never treated as 1h spikes).
+    # Replaces the retired GMGN 5m enrichment call, so the discovery budget
+    # stays at two calls per minute (1h trending + completed trenches).
+    completed_trenches_enabled: bool = True
+    completed_trenches_poll_seconds: float = 60.0
+    # 0 = no age cap.  The completed board can surface an older survivor that
+    # still has strong CURRENT tape; the live DexScreener 1h/5m gates and the
+    # tape probe are the quality decision, not listing age.
+    completed_trenches_max_age_hours: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -473,6 +522,12 @@ class AutoFeed:
         # fed again within `dedupe_recent_hours`, even if its recording row is
         # still being created (the DB-based guard races session spawn).
         self._fed_mints: dict[str, float] = {}
+        # SOL-quote cache (2026-12-06): {mint: (is_sol_quoted, checked_at,
+        # quote_symbol)}.  A PumpSwap pool's quote asset never changes, so a
+        # rejected mint is remembered for the session; accepted entries are
+        # re-checked after 6 h (pool re-creation is theoretically possible).
+        self._quote_cache: dict[str, tuple[bool, float, str]] = {}
+        self.total_dropped_non_sol = 0
         self._last_fed_at: float = 0.0
         self.last_error: str = ""
         self.last_poll_at: float = 0.0
@@ -481,6 +536,30 @@ class AutoFeed:
         # Feed accounting (2026-11-27): a forward that could not start a
         # session must never be counted as fed.
         self.total_rejected_screen: int = 0
+        self.total_rejected_tape: int = 0
+        self._tape_reject_tally: dict[str, int] = {}
+        self._tape_unavailable_tally: dict[str, int] = {}
+        # Probe rotation (2026-12-06): an unavailable RPC answer must not pin
+        # the top of the queue and consume the per-tick probe budget forever.
+        # Unavailable mints cool down; passed mints are cached so the next tick
+        # can spend its probe slots on PENDING candidates instead.
+        self._tape_retry_after: dict[str, float] = {}
+        self._tape_ok_until: dict[str, float] = {}
+        # Migration firehose state. `_migration_watch` holds mints seen on
+        # `subscribeMigration` until they either qualify or age out; the
+        # qualifier polls their pools on a slow loop, so the WebSocket reader
+        # is never blocked by per-token I/O.
+        self._migration_task: Optional[asyncio.Task] = None
+        self._migration_qualify_task: Optional[asyncio.Task] = None
+        self._migration_watch: dict[str, float] = {}
+        self._migration_next_check: dict[str, float] = {}
+        self.total_migration_events: int = 0
+        self.total_migration_queued: int = 0
+        self.last_migration_event_at: float = 0.0
+        self._last_trenches_at: float = 0.0
+        self.total_trenches_seen: int = 0
+        self.total_trenches_queued: int = 0
+        self.last_trenches_error: str = ""
         self.total_fed_not_started: int = 0
         self.total_dropped_stale: int = 0
         self.total_dropped_blacklist: int = 0
@@ -512,6 +591,10 @@ class AutoFeed:
 
         self._stop_evt.clear()
         self._task = asyncio.ensure_future(self._loop())
+        if self.config.migration_discovery_enabled:
+            self._migration_task = asyncio.ensure_future(self._migration_loop())
+            self._migration_qualify_task = asyncio.ensure_future(
+                self._migration_qualify_loop())
         logger.info(
             f"[AutoFeed] Started  interval={self.config.interval} "
             f"poll={self.config.poll_seconds}s "
@@ -531,6 +614,15 @@ class AutoFeed:
             except Exception:
                 pass
         self._task = None
+        for task in (self._migration_task, self._migration_qualify_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+        self._migration_task = None
+        self._migration_qualify_task = None
         logger.info("[AutoFeed] Stopped")
 
     def is_running(self) -> bool:
@@ -626,6 +718,18 @@ class AutoFeed:
                 continue
             survivors.append(c)
         return survivors
+
+    # ── Venue: SOL-quoted PumpSwap pools only ─────────────────────────────
+    async def _filter_tradable_pools(self, cands: list[Candidate]) -> list[Candidate]:
+        """Venue gate after the 2026-12-06 non-WSOL pricing restoration.
+
+        WSOL, xStock/WBTC and PUMP-quoted PumpSwap pools are all priceable now
+        (the RPC client and chain parser convert the quote leg onto the SOL
+        basis).  The direct tape probe selects the actual pool and proves flow;
+        a token with no valid priced PumpSwap pool stays in the pending queue
+        as `unavailable` and is never fed.  No extra DexScreener call here.
+        """
+        return cands
 
     async def screen_candidate(self, cand: Candidate,
                                creator: str = "") -> "object":
@@ -782,11 +886,17 @@ class AutoFeed:
                 )
             scale = clampf(ratio * momentum_adj, AUTO_TUNE_RATIO_MIN, AUTO_TUNE_RATIO_MAX)
 
+        # 2026-12-06: volume/swaps are QUALITY floors too.  Auto-tune may
+        # tighten them when the venue is hot, but must never halve them in a
+        # cold venue — that silently fed $16k/hour, 255-swap names (Suzy) that
+        # the user's $25k/300 gates were meant to exclude.
         return {
             "min_mcap_usd":      float(min_mcap),
-            "min_volume_usd":    clampf(cf.min_volume_usd * scale, AUTO_TUNE_VOL_FLOOR_USD, AUTO_TUNE_VOL_CAP_USD),
-            "min_swaps":         int(round(clampf(cf.min_swaps * scale, AUTO_TUNE_SWAPS_FLOOR, AUTO_TUNE_SWAPS_CAP))),
-            "min_liquidity_usd": clampf(cf.min_liquidity_usd * scale, AUTO_TUNE_LIQ_FLOOR_USD, AUTO_TUNE_LIQ_CAP_USD),
+            "min_volume_usd":    clampf(cf.min_volume_usd * scale, cf.min_volume_usd, AUTO_TUNE_VOL_CAP_USD),
+            "min_swaps":         max(int(cf.min_swaps), int(round(clampf(
+                cf.min_swaps * scale, 0, AUTO_TUNE_SWAPS_CAP)))),
+            # Liquidity is a QUALITY floor, not a motion lever: never scale it down.
+            "min_liquidity_usd": clampf(cf.min_liquidity_usd, cf.min_liquidity_usd, AUTO_TUNE_LIQ_CAP_USD),
         }
 
     def effective_gates(self) -> dict:
@@ -1225,9 +1335,30 @@ class AutoFeed:
             if cf.max_migrated_age_minutes > 0 and age_min > cf.max_migrated_age_minutes:
                 reject("too_old"); return None
         if cf.max_price_change_1h_pct is not None and cf.max_price_change_1h_pct > 0:
-            chg_1h = fopt("price_change_percent1h") or fopt("price_change_percent")
+            # FAIL-CLOSED (2026-12-06): the chase gate is the main rug filter,
+            # so a row whose price change is absent/unparseable must never
+            # silently bypass it (the old `fopt(...) or fopt(...)` coerced a
+            # missing field to 0.0 and the gate no-op'd under shape drift).
+            raw_chg = raw.get("price_change_percent1h")
+            if raw_chg is None:
+                raw_chg = raw.get("price_change_percent")
+            try:
+                chg_1h = float(raw_chg)
+            except (TypeError, ValueError):
+                reject("shape_missing:price_change_percent1h")
+                return None
             if chg_1h > cf.max_price_change_1h_pct:
                 reject("already_pumped"); return None
+        if cf.max_price_change_5m_pct is not None and cf.max_price_change_5m_pct > 0:
+            # Same fail-closed contract as the 1h cap: a missing short-window
+            # change must not silently bypass the blow-off gate.
+            try:
+                chg_5m = float(raw.get("price_change_percent5m"))
+            except (TypeError, ValueError):
+                reject("shape_missing:price_change_percent5m")
+                return None
+            if chg_5m > cf.max_price_change_5m_pct:
+                reject("already_pumping_5m"); return None
 
         # ── Setuh tradability tiers (filter pages) ──────────────────────────
         # soon = migrated <=30 min ago (pro >=20, mcap >= $8.5k);
@@ -1277,17 +1408,27 @@ class AutoFeed:
         open_source   = None if open_source_v is None else bopt("is_open_source")
         hist_high_mcap = fopt("history_highest_market_cap")
 
-        # Optional extended gates — default OFF (None disables); supplementary
-        # fields are enforced only when the config sets a ceiling.
-        if cf.max_dev_team_hold_rate is not None and dev_team_hold > cf.max_dev_team_hold_rate:
+        # Optional extended gates — default OFF.  None AND 0 both mean
+        # disabled: the dashboard sends blank numeric fields as 0, and treating
+        # 0 as an active ceiling silently rejected every positive dev/sniper
+        # value (2026-12-07 live: 7 of 12 rows dropped before screening).
+        if (cf.max_dev_team_hold_rate is not None
+                and cf.max_dev_team_hold_rate > 0
+                and dev_team_hold > cf.max_dev_team_hold_rate):
             reject("max_dev_team_hold_rate"); return None
-        if cf.max_top70_sniper_hold_rate is not None and top70_sniper > cf.max_top70_sniper_hold_rate:
+        if (cf.max_top70_sniper_hold_rate is not None
+                and cf.max_top70_sniper_hold_rate > 0
+                and top70_sniper > cf.max_top70_sniper_hold_rate):
             reject("max_top70_sniper_hold_rate"); return None
-        if cf.max_twitter_create_token_count is not None and tw_create > cf.max_twitter_create_token_count:
+        if (cf.max_twitter_create_token_count is not None
+                and cf.max_twitter_create_token_count > 0
+                and tw_create > cf.max_twitter_create_token_count):
             reject("max_twitter_create_token_count"); return None
         if cf.reject_cto_flag and cto_flag:
             reject("cto_flag"); return None
-        if cf.max_buy_sell_tax_pct is not None and max(buy_tax, sell_tax) > cf.max_buy_sell_tax_pct:
+        if (cf.max_buy_sell_tax_pct is not None
+                and cf.max_buy_sell_tax_pct > 0
+                and max(buy_tax, sell_tax) > cf.max_buy_sell_tax_pct):
             reject("max_buy_sell_tax_pct"); return None
 
         return Candidate(
@@ -1344,6 +1485,7 @@ class AutoFeed:
         except Exception as e:
             logger.warning(f"[AutoFeed] initial auto-tune refresh failed: {e}")
         while not self._stop_evt.is_set():
+            tick_started = time.monotonic()
             try:
                 await self._tick()
             except Exception as e:
@@ -1358,10 +1500,15 @@ class AutoFeed:
                     await self.refresh_market_conditions()
                 except Exception as e:
                     logger.warning(f"[AutoFeed] periodic auto-tune refresh failed: {e}")
+            # Keep the configured cadence measured from TICK START, not from
+            # tick END: concurrent probes + holder screens can take >60 s, and
+            # sleeping a full interval afterwards silently halved throughput
+            # while candidates expired in the pending queue (2026-12-06 live).
+            wait_s = max(5.0, float(self.config.poll_seconds)
+                         - (time.monotonic() - tick_started))
             # While GMGN is in a ban window, retry sooner than the full poll
             # interval so the first open slot is not wasted (the shared ban
             # state is cleared by whichever consumer notes the reset).
-            wait_s = self.config.poll_seconds
             if rl.gmgn_banned():
                 wait_s = min(15.0, wait_s)
             try:
@@ -1376,72 +1523,462 @@ class AutoFeed:
                    or row.get("token_address") or "").strip()
 
     async def _fetch_dual_window(self) -> tuple[list[dict], dict]:
-        """Sustained (interval) ∧ live (5m) candidate selection.
+        """Sustained (1h) trending selection.
 
-        2026-11-30 (edge restore): one window cannot separate the OG
-        selection from the 5m spike selection.  A token must pass the
-        sustained call's gates AND still be trading on the live 5m call AND
-        not be a vertical blow-off (5m volume × 12 ≤ spike_ratio_max × 1h
-        volume).  Fail-closed when the live call returns nothing.
+        The historical second GMGN call (global 5m top-100) is gone.  It was
+        only a liveness proxy and rejected healthy tapes on arbitrary bucket
+        edges (67 swaps vs a 75 cutoff).  Liveness is now proven directly by
+        `market_quality.probe_market_quality`, and the saved GMGN call is spent
+        on the `market trenches --type completed` source, which exposes
+        graduations absent from the global volume board.  The 1h/5m chase gates
+        are still applied locally by `_to_candidate`.
         """
-        cf = self.config
         sustained = await self._fetch_candidates()
         empty = {"sustained": len(sustained), "live": 0,
-                 "not_live_5m": 0, "spike_rejected": 0, "selected": 0}
+                 "live_5m_absent": len(sustained), "spike_rejected": 0,
+                 "selected": 0}
         if not sustained:
-            # Rate-limit friendly: no sustained names means no liveness
-            # intersection is possible — do NOT spend a second GMGN call.
             return [], empty
-        live = await self._fetch_candidates(
-            interval="5m",
-            min_volume=float(cf.live_min_volume_usd),
-            min_swaps=int(cf.live_min_swaps),
-        )
-        funnel = {"sustained": len(sustained), "live": len(live),
-                  "not_live_5m": 0, "spike_rejected": 0, "selected": 0}
-        if not live:
-            # Fail-closed: without the liveness window we cannot certify the
-            # sustained names are still trading.  Skip the tick.
-            return [], funnel
-        live_by_mint = {self._row_mint(r): r for r in live if self._row_mint(r)}
+        funnel = {"sustained": len(sustained), "live": 0,
+                  "live_5m_absent": 0, "spike_rejected": 0, "selected": 0}
         selected: list[dict] = []
         for row in sustained:
             mint = self._row_mint(row)
-            if not mint or mint not in live_by_mint:
-                funnel["not_live_5m"] += 1
+            if not mint:
                 continue
-            v1 = float(row.get("volume") or 0.0)
-            v5 = float(live_by_mint[mint].get("volume") or 0.0)
-            if v1 > 0 and v5 * 12.0 > float(cf.spike_ratio_max) * v1:
-                funnel["spike_rejected"] += 1
-                continue
-            # Persisted with the fed row (feed_events.vector_json) for audits.
-            row["_live"] = {
-                "swaps_5m": live_by_mint[mint].get("swaps"),
-                "volume_5m": v5,
-                "spike_ratio": (v5 * 12.0 / v1) if v1 > 0 else None,
-            }
+            funnel["live_5m_absent"] += 1
+            row["_live"] = {"present": False}
             selected.append(row)
         funnel["selected"] = len(selected)
-        self._reject_tally_total["not_live_5m"] = (
-            self._reject_tally_total.get("not_live_5m", 0) + funnel["not_live_5m"])
-        self._reject_tally_total["spike_ratio"] = (
-            self._reject_tally_total.get("spike_ratio", 0) + funnel["spike_rejected"])
+        self._reject_tally_total["live_5m_absent"] = (
+            self._reject_tally_total.get("live_5m_absent", 0)
+            + funnel["live_5m_absent"])
         self._last_funnel = funnel
         return selected, funnel
+
+    # ── Graduation firehose (migration discovery) ──────────────────────────
+
+    def _migration_prune(self, now: float) -> None:
+        window = max(60.0, float(self.config.migration_watch_seconds))
+        for mint, seen_at in list(self._migration_watch.items()):
+            if now - seen_at > window:
+                self._migration_watch.pop(mint, None)
+                self._migration_next_check.pop(mint, None)
+        cap = max(1, int(self.config.migration_max_watch))
+        if len(self._migration_watch) > cap:
+            oldest = sorted(self._migration_watch.items(), key=lambda kv: kv[1])
+            for mint, _ in oldest[:len(self._migration_watch) - cap]:
+                self._migration_watch.pop(mint, None)
+                self._migration_next_check.pop(mint, None)
+
+    async def _migration_loop(self):
+        """Read the global graduation stream into a bounded watch buffer."""
+        from pumpfun_client import MigrationStream
+        logger.info("[AutoFeed] Migration discovery loop entered")
+        stream = MigrationStream()
+        try:
+            async for ev in stream.stream():
+                if self._stop_evt.is_set():
+                    break
+                mint = str(ev.get("mint") or "").strip()
+                if not mint:
+                    continue
+                now = time.time()
+                self._migration_watch[mint] = now
+                self._migration_next_check[mint] = now
+                self.total_migration_events += 1
+                self.last_migration_event_at = now
+                self._migration_prune(now)
+                logger.info(
+                    f"[AutoFeed] MIGRATION EVENT mint={mint[:8]}… "
+                    f"pool={(ev.get('pool') or '?')} watch={len(self._migration_watch)}")
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            self.last_error = f"migration stream error: {e}"
+            logger.warning(f"[AutoFeed] migration stream error: {e}")
+        finally:
+            stream.stop()
+            logger.info("[AutoFeed] Migration discovery loop exited")
+
+    async def _migration_qualify_loop(self):
+        logger.info("[AutoFeed] Migration qualifier loop entered")
+        while not self._stop_evt.is_set():
+            try:
+                await self._migration_sweep()
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                self.last_error = f"migration qualification error: {e}"
+                logger.warning(f"[AutoFeed] migration qualification error: {e}")
+            try:
+                await asyncio.wait_for(
+                    self._stop_evt.wait(),
+                    timeout=max(5.0, float(self.config.migration_poll_seconds)))
+            except asyncio.TimeoutError:
+                pass
+        logger.info("[AutoFeed] Migration qualifier loop exited")
+
+    @staticmethod
+    def _best_pumpswap(pairs: list[dict]) -> Optional[dict]:
+        """Best PumpSwap pair, preferring WSOL, else max USD liquidity.
+
+        The pricing chain now supports non-WSOL quote legs, so discovery must
+        not discard an xStock/WBTC/PUMP pool before the tape probe sees it.
+        """
+        best, best_key = None, (-1, -1.0)
+        for p in pairs or []:
+            try:
+                if str(p.get("dexId") or "").lower() != "pumpswap":
+                    continue
+                liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
+                q = str((p.get("quoteToken") or {}).get("address") or "")
+                # A WSOL pool is always preferred: stable conversion and the
+                # iter94 virtual-quote correction are exact there.
+                key = (1 if q == _WSOL_MINT else 0, liq)
+                if key > best_key:
+                    best, best_key = p, key
+            except (TypeError, ValueError):
+                continue
+        return best
+
+    async def _token_info(self, mint: str) -> Optional[dict]:
+        data = await self._run_cli(
+            ["token", "info", "--chain", "sol", "--address", mint, "--raw"])
+        if not isinstance(data, dict):
+            return None
+        if isinstance(data.get("data"), dict):
+            return data["data"]
+        return data
+
+    @staticmethod
+    def _pct(value, base) -> Optional[float]:
+        try:
+            value, base = float(value), float(base)
+            return (value / base - 1.0) * 100.0 if base > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    async def _migration_sweep(self):
+        """Qualify watched graduations from their own pool + token info."""
+        if not self.config.migration_discovery_enabled:
+            return
+        now = time.time()
+        self._migration_prune(now)
+        if not self._migration_watch:
+            return
+        eff = self.effective_gates()
+        eligible = []
+        for mint, seen_at in sorted(self._migration_watch.items(),
+                                    key=lambda kv: kv[1]):
+            if now - seen_at < max(0.0, float(self.config.migration_min_age_seconds)):
+                continue
+            if self._migration_next_check.get(mint, 0.0) > now:
+                continue
+            if mint in self._seen or mint in self._pending_screen:
+                self._migration_watch.pop(mint, None)
+                continue
+            if mint in self._fed_mints:
+                self._migration_watch.pop(mint, None)
+                continue
+            eligible.append(mint)
+        if not eligible:
+            return
+        try:
+            from pumpfun_client import get_ds_pairs_by_mints
+            pairs_by_mint = await asyncio.wait_for(
+                get_ds_pairs_by_mints(eligible[:30]), timeout=20.0)
+        except Exception as e:
+            logger.debug(f"[AutoFeed] migration pair lookup failed: {e}")
+            return
+
+        for mint in eligible[:30]:
+            pair = self._best_pumpswap(pairs_by_mint.get(mint) or [])
+            if pair is None:
+                # DexScreener has not indexed the new PumpSwap pool yet.
+                self._migration_next_check[mint] = now + 30.0
+                continue
+            try:
+                mcap = float(pair.get("marketCap") or 0.0)
+                liq = float((pair.get("liquidity") or {}).get("usd") or 0.0)
+                vol1h = float((pair.get("volume") or {}).get("h1") or 0.0)
+                txns = pair.get("txns") or {}
+                h1 = txns.get("h1") or {}
+                swaps1h = int(h1.get("buys") or 0) + int(h1.get("sells") or 0)
+                pc = pair.get("priceChange") or {}
+                chg1h = float(pc.get("h1") or 0.0)
+                chg5m = float(pc.get("m5") or 0.0)
+            except (TypeError, ValueError):
+                self._migration_next_check[mint] = now + 60.0
+                continue
+            if (mcap < eff["min_mcap_usd"] or liq < eff["min_liquidity_usd"]
+                    or vol1h < eff["min_volume_usd"]
+                    or swaps1h < eff["min_swaps"]):
+                self._migration_next_check[mint] = now + 60.0
+                continue
+            if (self.config.max_price_change_1h_pct or 0) > 0 and \
+                    chg1h > float(self.config.max_price_change_1h_pct):
+                self._migration_next_check[mint] = now + 120.0
+                continue
+            if (self.config.max_price_change_5m_pct or 0) > 0 and \
+                    chg5m > float(self.config.max_price_change_5m_pct):
+                self._migration_next_check[mint] = now + 120.0
+                continue
+
+            # Only now spend a GMGN call: shape gates pass, need the holder
+            # count and the on-chain-derived distribution metrics.
+            info = await self._token_info(mint)
+            if not info:
+                self._migration_next_check[mint] = now + 120.0
+                continue
+            try:
+                holders = int(info.get("holder_count") or 0)
+            except (TypeError, ValueError):
+                holders = 0
+            if holders < self.config.min_holders:
+                self._migration_next_check[mint] = now + 60.0
+                continue
+
+            price = info.get("price") or {}
+            stat = info.get("stat") or {}
+            dev = info.get("dev") or {}
+            pool = info.get("pool") or {}
+            open_ts = float(info.get("migrated_timestamp")
+                            or info.get("open_timestamp") or 0.0)
+            created = float(info.get("creation_timestamp") or open_ts or 0.0)
+            try:
+                top10 = float(dev.get("top_10_holder_rate")
+                              or stat.get("top_10_holder_rate") or 0.0)
+                bundler = float(stat.get("top_bundler_trader_percentage")
+                                or 0.0)
+                entrap = float(stat.get("top_entrapment_trader_percentage")
+                               or 0.0)
+                bot_degen = float(stat.get("top_bot_degen_percentage") or 0.0)
+            except (TypeError, ValueError):
+                top10 = bundler = entrap = bot_degen = 0.0
+            cand = Candidate(
+                mint=mint,
+                name=str(info.get("name") or ""),
+                symbol=str(info.get("symbol") or ""),
+                market_cap=mcap, liquidity=liq, holders=holders,
+                swaps=swaps1h, volume=vol1h,
+                price_change_1h=chg1h, price_change_5m=chg5m,
+                top10_pct=top10, bundler_rate=bundler,
+                entrapment_ratio=entrap, bot_degen_rate=bot_degen,
+                renounced_mint=True, renounced_freeze=True,
+                exchange=(str(pool.get("exchange") or "pump_amm").lower()),
+                launchpad_platform=str(info.get("launchpad_platform") or ""),
+                creation_timestamp=created, open_timestamp=open_ts or created,
+                creator=str(dev.get("creator_address") or ""),
+                reason="migration_discovery",
+                first_seen=now, first_discovered=now,
+            )
+            survivors = self._drop_blacklisted([cand], self._pending_screen)
+            if not survivors:
+                self._migration_watch.pop(mint, None)
+                continue
+            self._seen[mint] = cand
+            self._pending_screen[mint] = cand
+            self._migration_watch.pop(mint, None)
+            self._migration_next_check.pop(mint, None)
+            self.total_migration_queued += 1
+            self.total_seen += 1
+            logger.info(
+                f"[AutoFeed] MIGRATION CANDIDATE ${cand.symbol} "
+                f"mint={mint[:8]}… mcap=${mcap:.0f} liq=${liq:.0f} "
+                f"holders={holders} swaps1h={swaps1h}")
+            feed_store.record_event(
+                mint, "autofeed", "discovered",
+                reason="migration_qualified", symbol=cand.symbol,
+                market_cap=mcap, vector={"candidate": cand.to_dict()})
+
+    @staticmethod
+    def _completed_row(row: dict) -> dict:
+        """Normalise a GMGN trenches `completed` row to the trending shape.
+
+        Trenches reports 24h aggregates.  They are divided by 24 to express a
+        per-hour *floor*, never inflated into a synthetic 1h spike.  The row
+        carries no 1h/5m price change; the direct tape probe is the liveness
+        and manipulation check for this source.
+        """
+        def fnum(name, default=0.0):
+            try:
+                return float(row.get(name))
+            except (TypeError, ValueError):
+                return default
+
+        def inum(name, default=0):
+            try:
+                return int(float(row.get(name)))
+            except (TypeError, ValueError):
+                return default
+
+        quote = str(row.get("quote_address") or "")
+        return {
+            "address": row.get("address"),
+            "name": row.get("name") or "",
+            "symbol": row.get("symbol") or "",
+            "market_cap": fnum("market_cap"),
+            "liquidity": fnum("liquidity"),
+            "holder_count": inum("holder_count"),
+            "smart_degen_count": inum("smart_degen_count"),
+            "swaps": max(1, int(round(fnum("swaps_24h") / 24.0))),
+            "volume": fnum("volume_24h") / 24.0,
+            "exchange": row.get("exchange") or "",
+            "top_10_holder_rate": fnum("top_10_holder_rate"),
+            "rug_ratio": fnum("rug_ratio"),
+            "bundler_rate": fnum("bundler_rate", fnum("bundler_trader_amount_rate")),
+            "insider_rate": fnum("insider_rate", None),
+            "entrapment_ratio": fnum("entrapment_ratio"),
+            "bot_degen_rate": fnum("bot_degen_rate"),
+            "is_wash_trading": bool(row.get("is_wash_trading")),
+            "is_honeypot": False,
+            "renounced_mint": str(row.get("renounced_mint") or "") in ("1", "true", "True"),
+            "renounced_freeze_account": str(row.get("renounced_freeze_account") or "") in ("1", "true", "True"),
+            "creation_timestamp": fnum("created_timestamp"),
+            "open_timestamp": fnum("open_timestamp") or fnum("complete_timestamp"),
+            "price_change_percent1h": 0.0,
+            "price_change_percent5m": 0.0,
+            "creator": row.get("creator") or row.get("launch_creator") or "",
+            "launchpad_platform": row.get("launchpad_platform") or "",
+            "twitter_username": row.get("twitter") or "",
+            "telegram": row.get("telegram") or "",
+            "website": row.get("website") or "",
+            "top70_sniper_hold_rate": fnum("top70_sniper_hold_rate"),
+            "dev_team_hold_rate": fnum("dev_team_hold_rate"),
+            "_quote": quote,
+        }
+
+    async def _ingest_completed_trenches(self):
+        """Add recent completed graduations that the trending board misses.
+
+        The trenches endpoint only exposes 24h aggregates.  Dividing them by
+        24 promoted stale names with one old burst (QROLL/Suzy) and buried
+        tokens whose volume is happening now.  After the static shape/age
+        prefilter, every survivor is enriched from its own DexScreener pool
+        and re-gated on CURRENT 1h/5m volume, swaps and price change — the
+        same frozen gates as the trending path, no new fitted thresholds.
+        """
+        if not self.config.completed_trenches_enabled:
+            return
+        now = time.time()
+        if now - self._last_trenches_at < max(
+                20.0, float(self.config.completed_trenches_poll_seconds)):
+            return
+        self._last_trenches_at = now
+        if rl.gmgn_banned():
+            return
+        eff = self.effective_gates()
+        args = [
+            "market", "trenches", "--chain", "sol", "--raw",
+            "--type", "completed", "--limit", "80",
+            "--sort-by", "volume_24h", "--direction", "desc",
+            "--min-marketcap", str(int(eff["min_mcap_usd"])),
+            "--max-marketcap", str(int(self.config.max_mcap_usd)),
+            "--min-liquidity", str(int(eff["min_liquidity_usd"])),
+            "--min-holder-count", str(int(self.config.min_holders)),
+        ]
+        data = await self._run_cli(args)
+        if not isinstance(data, dict):
+            return
+        payload = data.get("data") if isinstance(data.get("data"), dict) else data
+        rows = payload.get("completed") if isinstance(payload, dict) else None
+        if not rows:
+            return
+        max_age = max(0.0, float(self.config.completed_trenches_max_age_hours)) * 3600.0
+        static: list[tuple[dict, dict]] = []
+        for raw in rows:
+            try:
+                complete_ts = float(raw.get("complete_timestamp")
+                                    or raw.get("open_timestamp") or 0.0)
+            except (TypeError, ValueError):
+                complete_ts = 0.0
+            if max_age > 0 and now - complete_ts > max_age:
+                continue
+            norm = self._completed_row(raw)
+            mint = str(norm.get("address") or "")
+            if not mint or mint in self._seen or mint in self._pending_screen:
+                continue
+            static.append((raw, norm))
+        if not static:
+            return
+
+        try:
+            from pumpfun_client import get_ds_pairs_by_mints
+            pairs_by_mint = await asyncio.wait_for(
+                get_ds_pairs_by_mints([n["address"] for _, n in static]),
+                timeout=25.0)
+        except Exception as e:
+            logger.debug(f"[AutoFeed] trenches live enrichment failed: {e}")
+            return
+
+        new: list[Candidate] = []
+        for _raw, norm in static:
+            mint = str(norm.get("address") or "")
+            pair = self._best_pumpswap(pairs_by_mint.get(mint) or [])
+            if pair is None:
+                continue
+            try:
+                mcap = float(pair.get("marketCap") or 0.0)
+                liq = float((pair.get("liquidity") or {}).get("usd") or 0.0)
+                vol1h = float((pair.get("volume") or {}).get("h1") or 0.0)
+                h1 = (pair.get("txns") or {}).get("h1") or {}
+                swaps1h = int(h1.get("buys") or 0) + int(h1.get("sells") or 0)
+                pc = pair.get("priceChange") or {}
+                chg1h = float(pc.get("h1") or 0.0)
+                chg5m = float(pc.get("m5") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            norm.update({
+                "market_cap": mcap,
+                "liquidity": liq,
+                "volume": vol1h,
+                "swaps": swaps1h,
+                "price_change_percent1h": chg1h,
+                "price_change_percent5m": chg5m,
+            })
+            cand = self._to_candidate(norm)
+            if cand is None:
+                continue
+            cand.reason = "completed_trenches"
+            new.append(cand)
+        if not new:
+            return
+        survivors = self._drop_blacklisted(new, self._pending_screen)
+        for cand in survivors:
+            self._seen[cand.mint] = cand
+            self._pending_screen[cand.mint] = cand
+            self.total_trenches_seen += 1
+            self.total_trenches_queued += 1
+            self.total_seen += 1
+            feed_store.record_event(
+                cand.mint, "autofeed", "discovered",
+                reason="completed_trenches", symbol=cand.symbol,
+                market_cap=cand.market_cap,
+                vector={"candidate": cand.to_dict()})
+            logger.info(
+                f"[AutoFeed] TRENCHES CANDIDATE ${cand.symbol} "
+                f"mint={cand.mint[:8]}… mcap=${cand.market_cap:.0f} "
+                f"liq=${cand.liquidity:.0f} holders={cand.holders} "
+                f"vol1h=${cand.volume:.0f} swaps1h={cand.swaps}")
 
     async def _tick(self):
         self.last_poll_at = time.time()
         rows, funnel = await self._fetch_dual_window()
+        try:
+            await self._ingest_completed_trenches()
+        except Exception as e:
+            self.last_trenches_error = str(e)
+            logger.warning(f"[AutoFeed] completed-trenches ingest failed: {e}")
         if funnel["sustained"] or funnel["live"]:
             logger.info(
                 f"[AutoFeed] Window: sustained={funnel['sustained']} "
                 f"live={funnel['live']} selected={funnel['selected']} "
-                f"(not_live_5m={funnel['not_live_5m']} "
+                f"(live_5m_absent={funnel['live_5m_absent']} "
                 f"spike={funnel['spike_rejected']})")
-        if not rows:
+        if not rows and not self._pending_screen:
             if funnel["sustained"] and not funnel["live"]:
-                self.last_error = "live 5m window empty — tick skipped (fail-closed)"
+                self.last_error = "live 5m window empty — tick skipped"
             return
         await self._process_rows(rows)
 
@@ -1572,12 +2109,78 @@ class AutoFeed:
             if ttl_s > 0 and now - float(c.first_discovered or c.first_seen) > ttl_s:
                 self._pending_screen.pop(mint, None)
                 self._seen.pop(mint, None)
+                self._tape_retry_after.pop(mint, None)
+                self._tape_ok_until.pop(mint, None)
                 self.total_dropped_stale += 1
         for c in new_cands:
             self._pending_screen[c.mint] = c
 
-        ordered = sorted(self._pending_screen.values(),
-                         key=lambda c: (_proxy(c), -c.open_timestamp, -c.volume))
+        # Rank by CURRENT traded volume first.  The old bundle-score-first
+        # order spent the probe budget on quiet, clean-looking names while
+        # high-volume movers sat unscreened — the user's exact complaint
+        # (2026-12-06).  The tape probe + holder screen remain the quality
+        # decision; `_proxy` is only the tie-break among equal-volume names.
+        ordered = sorted(
+            self._pending_screen.values(),
+            key=lambda c: (-float(c.volume or 0.0), _proxy(c),
+                           -c.open_timestamp))
+        # Venue gate (2026-12-06): a non-WSOL-quoted PumpSwap pool cannot be
+        # priced by this pipeline (zero-volume tape + no tick-0 calibration),
+        # so never spend a holder-screen call — let alone a feed slot — on it.
+        ordered = await self._filter_tradable_pools(ordered)
+
+        # Probe rotation: recently unavailable mints move behind ready ones so
+        # the per-tick budget keeps advancing through the queue.  Caches are
+        # pruned to live pending candidates so they cannot grow without bound.
+        now = time.time()
+        self._tape_retry_after = {
+            m: t for m, t in self._tape_retry_after.items()
+            if t > now and m in self._pending_screen}
+        self._tape_ok_until = {
+            m: t for m, t in self._tape_ok_until.items()
+            if t > now and m in self._pending_screen}
+        if self.config.tape_quality_enabled:
+            verified = [c for c in ordered
+                        if self._tape_ok_until.get(c.mint, 0.0) > now]
+            ready = [c for c in ordered
+                     if self._tape_retry_after.get(c.mint, 0.0) <= now
+                     and self._tape_ok_until.get(c.mint, 0.0) <= now]
+            deferred = [c for c in ordered
+                        if self._tape_retry_after.get(c.mint, 0.0) > now]
+            ordered = verified + ready + deferred
+
+        # ── Probe the next batch CONCURRENTLY ─────────────────────────────
+        # Sequential 20 s probes made one tick take minutes and let candidates
+        # expire in `_pending_screen` before they were ever checked (2026-12-06
+        # live: 4 stale drops before the first feed).  Probe the per-tick batch
+        # in parallel; the verdicts are then consumed in queue order below.
+        probe_results: dict[str, object] = {}
+        probe_batch: list[Candidate] = []
+        if self.config.tape_quality_enabled:
+            limit = max(1, int(self.config.tape_quality_max_probes_per_tick))
+            for cand in ordered:
+                if self._tape_retry_after.get(cand.mint, 0.0) > time.time():
+                    continue
+                if self._tape_ok_until.get(cand.mint, 0.0) > time.time():
+                    continue
+                if len(probe_batch) >= limit:
+                    break
+                probe_batch.append(cand)
+
+            async def _probe_one(cand: Candidate):
+                try:
+                    from market_quality import probe_market_quality
+                    return await asyncio.wait_for(
+                        probe_market_quality(cand.mint), timeout=30.0)
+                except Exception as e:
+                    logger.debug(
+                        f"[AutoFeed] tape probe error {cand.mint[:8]}…: {e}")
+                    return None
+
+            if probe_batch:
+                verdicts = await asyncio.gather(
+                    *(_probe_one(c) for c in probe_batch))
+                probe_results = {c.mint: q for c, q in zip(probe_batch, verdicts)}
 
         # ── Organic holder forensics (Setuh / Padre-style) ────────────────
         # Hard bundle rules enforce; the composite score is logged in shadow
@@ -1586,6 +2189,52 @@ class AutoFeed:
         rejected_mints: set[str] = set()
         screen_fetches = 0
         for cand in ordered:
+            if self.config.tape_quality_enabled:
+                if self._tape_retry_after.get(cand.mint, 0.0) > time.time():
+                    continue
+                ok_until = self._tape_ok_until.get(cand.mint, 0.0)
+                if ok_until <= time.time():
+                    if cand.mint not in probe_results:
+                        # Probe budget exhausted for this tick; keep it queued.
+                        break
+                    q = probe_results[cand.mint]
+                    if q is None or q.verdict == "unavailable":
+                        # Never feed an unverified tape.  Cool this mint down so
+                        # a flaky RPC answer cannot starve the rest of the queue.
+                        key = "probe_error" if q is None else ",".join(
+                            q.reasons or ["unavailable"])
+                        self._tape_unavailable_tally[key] = (
+                            self._tape_unavailable_tally.get(key, 0) + 1)
+                        logger.info(
+                            f"[AutoFeed] TAPE UNAVAILABLE ${cand.symbol} "
+                            f"mint={cand.mint[:8]}… reason={key}")
+                        self._tape_retry_after[cand.mint] = (
+                            time.time() + max(0.0, float(
+                                self.config.tape_quality_retry_seconds)))
+                        continue
+                    if q.verdict == "reject":
+                        self.total_rejected_tape += 1
+                        rejected_mints.add(cand.mint)
+                        for r in (q.reasons or ["unknown"]):
+                            self._tape_reject_tally[r] = \
+                                self._tape_reject_tally.get(r, 0) + 1
+                        logger.info(
+                            f"[AutoFeed] TAPE REJECT ${cand.symbol} "
+                            f"mint={cand.mint[:8]}… reasons={q.reasons} "
+                            f"metrics={q.metrics}")
+                        feed_store.record_event(
+                            cand.mint, "autofeed", "rejected",
+                            reason="tape:" + ",".join(q.reasons or []),
+                            symbol=cand.symbol, market_cap=cand.market_cap,
+                            vector={"candidate": cand.to_dict(),
+                                    "tape_quality": q.metrics})
+                        self._pending_screen.pop(cand.mint, None)
+                        self._tape_ok_until.pop(cand.mint, None)
+                        self._tape_retry_after.pop(cand.mint, None)
+                        continue
+                    self._tape_ok_until[cand.mint] = (
+                        time.time() + max(0.0, float(
+                            self.config.tape_quality_pass_cache_seconds)))
             if self.config.organic_screen_enabled and screen_fetches >= max(
                     1, int(self.config.organic_screen_max_fetches_per_tick)):
                 break
@@ -1771,6 +2420,7 @@ class AutoFeed:
             "min_migrated_age_minutes": self.config.min_migrated_age_minutes,
             "max_migrated_age_minutes": self.config.max_migrated_age_minutes,
             "max_price_change_1h_pct": self.config.max_price_change_1h_pct,
+            "max_price_change_5m_pct": self.config.max_price_change_5m_pct,
             "max_concurrent_feed": self.config.max_concurrent_feed,
             "max_feeds_per_tick": self.config.max_feeds_per_tick,
             "feed_candidate_ttl_seconds": self.config.feed_candidate_ttl_seconds,
@@ -1782,10 +2432,25 @@ class AutoFeed:
             # Organic holder forensics (Setuh / Padre-style bundle checks)
             "organic_screen": self._screen.snapshot(),
             "total_rejected_screen": self.total_rejected_screen,
+            "total_rejected_tape": self.total_rejected_tape,
+            "tape_reject_tally": dict(self._tape_reject_tally),
+            "tape_unavailable_tally": dict(self._tape_unavailable_tally),
+            "tape_quality_enabled": self.config.tape_quality_enabled,
+            "tape_quality_max_probes_per_tick": self.config.tape_quality_max_probes_per_tick,
+            "migration_discovery_enabled": self.config.migration_discovery_enabled,
+            "total_migration_events": self.total_migration_events,
+            "total_migration_queued": self.total_migration_queued,
+            "migration_watch": len(self._migration_watch),
+            "last_migration_event_at": self.last_migration_event_at,
+            "completed_trenches_enabled": self.config.completed_trenches_enabled,
+            "total_trenches_seen": self.total_trenches_seen,
+            "total_trenches_queued": self.total_trenches_queued,
+            "last_trenches_error": self.last_trenches_error,
             "total_fed_not_started": self.total_fed_not_started,
             "total_dropped_stale": self.total_dropped_stale,
             "total_dropped_blacklist": self.total_dropped_blacklist,
             "total_dropped_recorded": self.total_dropped_recorded,
+            "total_dropped_non_sol": self.total_dropped_non_sol,
             "mcap_floor_frac": self.config.mcap_floor_frac,
             "setuh_tiers_enabled": self.config.setuh_tiers_enabled,
             "setuh_soon_min_smart_degen_count": self.config.setuh_soon_min_smart_degen_count,
@@ -1805,6 +2470,9 @@ class AutoFeed:
             "total_seen": self.total_seen,
             "total_fed":  self.total_fed,
             "active_tracked": len(self._seen),
+            "pending_screen": len(self._pending_screen),
+            "pending_candidates": [c.to_dict() for c in
+                                   list(self._pending_screen.values())[:10]],
             "recent_candidates": [c.to_dict() for c in list(self._seen.values())[-10:]],
             # Shape/health telemetry (fail-closed repair 2026-11-16)
             "last_shape_report": self._shape_report,

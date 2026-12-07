@@ -1047,6 +1047,13 @@ class _LiveSession:
             engine_versions or ([engine_version] * len(self.traders)))
         self.cancelled = asyncio.Event()
         self.warmed = asyncio.Event()      # set once historical warmup finished
+        # Trade-volume liveness (2026-12-06): a price-poll stream
+        # (DexScreener fallback) emits synthetic ticks forever with ZERO
+        # volume while the price jitters, so the no-motion stop never fires
+        # and a dead tape is recorded for hours.  An IDLE session that has
+        # seen no REAL trade for this many seconds is terminated.  0 disables.
+        self.no_trade_stop_seconds: float = 180.0
+        self._last_real_trade_ts: float = time.time()
         self.subscribers: set[asyncio.Queue] = set()
         self.task: Optional[asyncio.Task] = None
         self.rec_id: Optional[int] = None
@@ -1252,6 +1259,20 @@ class _LiveSession:
             # shuts the session down when it fires.  Identical to the mcap
             # floor stop minus the emergency sell — teardown finalises the
             # auto-recording via data_store.stop_recording().
+            def _traders_flat() -> bool:
+                """True when no engine holds a position or pending order.
+
+                Mirrors LiveTrader._no_motion_stop_due's idle gate: terminating
+                an idle session can never require an emergency sell.
+                """
+                for _tr in traders:
+                    if (getattr(_tr, "current_trade", None) is not None
+                            or getattr(_tr, "_pending_buy", None)
+                            or getattr(_tr, "_pending_exit", None)
+                            or getattr(_tr, "_swap_in_flight", False)):
+                        return False
+                return True
+
             async def _no_motion_watch():
                 while not self.cancelled.is_set():
                     await asyncio.sleep(5.0)
@@ -1265,6 +1286,21 @@ class _LiveSession:
                             )
                             self.stop("no_motion")
                             return
+                    # Trade-volume liveness: no REAL trade for
+                    # no_trade_stop_seconds while flat ⇒ the tape is dead
+                    # (price-poll-only stream or the pump ended).  Stop before
+                    # hours of zero-volume candles are recorded.
+                    if (self.no_trade_stop_seconds > 0
+                            and time.time() - self._last_real_trade_ts
+                            > self.no_trade_stop_seconds
+                            and _traders_flat()):
+                        logger.warning(
+                            f"[LIVE] No-trade stop for {real_mint[:8]}… — "
+                            f"no real trade for "
+                            f"{self.no_trade_stop_seconds:.0f}s, session idle; "
+                            f"the tape is not tradeable")
+                        self.stop("no_trade_volume")
+                        return
 
             _nm_watch_task = asyncio.ensure_future(_no_motion_watch())
 
@@ -1319,6 +1355,9 @@ class _LiveSession:
                     is_synthetic = bool(trade.get("synthetic"))
                     is_buy_live: Optional[bool] = None
                     if not is_synthetic:
+                        # Real trade on the tape — resets the no-trade liveness
+                        # clock (see _no_motion_watch in run()).
+                        self._last_real_trade_ts = time.time()
                         tx_live = trade.get("tx_type", "")
                         if tx_live == "buy":
                             is_buy_live = True
@@ -2332,39 +2371,30 @@ async def _tape_tripwire(session, recording_id: int) -> None:
     except Exception as e:                      # pragma: no cover - import guard
         logger.debug(f"[Tripwire] tape_integrity unavailable: {e}")
         return
-    while not session.cancelled.is_set():
-        await asyncio.sleep(TRIPWIRE_INTERVAL_S)
-        if session.cancelled.is_set():
-            return
-        try:
-            candles = data_store.get_recording_candles(recording_id)
-            if len(candles) < 20:
-                continue
-            feats = tape_integrity.features_from_dicts(candles)
-            reasons = tape_integrity.classify(feats)
-        except Exception as e:
-            logger.debug(f"[Tripwire] {session.real_mint[:8]}… score error: {e}")
-            continue
+
+    def _score():
+        candles = data_store.get_recording_candles(recording_id)
+        if len(candles) < 20:
+            return None, [], []
+        feats = tape_integrity.features_from_dicts(candles)
+        reasons = tape_integrity.classify(feats)
         kill = [r for r in reasons if r in tape_integrity.LIVE_KILL_REASONS]
         # classify() early-returns on short tapes (<100 candles) and never
         # reaches the rug rule — score the rug directly so a pool pull on a
         # young tape still kills the session.
         if "rug_pull" not in kill and tape_integrity.is_rug(feats):
             kill.append("rug_pull")
-        if not kill:
-            continue
-        logger.warning(
-            f"[Tripwire] {session.token_symbol or session.real_mint[:8]}… "
-            f"stopping session — tape integrity {kill} "
-            f"(n={feats.get('n')} dd60={feats.get('dd60')} "
-            f"ladder={feats.get('ladder_eq')})")
+        return feats, reasons, kill
+
+    def _record(feats, reasons, kill, final_pass: bool) -> None:
         try:
             import feed_store
             feed_store.record_event(
                 session.real_mint, "tripwire", "stopped",
                 reason=",".join(kill), symbol=session.token_symbol or "",
                 vector={"reasons": reasons, "features": feats,
-                        "recording_id": recording_id})
+                        "recording_id": recording_id,
+                        "final_pass": final_pass})
             if "rug_pull" in kill:
                 # Self-computed blacklist: never re-feed this mint, and never
                 # feed another launch by the same creator.
@@ -2378,7 +2408,40 @@ async def _tape_tripwire(session, recording_id: int) -> None:
                                              reason="rug_pull:" + ",".join(kill))
         except Exception:
             pass
-        session.stop("tape_integrity:" + ",".join(kill))
+
+    # 2026-12-06: the drop that kills a session is usually IN ITS FINAL 60 s
+    # (all 14 fed rug tapes had the collapse at the tape end).  When another
+    # guard wins the race (mcap floor / pool drain), the old loop exited on
+    # cancellation before ever scoring the finished tape — 3 of 14 rugs were
+    # blacklisted, so the feed could serve them again.  The loop now runs ONE
+    # final verdict pass after cancellation and blacklists the tape without
+    # needing to stop anything.
+    while True:
+        await asyncio.sleep(TRIPWIRE_INTERVAL_S)
+        cancelled = session.cancelled.is_set()
+        try:
+            feats, reasons, kill = _score()
+        except Exception as e:
+            logger.debug(f"[Tripwire] {session.real_mint[:8]}… score error: {e}")
+            if cancelled:
+                return
+            continue
+        if feats is None:
+            if cancelled:
+                return
+            continue
+        if not kill:
+            if cancelled:
+                return
+            continue
+        logger.warning(
+            f"[Tripwire] {session.token_symbol or session.real_mint[:8]}… "
+            f"{'post-session ' if cancelled else ''}tape integrity {kill} "
+            f"(n={feats.get('n')} dd60={feats.get('dd60')} "
+            f"ladder={feats.get('ladder_eq')})")
+        _record(feats, reasons, kill, final_pass=cancelled)
+        if not cancelled:
+            session.stop("tape_integrity:" + ",".join(kill))
         return
 
 
@@ -2474,6 +2537,30 @@ async def _get_or_create_live_session(
     session = _active_live_traders.get(real_mint)
     if session is not None and not session.cancelled.is_set():
         return session, False
+
+    # ── Autofeed: never record a price-poll-only tape ─────────────────────
+    # A DexScreener fallback emits 1 s price snapshots with ZERO trade volume
+    # (constant price, volume=0 candles).  The engine cannot trade that tape
+    # and the recording lands in the corpus as a "dead coin" (measured
+    # 2026-12-06: 5 of 85 recent recordings were zero-volume DexScreener
+    # tapes whose sessions idled for hours).  Every autofeed candidate has a
+    # PumpSwap pool, so a DexScreener resolution is a transient pair-lookup
+    # failure: retry once, then refuse the spawn instead of recording a dead
+    # tape.  Interactive starts are never refused here.
+    if reserved_spawn and (token_info or {}).get("_live_source") == "dexscreener":
+        try:
+            async with _resolve_sem:
+                _, retry_info = await asyncio.wait_for(
+                    resolve_input(real_mint), timeout=20.0)
+                token_info = retry_info or token_info
+        except Exception:
+            pass
+        if (token_info or {}).get("_live_source") == "dexscreener":
+            logger.warning(
+                f"[LIVE] Refusing autofeed session for {real_mint[:8]}… — "
+                f"DexScreener price-poll only (no trade stream); a "
+                f"zero-volume tape is not tradeable")
+            return None, False
 
     # ── One creator per mint ─────────────────────────────────────────────
     # The creation task is NOT cancelled when the requesting socket goes away

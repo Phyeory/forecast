@@ -1062,6 +1062,16 @@ class _SharedSolanaWSHub:
 _solana_hub = _SharedSolanaWSHub()
 
 
+async def _sol_usd_spot(session: Optional[aiohttp.ClientSession] = None) -> float:
+    """Cached SOL/USD spot for quote-token → SOL conversion (non-WSOL pools)."""
+    try:
+        from holder_flow import _get_sol_usd
+        px = await _get_sol_usd()
+        return float(px or 0.0)
+    except Exception:
+        return 0.0
+
+
 class PumpSwapRPCClient:
     """Stream live PumpSwap spot price by watching the pool vault token accounts.
 
@@ -1076,9 +1086,15 @@ class PumpSwapRPCClient:
         self._pool: Optional[dict] = None
         self._base_amount_raw: Optional[int] = None
         self._quote_amount_raw: Optional[int] = None
-        # iter94: pool's virtual_quote_reserves (SOL).  Vault-balance pricing
-        # without it sits below the executable price by (vault+V)/vault.
+        # iter94: pool's virtual_quote_reserves.  For WSOL pools this is SOL
+        # (`_vq_sol`); non-WSOL pools keep raw quote units (`_vq_quote_raw`).
         self._vq_sol: float = 0.0
+        self._vq_quote_raw: int = 0
+        self._quote_is_sol: bool = False
+        # 2026-12-03: xStock / WBTC / PUMP quote legs.  `_quote_usd` is the
+        # USD value of one quote token, `_sol_usd` the SOL spot; their ratio
+        # converts quote volume/price/depth onto the executable SOL basis.
+        self._quote_usd: float = 0.0
         self._last_emitted: Optional[tuple[int, int]] = None
         self._last_emit_ts = 0.0
         self._market_cap_usd = 0.0
@@ -1200,13 +1216,17 @@ class PumpSwapRPCClient:
         pool["quote_decimals"] = _decode_mint_decimals(quote_mint_data)
         pool["base_supply_raw"] = _decode_mint_supply(base_mint_data)
         self._pool = pool
-        self._vq_sol = float(pool.get("virtual_quote_reserves_lamports") or 0) / 1e9
+        self._quote_is_sol = pool["quote_mint"] == WSOL_MINT
+        self._vq_quote_raw = int(
+            pool.get("virtual_quote_reserves_lamports") or 0)
+        self._vq_sol = (self._vq_quote_raw / 1e9
+                        if self._quote_is_sol else 0.0)
         self._base_amount_raw = _decode_spl_token_amount(base_vault_data)
         self._quote_amount_raw = _decode_spl_token_amount(quote_vault_data)
-        if self._vq_sol > 0:
+        if self._vq_quote_raw > 0:
             logger.info(
                 f"[PumpSwapRPC] pool {self.pair_address[:8]}… virtual_quote_reserves="
-                f"{self._vq_sol:.4f} SOL — pricing on effective basis")
+                f"{self._vq_quote_raw} raw quote units — effective basis")
 
     async def _refresh_market_caps(self, session: aiohttp.ClientSession):
         pair = await _ds_pair(session, self.pair_address)
@@ -1218,18 +1238,24 @@ class PumpSwapRPCClient:
             return
 
         market_cap_usd = float(pair.get("marketCap") or pair.get("fdv") or 0)
-        price_sol = float(pair.get("priceNative") or 0)
+        price_quote = float(pair.get("priceNative") or 0)
         price_usd = float(pair.get("priceUsd") or 0)
-        sol_usd = 0.0
-        market_cap_sol = 0.0
-        if market_cap_usd > 0 and price_sol > 0 and price_usd > 0:
-            sol_usd = price_usd / price_sol
-            if sol_usd > 0:
-                market_cap_sol = market_cap_usd / sol_usd
+        quote_usd = (price_usd / price_quote
+                     if price_usd > 0 and price_quote > 0 else 0.0)
+        quote_is_sol = bool(self._pool and
+                            self._pool.get("quote_mint") == WSOL_MINT)
+        sol_usd = quote_usd if quote_is_sol and quote_usd > 0 else 0.0
+        if not quote_is_sol:
+            spot = await _sol_usd_spot(session)
+            sol_usd = spot if spot > 0 else self._sol_usd
+        market_cap_sol = (market_cap_usd / sol_usd
+                          if market_cap_usd > 0 and sol_usd > 0 else 0.0)
 
         self._market_cap_usd = market_cap_usd
         self._market_cap_sol = market_cap_sol
-        self._sol_usd = sol_usd if sol_usd > 0 else self._sol_usd
+        self._quote_usd = quote_usd if not quote_is_sol else 0.0
+        if sol_usd > 0:
+            self._sol_usd = sol_usd
 
         if market_cap_usd > 0 and price_usd > 0:
             self._implied_supply_tokens = market_cap_usd / price_usd
@@ -1260,11 +1286,17 @@ class PumpSwapRPCClient:
         # vault ratio).  Without V every emitted price understates the
         # executable level by (vault+V)/vault and live fills look
         # "impossibly" above the tape.
-        vq = self._vq_sol if self._pool["quote_mint"] == WSOL_MINT else 0.0
-        if self._pool["quote_mint"] == WSOL_MINT:
-            price = (quote + vq) / base
-        elif self._pool["base_mint"] == WSOL_MINT:
+        quote_is_sol = self._pool["quote_mint"] == WSOL_MINT
+        base_is_sol = self._pool["base_mint"] == WSOL_MINT
+        quote_to_sol = (self._quote_usd / self._sol_usd
+                        if self._quote_usd > 0 and self._sol_usd > 0 else 0.0)
+        vq_quote = self._vq_quote_raw / (10 ** quote_decimals)
+        if quote_is_sol:
+            price = (quote + self._vq_sol) / base
+        elif base_is_sol:
             price = base / quote
+        elif quote_to_sol > 0:
+            price = (quote + vq_quote) * quote_to_sol / base
         else:
             price = quote / base
 
@@ -1285,8 +1317,6 @@ class PumpSwapRPCClient:
         # When quote-mint is WSOL (the typical pump memecoin pairing), WSOL
         # flowing IN (quote_delta > 0) means a taker paid SOL for tokens:
         # that is a "buy" of the base token. WSOL flowing OUT is a "sell".
-        quote_is_sol = self._pool["quote_mint"] == WSOL_MINT
-        base_is_sol = self._pool["base_mint"] == WSOL_MINT
         has_trade_deltas = (delta_base_raw != 0) and (delta_quote_raw != 0) and \
             ((delta_base_raw > 0) != (delta_quote_raw > 0))
 
@@ -1310,14 +1340,26 @@ class PumpSwapRPCClient:
             sol_amount = (abs(delta_quote_raw) if quote_is_sol
                           else abs(delta_base_raw)) / (10 ** 9)
             synthetic = False
+        elif has_trade_deltas and quote_to_sol > 0:
+            # Non-WSOL quote (xStock / WBTC / PUMP): quote into the pool means
+            # the taker bought the base token.  Convert onto the SOL basis.
+            tx_type = "buy" if delta_quote_raw > 0 else "sell"
+            sol_amount = (abs(delta_quote_raw) / (10 ** quote_decimals)
+                          * quote_to_sol)
+            synthetic = False
 
         self._last_emit_ts = time.time()
         # iter28: pool liquidity depth.  The SOL-side vault of a PumpSwap pool
         # holds WSOL, so its current balance IS the pool's SOL depth — the
         # exact liquidity-drain observable that flags dead-coin dumps.
-        sol_vault_raw = (self._quote_amount_raw if quote_is_sol
-                         else (self._base_amount_raw if base_is_sol else 0)) or 0
-        pool_sol = sol_vault_raw / (10 ** 9)
+        if quote_is_sol:
+            pool_sol = self._quote_amount_raw / 1e9
+        elif base_is_sol:
+            pool_sol = self._base_amount_raw / 1e9
+        elif quote_to_sol > 0:
+            pool_sol = quote * quote_to_sol
+        else:
+            pool_sol = 0.0
         # 2026-11-30 recorder fix: a non-trade delta (single vault moved, LP
         # add/remove, or a quote/base pair with neither leg in WSOL) must NOT
         # be booked as volume.  It used to return the raw vault delta with
@@ -1660,6 +1702,69 @@ class NewPairsStream:
                 logger.warning(f"[NewPairsStream] {e} — reconnecting in {backoff:.1f}s")
             except Exception as e:
                 logger.error(f"[NewPairsStream] Unexpected: {e}")
+            if not self._stop:
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30)
+
+
+class MigrationStream:
+    """Global PumpPortal graduation feed (``subscribeMigration``).
+
+    Every event is the first second of a token's PumpSwap life — the
+    venue-correct pre-tape trigger.  The feed is bursty (measured 0.5–3/min),
+    so consumers should buffer the mint and enrich/resolve it asynchronously;
+    the event itself carries only ``mint``, ``pool`` and the migration sig.
+    """
+
+    def __init__(self):
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    async def stream(self) -> AsyncGenerator[dict, None]:
+        backoff = 1.0
+        while not self._stop:
+            try:
+                async with websockets.connect(
+                    PUMPPORTAL_WS,
+                    ping_interval=20,
+                    ping_timeout=15,
+                    open_timeout=15,
+                    max_size=2 ** 22,
+                ) as ws:
+                    await ws.send(json.dumps({"method": "subscribeMigration"}))
+                    backoff = 1.0
+                    logger.info("[MigrationStream] Connected — subscribed to migrations")
+
+                    async for raw in ws:
+                        if self._stop:
+                            break
+                        try:
+                            msg = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(msg, dict):
+                            continue
+                        mint = str(msg.get("mint") or "").strip()
+                        if not mint:
+                            continue
+                        yield {
+                            "mint": mint,
+                            "pool": msg.get("pool") or "",
+                            "signature": msg.get("signature") or "",
+                            "tx_type": msg.get("txType") or "",
+                            "timestamp": float(msg.get("timestamp")
+                                               or time.time()),
+                        }
+
+            except asyncio.CancelledError:
+                logger.info("[MigrationStream] Cancelled")
+                return
+            except (ConnectionClosed, asyncio.TimeoutError, OSError) as e:
+                logger.warning(f"[MigrationStream] {e} — reconnecting in {backoff:.1f}s")
+            except Exception as e:
+                logger.error(f"[MigrationStream] Unexpected: {e}")
             if not self._stop:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30)

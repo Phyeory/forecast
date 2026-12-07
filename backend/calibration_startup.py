@@ -278,18 +278,19 @@ async def initialize_calibration(mint: str, started_at: float, params: dict | No
                     # returns its newest gap-free prefix), and a shortfall
                     # still falls through to population below.
                     # ~700 signatures newest-first ≈ 3-4 minutes of a HOT
-                    # token's tape (~40 s) and, for quiet tokens, the whole
-                    # window (the signature walk stops as soon as a page
-                    # predates it).  The scan keeps its newest gap-free prefix
-                    # on budget exhaustion, so a throttled provider cannot
-                    # stall the launch — but the fetch is still bounded: the
-                    # public RPCs sustain only ~15-20 getTransaction/s, so
-                    # asking for the full 1000 pushed a launch past 45 s.
+                    # token's tape and, for quiet tokens, the whole window
+                    # (the signature walk stops as soon as a page predates
+                    # it).  The scan keeps its newest gap-free prefix on
+                    # budget exhaustion.  A 40 s / 55 s budget produced only
+                    # 3 one-second candles for a high-volume PUMP-quoted
+                    # graduation (ECSTASY, 2026-12-06); 60 s still produced
+                    # only 15, while a 90 s sequential walk produced 31.
+                    # The socket is accepted first; users see "warming up".
                     audit['chain_inserted'] = await asyncio.wait_for(
                         fetch_and_persist(mint, max_sigs=700, db_path=db_path,
                                           before_unix=cutoff,
                                           lookback_seconds=lookback,
-                                          timeout_s=40.0), timeout=55.0)
+                                          timeout_s=90.0), timeout=105.0)
                     base = await asyncio.to_thread(calibrate_from_mint_history, mint,
                                                   cutoff, db_path, lookback,
                                                   tau_vr, tau_scale, mint_min)

@@ -28,7 +28,7 @@ import math
 import os
 import sqlite3
 import time
-from typing import Optional
+from typing import Iterable, Optional
 
 import aiohttp
 
@@ -46,6 +46,21 @@ _SOLANA_RPCS = [
     "https://solana-rpc.publicnode.com",
     "https://api.mainnet-beta.solana.com",
 ]
+
+# Indexed methods are served by a provider-maintained signature/account index,
+# NOT by the same machinery as getTransaction.  publicnode answers some of
+# these with an HTTP-200 EMPTY page for accounts that demonstrably have
+# thousands of signatures (measured 2026-12-06: a hot token's bonding curve
+# returned 0 from publicnode and 1000 from mainnet-beta at the same second).
+# An empty page from a degraded leg must never be accepted as "no history",
+# or the whole tick-0 calibration falls through to the population prior — the
+# exact cause of the `mint_history_required` live refusals.
+_INDEXED_METHODS = frozenset({
+    "getSignaturesForAddress",
+    "getTokenLargestAccounts",
+    "getProgramAccounts",
+    "getTokenAccountsByOwner",
+})
 
 # Public RPCs prune signatures (~2 days).  A calibration cutoff older than
 # this cannot be reconstructed from chain history — callers fall through to
@@ -209,20 +224,24 @@ class _EndpointPool:
             self._reserve_lock = asyncio.Lock()
         return self._reserve_lock
 
-    async def acquire(self) -> tuple[str, float]:
+    async def acquire(self, exclude: Iterable[str] = ()) -> tuple[str, float]:
         """Reserve the next request slot (concurrency-safe rate spacing).
 
         Returns (endpoint, wait_seconds).  ``_last`` is advanced to the
         reserved slot, so N concurrent callers get slots min_interval apart
-        instead of all reading the same pre-burst timestamp.
+        instead of all reading the same pre-burst timestamp.  ``exclude``
+        lets one call retry a DIFFERENT leg (e.g. after a degraded empty
+        indexed page) without touching the pool's health state.
         """
         async with self._lock():
-            ep, wait = self.next()
+            ep, wait = self.next(exclude=exclude)
             self._last[ep] = time.time() + wait
             return ep, wait
 
-    def next(self):
+    def next(self, exclude: Iterable[str] = ()):
         now = time.time()
+        excluded = set(exclude)
+        pool = [e for e in self.endpoints if e not in excluded] or list(self.endpoints)
         # Prefer the FIRST healthy leg and spill onto the others only while it
         # is cooling down.  Round-robin sent half of every scan to
         # api.mainnet-beta — the SAME host that carries the shared price
@@ -230,14 +249,14 @@ class _EndpointPool:
         # the provider by IP and the hub's reconnect was rejected with 429
         # ("server rejected WebSocket connection: HTTP 429"), starving every
         # live session.  Chain calibration must stay on the fetch leg.
-        for ep in self.endpoints:
+        for ep in pool:
             if now >= self._cooldown.get(ep, 0.0):
                 wait = self.min_interval - (now - self._last.get(ep, 0.0))
                 if wait > 0:
                     # Endpoint is healthy but still spacing; another leg may
                     # be ready sooner — pick the earliest-ready healthy one.
                     best, best_wait = ep, wait
-                    for other in self.endpoints:
+                    for other in pool:
                         if other is ep or now < self._cooldown.get(other, 0.0):
                             continue
                         w = self.min_interval - (now - self._last.get(other, 0.0))
@@ -246,7 +265,7 @@ class _EndpointPool:
                     return best, max(best_wait, 0.0)
                 return ep, 0.0
         # Every leg is cooling down: retry the one that recovers soonest.
-        ep = min(self.endpoints, key=lambda e: self._cooldown.get(e, 0.0))
+        ep = min(pool, key=lambda e: self._cooldown.get(e, 0.0))
         return ep, max(0.0, self._cooldown.get(ep, 0.0) - now)
 
     def mark(self, ep: str) -> None:
@@ -269,20 +288,35 @@ _RPC_FAILED = object()
 
 
 async def _rpc_call(session: aiohttp.ClientSession, pool: _EndpointPool,
-                    method: str, params: list):
+                    method: str, params: list,
+                    indexed: Optional[bool] = None):
     """Call ``method``, failing over across every endpoint once.
 
     Returns the RPC ``result`` on success, ``_RPC_FAILED`` when no endpoint
     produced a result.  A dead leg (403/429/network error/JSON-RPC error)
     must never poison a scan — the Sep-18/Nov-20 regression where one broken
     endpoint silently dropped every historical surface.
+
+    Indexed methods (``_INDEXED_METHODS``) get one extra protection because
+    a public provider serves a DEGRADED index: an HTTP-200 EMPTY page is
+    treated as suspect — the next endpoint is tried before "no history" is
+    accepted, and only a genuinely empty answer from every leg is returned
+    as ``[]``.  (2026-12-06: a hot token's bonding curve returned an empty
+    page from publicnode while mainnet-beta returned 1000 signatures; the
+    scan accepted the empty page and every chain calibration for that mint
+    fell through to the population prior.)
     """
+    if indexed is None:
+        indexed = method in _INDEXED_METHODS
     payload = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     attempts = max(1, len(pool.endpoints))
+    tried: list[str] = []
+    empty_answer = False
     for _ in range(attempts):
-        ep, wait = await pool.acquire()
+        ep, wait = await pool.acquire(exclude=tried)
         if wait > 0:
             await asyncio.sleep(wait)
+        tried.append(ep)
         try:
             async with session.post(
                     ep, json=payload,
@@ -296,11 +330,21 @@ async def _rpc_call(session: aiohttp.ClientSession, pool: _EndpointPool,
                 if "error" in data:
                     pool.mark_failure(ep)
                     continue
+                result = data.get("result")
+                if indexed and isinstance(result, list) and not result:
+                    # Degraded indexed leg (publicnode): 200 with an empty
+                    # page for an account that has history.  Ask the other
+                    # endpoint before concluding there is no history.
+                    pool.mark_success(ep)
+                    empty_answer = True
+                    continue
                 pool.mark_success(ep)
-                return data.get("result")
+                return result
         except Exception:
             pool.mark_failure(ep)
             continue
+    if empty_answer:
+        return []          # every leg answered, and every answer was empty
     return _RPC_FAILED
 
 
@@ -358,13 +402,18 @@ def _parse_swap_tx(tx: dict, curve_pda: str) -> Optional[dict]:
 _WSOL_MINT = "So11111111111111111111111111111111111111112"
 
 
-def _parse_pool_swap_tx(tx: dict, token_mint: str) -> Optional[dict]:
+def _parse_pool_swap_tx(tx: dict, token_mint: str,
+                        quote_mint: str = _WSOL_MINT,
+                        quote_to_sol: float = 1.0,
+                        virtual_quote: float = 0.0) -> Optional[dict]:
     """Extract a PumpSwap pool trade from the POOL-OWNED vault balances.
 
     Post-graduation price is the executable basis (AGENTS invariant 11):
         price = (quote_vault_post + V) / base_vault_post
-    with V = the pool's virtual quote reserves.  `pool_sol` is the raw quote
-    vault, exactly what the live recorder persists.
+    with V = the pool's virtual quote reserves.  `pool_sol` is quote depth.
+    For WSOL pools `quote_to_sol=1`; xStock/WBTC/PUMP quotes pass their
+    DexScreener-derived USD ratio so every emitted price/volume is on the SOL
+    basis used by the engine.
 
     ``pre/postTokenBalances`` contain several entries per mint (the pool's
     vaults AND every taker's ATAs).  Keying them by mint alone — the pre-fix
@@ -372,7 +421,7 @@ def _parse_pool_swap_tx(tx: dict, token_mint: str) -> Optional[dict]:
     from a random wallet's balances (~4000x wrong).
 
     The pool is self-identified from the transaction: it is the one
-    NON-SIGNER account that owns both the token and the WSOL balance entries
+    NON-SIGNER account that owns both the token and the quote balance entries
     in pre AND post.  Excluding signers removes every taker (buyer or seller
     carries both ATAs).  Ambiguity (0 or >1 candidates) fails closed rather
     than emitting garbage physics.
@@ -382,6 +431,7 @@ def _parse_pool_swap_tx(tx: dict, token_mint: str) -> Optional[dict]:
         meta = tx.get("meta")
         if not block_time or not meta:
             return None
+        q2s = max(0.0, float(quote_to_sol or 1.0))
 
         keys = tx["transaction"]["message"]["accountKeys"]
         signers = {
@@ -398,9 +448,9 @@ def _parse_pool_swap_tx(tx: dict, token_mint: str) -> Optional[dict]:
                     if tb.get("mint") == mint and tb.get("owner")}
 
         candidates = (_owners(pre_entries, token_mint)
-                      & _owners(pre_entries, _WSOL_MINT)
+                      & _owners(pre_entries, quote_mint)
                       & _owners(post_entries, token_mint)
-                      & _owners(post_entries, _WSOL_MINT)) - signers
+                      & _owners(post_entries, quote_mint)) - signers
         if len(candidates) != 1:
             return None
         pool = next(iter(candidates))
@@ -416,23 +466,25 @@ def _parse_pool_swap_tx(tx: dict, token_mint: str) -> Optional[dict]:
                 10 ** int(entry["uiTokenAmount"].get("decimals", 9)))
 
         pre_tok, post_tok = _owned(pre_entries, token_mint), _owned(post_entries, token_mint)
-        pre_wsol, post_wsol = _owned(pre_entries, _WSOL_MINT), _owned(post_entries, _WSOL_MINT)
-        if not (pre_tok and post_tok and pre_wsol and post_wsol):
-            return None  # USDC-quoted / exotic pair / not this pool — skip
+        pre_quote, post_quote = _owned(pre_entries, quote_mint), _owned(post_entries, quote_mint)
+        if not (pre_tok and post_tok and pre_quote and post_quote):
+            return None  # not this pool / exotic pair — skip
 
         tok_pre, tok_post = amt(pre_tok), amt(post_tok)
-        wsol_pre, wsol_post = amt(pre_wsol), amt(post_wsol)
+        quote_pre, quote_post = amt(pre_quote), amt(post_quote)
         tok_delta = tok_post - tok_pre   # pool side: + = user sold
-        wsol_delta = wsol_post - wsol_pre
-        if abs(tok_delta) < 1.0 or abs(wsol_delta) < 1e-9:
+        quote_delta = quote_post - quote_pre
+        if abs(tok_delta) < 1.0 or abs(quote_delta) < 1e-9:
             return None
-        if tok_post <= 0 or wsol_post <= 0:
+        if tok_post <= 0 or quote_post <= 0:
             return None
-        price = (wsol_post + _pool_v_sol(token_mint)) / tok_post
+        v_quote = (virtual_quote if quote_mint != _WSOL_MINT
+                   else _pool_v_sol(token_mint))
+        price = (quote_post + v_quote) * q2s / tok_post
         side = "sell" if tok_delta > 0 else "buy"
         return {"time": int(block_time), "price": price,
-                "sol": abs(wsol_delta), "side": side,
-                "pool_sol": wsol_post}
+                "sol": abs(quote_delta) * q2s, "side": side,
+                "pool_sol": quote_post * q2s}
     except Exception:
         return None
 
@@ -482,15 +534,19 @@ async def _fetch_account_history(session: aiohttp.ClientSession,
     window before the ``max_sigs`` transaction-fetch cap applies, so
     present-day volume cannot crowd out the historical window.
 
-    Returns (trades, complete).  ``complete`` is False whenever the window's
-    coverage could not be PROVEN without a gap — page/time budget tripped, an
-    entry with unknown blockTime, a repeated cursor, or a page/transaction
-    call failing.  Callers then treat the account as "no data this run"
-    rather than persisting an ambiguous partial window.  The ``max_sigs`` cap
-    is NOT a gap: it truncates the oldest end (newest-first walk) and stops.
-    Failed calls (``_RPC_FAILED``/``None``) differ from empty pages ([]).
-    Provider pruning can make an exhausted-looking walk incomplete; that
-    cannot be detected from these responses.
+    Returns (trades, usable).  The walk is newest-first, so whenever it ends
+    early (page budget, a failed/timeout call, an entry with unknown
+    blockTime, a repeated cursor) the signatures collected so far are still a
+    CONTIGUOUS recent prefix of the account's history.  2026-12-06 user
+    directive ("access as much mint history as possible for all tokens"):
+    that prefix is kept and ``usable`` stays True — a truncated recent tape
+    is exactly what the estimator wants (it keeps the newest
+    MAX_MINT_CANDLES seconds anyway), and dropping it is what forced live
+    sessions onto the population prior.  ``usable`` is False only when the
+    scan produced no data at all.  The ``max_sigs`` cap is likewise a
+    left-edge truncation (newest kept), not a gap.  Failed calls
+    (``_RPC_FAILED``/``None``) differ from empty pages ([]).
+    Provider pruning can still hide older history; that is not an error here.
     """
     lower, upper_eff = _history_bounds(before_unix, lookback_seconds)
     if lower >= upper_eff or max_sigs <= 0:
@@ -499,6 +555,7 @@ async def _fetch_account_history(session: aiohttp.ClientSession,
     seen: set[str] = set()
     cursors: set[str] = set()
     complete = False
+    truncated = ""
     before_sig: Optional[str] = None
     pages = 0
 
@@ -519,21 +576,31 @@ async def _fetch_account_history(session: aiohttp.ClientSession,
             query["before"] = before_sig
         page = await call("getSignaturesForAddress", [account, query])
         if page is _RPC_FAILED or page is None:
+            truncated = "page_failed"
             break  # failure/timeout, not an empty successful page.
         if not isinstance(page, list):
+            truncated = "bad_page"
             break
         if not page:
             complete = True  # provider exhausted (pruning remains possible)
             break
         pages += 1
+        bad_entry = False
         for s in page:
             bt = s.get("blockTime")
             sig = s.get("signature")
             if bt is None or not sig:
-                return [], False  # unknown time could hide an in-window swap
+                # Unknown time could hide an in-window swap.  Stop here and
+                # keep the newer entries already collected (contiguous prefix)
+                # instead of discarding the whole account.
+                truncated = "unknown_blocktime"
+                bad_entry = True
+                break
             if sig not in seen and s.get("err") is None and lower <= bt < upper_eff:
                 sigs.append(sig)
             seen.add(sig)
+        if bad_entry:
+            break
         if len(sigs) >= max_sigs:
             # Newest-first walk: keep the newest max_sigs and stop.  The cap
             # is a LEFT-EDGE truncation (no internal gaps), never a dropped
@@ -548,12 +615,19 @@ async def _fetch_account_history(session: aiohttp.ClientSession,
             break
         before_sig = page[-1]["signature"]
         if before_sig in cursors:
-            break  # provider ignored cursor; bounded, fail closed
+            truncated = "cursor_repeat"
+            break  # provider ignored cursor; keep the prefix collected so far
         cursors.add(before_sig)
 
     if not complete:
-        logger.info("[MintChain] %s historical scan incomplete; fallback", label)
-        return [], False
+        if not sigs:
+            logger.info("[MintChain] %s historical scan incomplete "
+                        "(%s) and empty; fallback", label, truncated or "budget")
+            return [], False
+        # Contiguous newest prefix — usable for calibration (see docstring).
+        logger.info("[MintChain] %s historical scan truncated (%s); "
+                    "keeping newest %d signatures",
+                    label, truncated or "page_budget", len(sigs))
     if not sigs:
         return [], True
 
@@ -662,13 +736,16 @@ async def fetch_mint_history(mint: str, max_sigs: int = _MAX_SIGS,
       * bonding-curve PDA — pre-graduation trades (reserves-formula price)
       * PumpSwap pool     — post-graduation trades (executable basis
         (quote_vault+V)/base_vault from the POOL-OWNED vaults; pool resolved
-        via DexScreener, WSOL-quoted pairs only)
+        via DexScreener, WSOL preferred, non-WSOL quotes converted to SOL)
 
     Candles are complete seconds in [ceil(before - lookback), floor(before)),
     where ``before`` defaults to (frozen) now.  Pagination walks backwards
     through newer signatures so a historical cutoff still reaches past data.
-    Accounts with detected gaps (RPC/page/time failures) are dropped; a
-    ``max_sigs`` overrun truncates the oldest end instead.
+    Each surface is bounded by the shared wall-clock budget and KEEPS its
+    newest gap-free prefix when the budget/first failure hits; only a
+    surface with no data at all is skipped.  A ``max_sigs`` overrun truncates
+    the oldest end instead.  Both surfaces are scanned CONCURRENTLY so one
+    cannot consume the other's time.
     Successful scans still only cover provider-visible, recognized swaps;
     the existing transaction parsers are not a full transaction indexer.
 
@@ -694,69 +771,106 @@ async def fetch_mint_history(mint: str, max_sigs: int = _MAX_SIGS,
 
     try:
         async with aiohttp.ClientSession() as session:
-            trades: list[dict] = []
+            def _pump(p) -> bool:
+                return bool(
+                    p and p.get("pairAddress")
+                    and p.get("dexId", "pumpswap") == "pumpswap")
 
-            # 1. bonding-curve history (pre-graduation)
-            curve_trades, curve_complete = await _fetch_account_history(
-                session, rpc_pool, curve_pda,
-                lambda res: _parse_swap_tx(res, curve_pda),
-                max_sigs, t0, timeout_s, "curve", before_unix, lookback_seconds,
-            )
-            if curve_complete:
-                trades += curve_trades
-            else:
-                logger.warning(
-                    f"[MintChain] {mint[:8]}… curve scan incomplete "
-                    f"(budget/time) — dropping surface"
-                )
+            def _pump_wsol(p) -> bool:
+                return bool(
+                    _pump(p)
+                    and p.get("quoteToken", {}).get("address") == _WSOL_MINT)
 
-            # 2. PumpSwap pool history (post-graduation) — resolved via
-            #    DexScreener (the repo's proven lookup); WSOL-quoted only.
-            #    DexScreener returns the CURRENT pair snapshot; a pool it
-            #    no longer lists can't be scanned this run — acceptable
-            #    under the documented coverage caveats.  The FIRST Solana pair
-            #    can belong to another DEX (Meteora/Raydium); scanning that
-            #    with the PumpSwap parser yielded garbage, so the pumpswap
-            #    pair is selected explicitly.
+            # ── Resolve the PumpSwap pool FIRST (one fast indexed call) ────
+            # The curve scan can consume the whole wall-clock budget on a hot
+            # token; resolving the pool afterwards left `remaining <= 0` and
+            # the post-graduation surface was never scanned (2026-12-06: a
+            # 40 s curve walk silently dropped every pool-era candle).  The
+            # FIRST Solana pair may belong to another DEX (Meteora/Raydium);
+            # scanning that with the PumpSwap parser yields garbage, so a
+            # pumpswap pair is selected explicitly.  WSOL is preferred; when
+            # absent, an xStock/WBTC/PUMP-quoted pool is accepted and its
+            # quote converted onto the SOL basis (2026-12-06).
+            pool_addr = None
+            quote_mint = _WSOL_MINT
+            quote_to_sol = 1.0
             try:
-                from pumpfun_client import get_ds_pair_by_mint
+                from pumpfun_client import (get_ds_pair_by_mint,
+                                            get_ds_pairs_by_mints,
+                                            _sol_usd_spot)
                 remaining = timeout_s - (time.time() - t0)
                 if remaining <= 0:
                     raise asyncio.TimeoutError
-                def _pump_wsol(p) -> bool:
-                    return bool(
-                        p and p.get("pairAddress")
-                        and p.get("dexId", "pumpswap") == "pumpswap"
-                        and p.get("quoteToken", {}).get("address") == _WSOL_MINT)
-
                 pair = await asyncio.wait_for(
                     get_ds_pair_by_mint(session, mint), remaining)
                 if not _pump_wsol(pair):
+                    pairs = []
                     try:
-                        from pumpfun_client import get_ds_pairs_by_mints
                         remaining = timeout_s - (time.time() - t0)
                         if remaining <= 0:
                             raise asyncio.TimeoutError
                         pairs = (await asyncio.wait_for(
                             get_ds_pairs_by_mints([mint]), remaining)).get(mint) or []
-                        pair = next((p for p in pairs if _pump_wsol(p)), None)
                     except Exception:
-                        pair = None
-                if _pump_wsol(pair):
-                    pool_trades, pool_complete = await _fetch_account_history(
-                        session, rpc_pool, pair["pairAddress"],
-                        lambda res: _parse_pool_swap_tx(res, mint),
-                        max_sigs, t0, timeout_s, "pool", before_unix, lookback_seconds,
-                    )
-                    if pool_complete:
-                        trades += pool_trades
-                    else:
-                        logger.warning(
-                            f"[MintChain] {mint[:8]}… pool scan incomplete "
-                            f"(budget/time) — dropping surface"
-                        )
+                        pairs = [pair] if _pump(pair) else []
+                    pumps = [p for p in pairs if _pump(p)]
+                    pair = next((p for p in pumps if _pump_wsol(p)), None)
+                    if pair is None and pumps:
+                        pair = max(pumps, key=lambda p: float(
+                            (p.get("liquidity") or {}).get("usd") or 0.0))
+                if _pump(pair):
+                    qm = str((pair.get("quoteToken") or {}).get("address") or "")
+                    q2s = 1.0
+                    if qm and qm != _WSOL_MINT:
+                        qusd = 0.0
+                        try:
+                            pn = float(pair.get("priceNative") or 0)
+                            pu = float(pair.get("priceUsd") or 0)
+                            qusd = pu / pn if pn > 0 and pu > 0 else 0.0
+                        except (TypeError, ValueError):
+                            qusd = 0.0
+                        sol_usd = await _sol_usd_spot(session)
+                        if qusd > 0 and sol_usd > 0:
+                            q2s = qusd / sol_usd
+                        else:
+                            q2s = 0.0
+                    if qm and q2s > 0:
+                        pool_addr = pair["pairAddress"]
+                        quote_mint = qm
+                        quote_to_sol = q2s
             except Exception as e:
                 logger.info(f"[MintChain] pool resolution failed for {mint[:8]}…: {e}")
+
+            # ── Scan both surfaces CONCURRENTLY ───────────────────────────
+            # They are disjoint in time and share one rate-limited endpoint
+            # pool; running them sequentially let whichever went first eat
+            # the budget.  Each scan keeps its own newest gap-free prefix.
+            labels = ["curve"] + (["pool"] if pool_addr else [])
+            scans = [_fetch_account_history(
+                session, rpc_pool, curve_pda,
+                lambda res: _parse_swap_tx(res, curve_pda),
+                max_sigs, t0, timeout_s, "curve", before_unix, lookback_seconds,
+            )]
+            if pool_addr:
+                scans.append(_fetch_account_history(
+                    session, rpc_pool, pool_addr,
+                    lambda res: _parse_pool_swap_tx(
+                        res, mint, quote_mint, quote_to_sol),
+                    max_sigs, t0, timeout_s, "pool", before_unix, lookback_seconds,
+                ))
+            results = await asyncio.gather(*scans, return_exceptions=True)
+            trades: list[dict] = []
+            for label, res in zip(labels, results):
+                if isinstance(res, Exception):
+                    logger.warning(f"[MintChain] {mint[:8]}… {label} scan "
+                                   f"error: {res}")
+                    continue
+                acc_trades, usable = res
+                if usable:
+                    trades += acc_trades
+                else:
+                    logger.warning(f"[MintChain] {mint[:8]}… {label} scan "
+                                   f"produced no data")
 
         candles = _within_bounds(_candles_from_trades(trades), lower, upper)
         logger.info(f"[MintChain] {mint[:8]}… fetched → {len(trades)} swaps → "

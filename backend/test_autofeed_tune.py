@@ -27,6 +27,8 @@ def make_feed(**over) -> AutoFeed:
     cfg.min_liquidity_usd = 5_000.0
     cfg.min_volume_usd = 25_000.0
     cfg.min_swaps = 900
+    cfg.min_holders = 50
+    cfg.tape_quality_enabled = False
     for k, v in over.items():
         setattr(cfg, k, v)
     return AutoFeed(cfg)
@@ -65,17 +67,17 @@ def test_mcap_floor_user_only_by_default_and_grad_anchor_optin():
     assert g4["min_mcap_usd"] == 120_000.0
 
 
-def test_compute_cold_venue_loosens_motion():
+def test_compute_cold_venue_cannot_lower_quality_floors():
     cf = AutofeedConfig()
     cf.min_volume_usd = 50_000.0
     cf.min_swaps = 1_000
     cf.min_liquidity_usd = 20_000.0
     cond = {"sol_usd": 168.0, "sol_chg_24h_pct": -20.0, "venue_ratio": 0.3}
     g = AutoFeed._compute_tuned_gates(cond, cf, now=time.time())
-    # ratio 0.3 × momentum_adj(1 + 0.3×clamp(-2)=0.7) = 0.21 → clamped to 0.5
-    assert g["min_volume_usd"] == 25_000.0                    # 50k × 0.5
-    assert g["min_swaps"] == 500
-    assert g["min_liquidity_usd"] == 10_000.0
+    # scale would be 0.5, but quality floors are user-owned and never lowered
+    assert g["min_volume_usd"] == 50_000.0
+    assert g["min_swaps"] == 1_000
+    assert g["min_liquidity_usd"] == 20_000.0
 
 
 def test_compute_hot_venue_tightens_motion_but_caps():
@@ -88,20 +90,19 @@ def test_compute_hot_venue_tightens_motion_but_caps():
     # ratio 4 × momentum_adj(1.3) = 5.2 → clamped to 1.5
     assert g["min_volume_usd"] == 15_000.0                   # 10k × 1.5
     assert g["min_swaps"] == 150
-    assert g["min_liquidity_usd"] == 4_500.0
+    assert g["min_liquidity_usd"] == 3_000.0
 
 
-def test_compute_absolute_floors_protect_tiny_user_gates():
+def test_tiny_user_gates_are_not_collapsed_by_cold_venue():
     cf = AutofeedConfig()
     cf.min_volume_usd = 100.0
     cf.min_swaps = 3
     cf.min_liquidity_usd = 10.0
     cond = {"sol_usd": 168.0, "sol_chg_24h_pct": 0.0, "venue_ratio": 0.1}
     g = AutoFeed._compute_tuned_gates(cond, cf, now=time.time())
-    # scale clamps to 0.5 but floors stop the gates collapsing to dust
-    assert g["min_volume_usd"] == autofeed.AUTO_TUNE_VOL_FLOOR_USD
-    assert g["min_swaps"] == autofeed.AUTO_TUNE_SWAPS_FLOOR
-    assert g["min_liquidity_usd"] == autofeed.AUTO_TUNE_LIQ_FLOOR_USD
+    assert g["min_volume_usd"] == 100.0
+    assert g["min_swaps"] == 3
+    assert g["min_liquidity_usd"] == 10.0
 
 
 def test_compute_partial_conditions():
@@ -180,7 +181,7 @@ def test_build_cli_args_uses_effective_gates():
     k = args.index("--max-marketcap")
     assert args[k + 1] == str(int(AutofeedConfig().max_mcap_usd))
     h = args.index("--min-holder-count")
-    assert args[h + 1] == str(int(AutofeedConfig().min_holders))
+    assert args[h + 1] == str(int(feed.config.min_holders))
 
 
 def test_build_cli_args_disabled_matches_user_gates():
@@ -203,6 +204,8 @@ def _row(**over):
         "entrapment_ratio": 0.1, "bot_degen_rate": 0.2,
         "is_wash_trading": False, "is_honeypot": False,
         "renounced_mint": True, "renounced_freeze_account": True,
+        "price_change_percent1h": 10.0,   # chase gate (2026-12-06)
+        "price_change_percent5m": 2.0,    # blow-off gate (2026-12-06)
         "creation_timestamp": int(time.time()) - 600,
         "open_timestamp": int(time.time()) - 600,
     }

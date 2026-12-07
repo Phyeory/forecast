@@ -99,3 +99,69 @@ def test_effective_mcap_floor_scales_with_reference():
     assert effective_mcap_floor(50_000.0, 8_000.0, 3_000.0, 0.0) == 3_000.0
     # no reference yet (first tick) -> absolute only
     assert effective_mcap_floor(0.0, 2_000.0, 3_000.0, 0.15) == 3_000.0
+
+
+# ── Live tripwire contract (2026-12-06 final-pass fix) ────────────────────
+
+def _wire_tripwire(monkeypatch, candles, cancelled: bool):
+    import asyncio
+    import main
+    import feed_store
+
+    calls = {"events": [], "mints": [], "creators": [], "stops": []}
+    monkeypatch.setattr(main.data_store, "get_recording_candles",
+                        lambda rid: candles)
+    monkeypatch.setattr(feed_store, "record_event",
+                        lambda *a, **k: calls["events"].append((a, k)))
+    monkeypatch.setattr(
+        feed_store, "blacklist_add",
+        lambda kind, key, **k: calls[
+            "mints" if kind == "mint" else "creators"].append(key))
+    monkeypatch.setattr(main, "TRIPWIRE_INTERVAL_S", 0.01)
+
+    class _Session:
+        real_mint = "MintRugxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        token_symbol = "RUG"
+        creator = "CreatorWallet"
+
+        def __init__(self):
+            self.cancelled = asyncio.Event()
+            if cancelled:
+                self.cancelled.set()
+
+        def stop(self, reason):
+            calls["stops"].append(reason)
+
+    session = _Session()
+    asyncio.run(main._tape_tripwire(session, 1))
+    return session, calls
+
+
+def test_tripwire_blacklists_rug_on_post_session_final_pass(monkeypatch):
+    """A collapse inside the FINAL minute must still be blacklisted.
+
+    All 14 fed rug tapes had the collapse at the tape end; when the mcap
+    floor / pool-drain guard won the race, the old loop exited on
+    cancellation without ever scoring the finished tape (only 3 of 14 rugs
+    were blacklisted, so the feed could serve them again).
+    """
+    session, calls = _wire_tripwire(monkeypatch, _rug_tape(), cancelled=True)
+    assert calls["mints"] == [session.real_mint]
+    assert calls["creators"] == ["CreatorWallet"]
+    assert calls["stops"] == []          # already stopped — no second stop
+    _args, kwargs = calls["events"][0]
+    assert kwargs["vector"]["final_pass"] is True
+
+
+def test_tripwire_stops_a_live_rug_session(monkeypatch):
+    session, calls = _wire_tripwire(monkeypatch, _rug_tape(), cancelled=False)
+    assert calls["mints"] == [session.real_mint]
+    assert calls["stops"] and calls["stops"][0].startswith("tape_integrity:")
+    _args, kwargs = calls["events"][0]
+    assert kwargs["vector"]["final_pass"] is False
+
+
+def test_tripwire_leaves_a_clean_finished_tape_alone(monkeypatch):
+    session, calls = _wire_tripwire(monkeypatch, _clean_tape(), cancelled=True)
+    assert calls["mints"] == [] and calls["events"] == []
+    assert calls["stops"] == []
