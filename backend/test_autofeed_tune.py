@@ -162,36 +162,47 @@ def test_effective_gates_no_conditions_returns_user_gates():
     assert g["min_mcap_usd"] == 20_000.0 and g["min_swaps"] == 900
 
 
-# ── CLI args + local filter use the same effective gates ────────────────────
+# ── pulse market gates use the same effective gates (2026-12-08) ────────────
 
-def test_build_cli_args_uses_effective_gates():
+def _pair(**over):
+    now = time.time()
+    pair = {
+        "dexId": "pumpswap",
+        "marketCap": 200_000.0,
+        "liquidity": {"usd": 20_000.0},
+        "volume": {"h1": 50_000.0},
+        "txns": {"h1": {"buys": 900, "sells": 600}},
+        "priceChange": {"h1": 10.0, "m5": 2.0},
+        "pairCreatedAt": int((now - 600) * 1000),
+        "baseToken": {"address": "Mint" + "x" * 32,
+                      "name": "Test", "symbol": "TST"},
+        "quoteToken": {"address": autofeed._WSOL_MINT, "symbol": "SOL"},
+    }
+    pair.update(over)
+    return pair
+
+
+def test_pulse_cheap_gate_uses_effective_gates():
     feed = make_feed()
     feed._market_conditions = {
-        "sol_usd": 240.0, "sol_chg_24h_pct": 0.0, "venue_ratio": 1.0,
+        "sol_usd": 240.0, "sol_chg_24h_pct": 0.0, "venue_ratio": 3.0,
         "fetched_at": time.time(),
     }
-    args = feed._build_cli_args()
-    joined = " ".join(args)
-    assert "--min-marketcap" in args
-    i = args.index("--min-marketcap")
-    assert args[i + 1] == "20000"                   # user floor, unanchored
-    j = args.index("--min-volume")
-    assert args[j + 1] == "25000"
-    # user-owned levers pass through untouched
-    k = args.index("--max-marketcap")
-    assert args[k + 1] == str(int(AutofeedConfig().max_mcap_usd))
-    h = args.index("--min-holder-count")
-    assert args[h + 1] == str(int(feed.config.min_holders))
+    entry = {"created_at": time.time() - 600}
+    # hot venue: 25k × 1.5 = 37.5k volume floor
+    assert feed._pulse_cheap_ok(_pair(volume={"h1": 40_000.0}),
+                                entry, time.time()) is True
+    assert feed._pulse_cheap_ok(_pair(volume={"h1": 35_000.0}),
+                                entry, time.time()) is False
 
 
-def test_build_cli_args_disabled_matches_user_gates():
+def test_pulse_cheap_gate_disabled_matches_user_gates():
     feed = make_feed(auto_tune_enabled=False)
-    feed._market_conditions = {"sol_usd": 240.0, "fetched_at": time.time()}
-    args = feed._build_cli_args()
-    i = args.index("--min-marketcap")
-    assert args[i + 1] == "20000"
-    j = args.index("--min-swaps")
-    assert args[j + 1] == "900"
+    entry = {"created_at": time.time() - 600}
+    assert feed._pulse_cheap_ok(_pair(volume={"h1": 30_000.0}),
+                                entry, time.time()) is True
+    assert feed._pulse_cheap_ok(_pair(volume={"h1": 20_000.0}),
+                                entry, time.time()) is False
 
 
 def _row(**over):

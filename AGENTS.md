@@ -109,23 +109,24 @@ graph TD
   **newest gap-free prefix** on budget exhaustion (never discard 40 s of work), and are
   bounded to 700 sigs / 40 s so a launch is not stuck behind a 1000-tx walk.
 - **`organic_screen.py` / `tape_integrity.py`** — autofeed quality gates (2026-11-27).
-  Tier-1 holder forensics implement Setuh's bundle checks from one `token holders` call
-  (top1 ≤4%, top10 ≤25%, identical holdings, shared funders/bursts, similar SOL balances,
-  launch-window co-buys, fresh wallets, dev/flagged supply); Tier-2 is our own RPC reader
-  (`getTokenLargestAccounts` + `getMultipleAccounts` + `getSignaturesForAddress`), used
-  GMGN holder rows are only a raw-data FALLBACK (free public RPCs now 429/403 all
-  indexed reads — `getTokenLargestAccounts` is paywalled on publicnode/ankr and
-  per-method throttled on mainnet-beta; `getSignaturesForAddress`/`getTransaction`
-  still work and are what the Setuh inputs need). Every GMGN INDICATION is wiped and
-  recomputed from the chain (`augment_rows_from_chain`: first-buy = token-account
-  oldest sig, fresh wallet = birth <7 d, funding parent = oldest-signature
-  getTransaction) — user directive 2026-11-28: no GMGN indicator may reach a verdict.
+  **GMGN-FREE since 2026-12-08 (user directive: "completely ditch gmgn").** Raw
+  holder rows come from RugCheck's public `/report` (`topHolders` + `totalHolders` +
+  `creator` + `mintAuthority`/`freezeAuthority`, no key, ~0.2 s), NOT from GMGN and
+  NOT from `getTokenLargestAccounts` (paywalled/403 on every free public RPC). Every
+  RugCheck/GMGN INDICATOR is ignored: our own thresholds run in `evaluate_holders`
+  (top1 ≤4%, top10 ≤25%, identical holdings, shared funders/bursts, similar SOL
+  balances, launch-window co-buys, fresh wallets, dev/flagged supply) and every
+  freshness/funding input is recomputed from the chain (`augment_rows_from_chain`:
+  first-buy = token-account oldest sig, fresh wallet = birth <7 d, funding parent =
+  oldest-signature getTransaction) — user directive 2026-11-28: no third-party
+  indicator may reach a verdict. LP/pool vault rows are dropped by owner match against
+  the mint's DexScreener pool addresses + a system-owned check on the SOL-balance read.
   Verdicts persist to `feed_data.db::organic_profiles` (`feed_store.py`). The GMGN
-  trend-row INDICATOR gates are RETIRED (config None; CLI sends market-shape +
-  renounced/frozen only; ranking is freshness-first). Unimplemented Setuh checks:
-  bubble-map multi-hop clusters, co-trade overlap, same-terminal (need an indexer or
-  terminal attribution). Candidates that miss the per-tick holder budget stay in
-  `_pending_screen` (a rotating trending list must not lose them).
+  trend-row INDICATOR gates are RETIRED (config None, inert; CLI removed).
+  Unimplemented Setuh checks: bubble-map multi-hop clusters, co-trade overlap,
+  same-terminal (need an indexer or terminal attribution). Candidates that miss the
+  per-tick holder budget stay in `_pending_screen`; a screen `unavailable` verdict is
+  FAIL-CLOSED — the candidate stays queued and is never fed unscreened.
   `tape_integrity.py` holds the iter103 rules and feeds the live post-feed tripwire
   (60 s, FULL session lifetime since 2026-11-28 — ZK6900's dev pulled the pool 20 min
   after a clean-table feed, five minutes after the old window expired; it scores
@@ -143,18 +144,11 @@ graph TD
   max($3k, first-observed mcap × frac) — the hardcoded $3k never caught e.g. a
   $50k→$8k rug (−84%), which is why rugs "didn't get terminated" (2026-11-28). The MCap floor tracks the SOL-anchored graduation mcap
   (`GRAD_MCAP_USD_PER_SOL × SOL × 1.0`; user value is an absolute floor only) — at SOL
-  $72 the old static $20k sat 32% below the $29.5k graduation level and fed
-  post-graduation bleeders. **GMGN budget (user directive 2026-11-28): holder_flow's
-  GMGN poll is DISABLED by default** (`PUMPCHART_HF_GMGN_POLL=1` re-enables). Its
-  15 s smartmoney poll + 4-call/3.5 s registry bursts were the dominant per-IP quota
-  consumer and — via the shared `rate_limiter` ban state — banned the autofeed's
-  discovery poll and holder screen too (40 bans in 50 min on 2026-11-27). The HF gates
-  are OFF (iter62) and the iter66 on-chain watcher is the primary event source, so the
-  poll was pure enrichment; only the autofeed (trending 1/min + holder screen 1/tick)
-  now consumes GMGN. Holder-screen calls carry a 5 s floor and a threshold-aware
-  10-min cache (a cached verdict is a miss when the screen params changed). Hard
-  limits: top1 5% / top10 30% / dev 3% (Setuh's 4% is the score's full-weight point;
-  4.2% is measurement noise, not a bundle).
+  `$72 the old static $20k sat 32% below the $29.5k graduation level and fed
+  post-graduation bleeders. **GMGN is retired from the feed (2026-12-08).** The
+  autofeed no longer invokes gmgn-cli at all; `holder_flow`'s GMGN poll stays
+  disabled by default (`PUMPCHART_HF_GMGN_POLL=1` re-enables, orthogonal to the
+  feed).
   **2026-12-06 feed-quality policy** (user directive: feed as much as possible with
   good volume, eliminate rugs; slightly clustered/bundled is fine as long as it does
   not govern the price dynamic). Measured on the 7-day feed+tape join: **every fed
@@ -198,28 +192,23 @@ graph TD
   signer wallets) and one-wallet volume control (>65%); an unavailable probe never
   feeds. The probe runs before the holder screen, six candidates CONCURRENTLY per
   tick, with a 90 s retry backoff and a 300 s pass cache so flaky RPC does not
-  starve the queue. The GMGN 5m membership/enrichment call is RETIRED: it was
-  only a liveness proxy and discarded healthy tapes on arbitrary bucket edges
-  (67 swaps vs a 75 cutoff). Liveness is the token's own tape probe. The loop
-  schedules the next tick from TICK START, so a slow screen cannot silently halve
-  the discovery cadence. **Graduation firehose:** `pumpfun_client.MigrationStream`
-  subscribes global PumpPortal `subscribeMigration`; mints are buffered for 30 min
-  and the 20 s qualifier requalifies each from its own WSOL PumpSwap pair
-  (mcap/liq/1h volume/1h swaps), spending a GMGN `token info` call only after the
-  pool shape passes, then queues the Candidate ahead of the GMGN backlog. The
-  top-100 trending list alone saturates after its first pass and was the reason
-  the feed went to zero once its initial ~9 SOL names were fed/rejected. Only
-  `pump_amm` is admitted: the tape/calibration parser cannot price other venues.
-  **`market trenches --type completed`** now uses the GMGN call previously spent
-  on the 5m window (discovery stays at two calls/min). Rows are filtered to
-  pump_amm pools (any quote asset priceable to SOL), no age cap;
-  every survivor is enriched from its own DexScreener pool and re-gated on the
-  CURRENT 1h/5m volume, swaps and price change (the old volume_24h/24 average
-  promoted stale names), then the direct tape probe is the liveness check. This
-  found WBTC and QROLL while both passed the tape probe and were absent from the
-  trending top-100. Discovery is now exactly ONE trending + ONE trenches call
-  per minute (the retired 5m call's budget); never add a third poll — that burst
-  returns HTTP 429.
+  starve the queue. **Pulse discovery (2026-12-08, replaces GMGN):** three
+  surfaces feed one watch buffer — GeckoTerminal `new_pools` (public, no key; every
+  new Solana pool, 1 page per 30 s, filtered to `pumpswap`, ~20-40 s indexer lag),
+  PumpPortal `subscribeMigration` (instant pump.fun graduations), and a slow
+  GeckoTerminal `trending_pools?duration=1h` backfill (10 min cadence, ≤6 h old)
+  that recovers movers created while the backend was offline or pushed off page 1
+  by a launch burst (the 5-hour-old $1M-volume 26fF case). Watch expiry is measured
+  from OUR first-seen time (2 h), not token age; `max_migrated_age_minutes` stays 0
+  (no cap) so a still-hot older migration can be fed. Per-mint enrichment is
+  DexScreener (mcap/liq/1h volume/1h swaps/1h+5m change) + RugCheck
+  (`totalHolders`, creator, mint/freeze authority); a mint reaches the parser only
+  with BOTH. GeckoTerminal's public quota is bursty — poll 1 page/30 s and back off
+  90 s on HTTP 429; never add a second discovery poll. Cheap gates: mcap ≥$20k,
+  liq ≥$5k, vol1h ≥$25k, swaps1h ≥300, holders ≥400, age ≥2 min, chase caps
+  +300% 1h / +25% 5m (all auto-tune-aware). Only `pump_amm`/`pumpswap` pools are
+  admitted: the tape/calibration parser prices PumpSwap vaults. The organic screen
+  and tape probe remain the quality decision; the pulse only guarantees coverage.
 - **`pumpfun_client.py`** — mint/pool resolution + streaming (PumpPortal WS, pump.fun REST,
   RPC `accountSubscribe` vault-diff, DexScreener), `Semaphore(8)`. FD-leak fix (4731969):
   `stop()` force-closes the aiohttp session — do not remove. Hub resolves per-mint
@@ -280,6 +269,9 @@ graph TD
 - **`signal_capture.py` / `autofeed.py` / `newpairs*.py` / `process_watchdog.py`** — live
   signal capture (`data/live_logs/<session>/signals.jsonl`), server-side session auto-open,
   newborn recorder (separate DB, default OFF), orphan protection.
+  **`pulse.py`** — GMGN-free discovery surfaces (GeckoTerminal new/trending pools,
+  pure parsers + a polite rate-limited client); `autofeed` owns the watch buffer,
+  enrichment and gates.
 - **`analysis/`** — paired_diff, aggregate_results, test suite, per-iteration artifacts.
 - **`frontend/`** — vanilla JS + LightweightCharts; `app.js::engineParamsV2` mirrors all knobs.
   Session/trader cards + portfolio show **Model PnL vs Wallet Δ** side by side, labelled
@@ -391,6 +383,13 @@ post-iter72 ~full.
   `test_pool_virtual_reserves.py` (iter94 effective-basis gate),
   `test_pumpswap_non_wsol.py` (quote→SOL basis gate),
   `test_display_truth.py` (iter95 wallet-Δ gate), `test_first_buy_rent_preflight.py`.
+  Feed-side (backend): `test_pulse_discovery.py` (2026-12-08 pulse parser/gates,
+  watch buffer, spawn-release), `test_autofeed_gates.py`, `test_autofeed_cap.py`,
+  `test_autofeed_tune.py`, `test_autofeed_tape_rotation.py`,
+  `test_organic_screen.py`, `test_market_quality.py`, `test_tape_integrity_live.py`,
+  `test_holder_flow_gmgn_disabled.py` — 127/127 green. `test_autofeed_migration.py`
+  was deleted with the GMGN migration qualifier (its coverage moved to
+  `test_pulse_discovery.py`).
   Standard run = command block above. Rot note (verified 2026-09-27 on pristine tree):
   8 failures in `test_live_chain_parity.py` + `test_real_entry_basis.py` target the
   stashed iter92/93 `buy_wallet_delta_sol` API (never merged) — see iter94/95 in
@@ -401,6 +400,13 @@ post-iter72 ~full.
   `iter104_live_exec_sim.py` keeps its own local threshold constant for the model).
   **Full-suite triage (2026-10-23, verified against a pristine f860a79 worktree):**
   all 51 standard-run failures fail IDENTICALLY at HEAD — zero caused by iter101.
+  **2026-12-08 re-run (pulse work):** same 51 failures in the same clusters; 3
+  additional untracked files (`test_db_resilience.py`, `test_recording_db_switch.py`,
+  `test_stream_fallback.py`) error at COLLECTION on the missing `sqlite_utils`
+  module — environment, pre-existing, ignore them in the run. `test_session_refusal.py`
+  now has 3 failures (was 4): its `note_spawn_refused` accounting test passes; the
+  remaining assertion pins the parallel branch's 6 h `_fed_mints` retention, which
+  this build deliberately replaces with `feed_retry_seconds` backoff.
   Clusters: untracked (gitignored `backend/analysis/*`) test files from the parallel
   main-branch lineage pinning APIs absent here — sell_quote_prefetch 13, cat_stop 6,
   iter99_god_candle 5, iter100_exec_model 4, quote_premium_guard 4, real_entry_basis 4

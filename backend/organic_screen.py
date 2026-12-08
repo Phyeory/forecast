@@ -4,31 +4,27 @@ Organic screen — on-chain holder/cluster forensics for AutoFeed candidates.
 Implements the four bundle checks from Setuh's "Memecoin Blueprint Day 2"
 (holder distribution, funding source, SOL-balance similarity, wallet
 clustering/fresh wallets) plus the launch-window / co-buy checks that
-Padre/Terminal-style terminals (and GMGN) surface as "bundled launch".
+Padre/Terminal-style terminals surface as "bundled launch".
 
-Data path
----------
-Tier 1 (primary): one `gmgn-cli token holders --limit 100` call per candidate.
-GMGN's holder rows are on-chain derived and carry exactly the primitives the
-checks need:
+Data path (2026-12-08, GMGN retired)
+------------------------------------
+Raw holder rows: RugCheck's public `/report` (`topHolders` + `totalHolders`
++ `creator` + `mintAuthority`/`freezeAuthority`, no key).  The old free-RPC
+`getTokenLargestAccounts` head is dead (403/429 on every public endpoint), so
+RugCheck is the indexer — but ONLY as raw data: its `insider` flags and risk
+score are discarded.
 
-    address                  holder wallet
-    amount_percentage        share of supply
-    native_balance           wallet SOL balance (lamports)   ← SOL-similarity
-    native_transfer.from_address / amount / timestamp         ← funding graph
-    start_holding_at         first buy time                   ← launch window
-    is_new / tags            fresh-wallet flag                ← fresh wallets
-    maker_token_tags         bundler / sniper / rat_trader    ← flagged supply
+Chain augment (always ours): `getSignaturesForAddress` gives each token
+account's first-buy time and each wallet's birth; `getTransaction` on a young
+wallet's oldest signature gives the funding parent.  `getMultipleAccounts`
+fills the SOL balances (and filters LP/PDA vaults via the system-owned test).
 
-Tier 2 (fallback when GMGN is banned / the call fails): our own RPC reader
-(`getTokenLargestAccounts` + `getMultipleAccounts` for the token accounts and
-owner lamports + `getSignaturesForAddress` for fresh-wallet funding parents).
-Same thresholds, bounded to <= 15 calls per mint.
+Every threshold (top1/top10, clusters, funders, fresh wallets, launch window,
+dev share, union cap) is computed by `evaluate_holders`.  No third-party
+INDICATOR reaches a verdict (user directive 2026-11-28).
 
-The screen is FAIL-CLOSED on missing holder data only when
-`require_holder_data=True`; the default is to return `unavailable` and let the
-feed continue (a GMGN outage must not stop discovery), with the verdict
-persisted so the audit shows the coverage gap.
+The screen is FAIL-CLOSED in the feed: a `holder_data_unavailable` verdict
+leaves the candidate queued and it is never fed unscreened.
 
 Everything here is a pure function of the holder rows + config so it can be
 unit-tested offline.
@@ -512,7 +508,181 @@ def evaluate_holders(
     return verdict, reasons, metrics, score
 
 
-# ── GMGN fetch ──────────────────────────────────────────────────────────────
+# ── RugCheck holder index (GMGN replacement, 2026-12-08) ────────────────────
+#
+# The free public Solana RPCs no longer serve `getTokenLargestAccounts`
+# (publicnode 403 "indexed requests require a personal token", mainnet-beta
+# 429 per-method, ankr 403), so the Tier-2 chain head is dead in production.
+# RugCheck's public report API is the raw-holder INDEXER that replaces GMGN:
+# it returns the top-20 token accounts plus `totalHolders`, `creator`,
+# `mintAuthority` and `freezeAuthority` in ~0.1-0.3 s with no key.
+#
+# User directive (2026-11-28) still holds: NO third-party INDICATOR may reach
+# a verdict.  RugCheck's own risk score/flags are ignored; every threshold
+# (top1/top10, clusters, funders, fresh wallets, launch window, dev share) is
+# recomputed by `evaluate_holders` from the raw rows + our own chain augment.
+
+RUGCHECK_URL = "https://api.rugcheck.xyz/v1/tokens/{mint}/report"
+_RUGCHECK_CACHE_TTL_S = 90.0
+_RUGCHECK_MIN_INTERVAL_S = 0.25
+_RUGCHECK_CACHE_MAX = 64
+_rugcheck_cache: dict[str, tuple[float, dict]] = {}
+_rugcheck_lock: Optional[asyncio.Lock] = None
+_rugcheck_last_call: float = 0.0
+
+
+def _rugcheck_guard() -> asyncio.Lock:
+    global _rugcheck_lock
+    if _rugcheck_lock is None:
+        _rugcheck_lock = asyncio.Lock()
+    return _rugcheck_lock
+
+
+async def rugcheck_report(mint: str, *, ttl_s: float = _RUGCHECK_CACHE_TTL_S,
+                          force: bool = False) -> Optional[dict]:
+    """Raw RugCheck report (cached).  Never raises; None on failure.
+
+    Used both by the organic screen (holder rows) and by the feed's pulse
+    candidate builder (totalHolders / creator / mint+freeze authority), so a
+    candidate that reaches the feed does not cost a duplicate indexer call.
+    """
+    import aiohttp
+
+    global _rugcheck_last_call
+    now = time.time()
+    cached = _rugcheck_cache.get(mint)
+    if not force and cached is not None and now - cached[0] <= ttl_s:
+        return cached[1]
+    async with _rugcheck_guard():
+        wait = _RUGCHECK_MIN_INTERVAL_S - (time.monotonic() - _rugcheck_last_call)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        _rugcheck_last_call = time.monotonic()
+        try:
+            async with aiohttp.ClientSession(
+                    timeout=aiohttp.ClientTimeout(total=20)) as s:
+                async with s.get(
+                        RUGCHECK_URL.format(mint=mint),
+                        headers={"Accept": "application/json"}) as r:
+                    if r.status != 200:
+                        logger.debug(
+                            f"[OrganicScreen] rugcheck {mint[:8]}… HTTP {r.status}")
+                        return None
+                    data = await r.json(content_type=None)
+        except Exception as e:
+            logger.debug(f"[OrganicScreen] rugcheck {mint[:8]}… failed: {e}")
+            return None
+    if not isinstance(data, dict) or not data.get("mint"):
+        return None
+    # Bound the cache: newest 64 reports (~10 MB worst case).
+    if len(_rugcheck_cache) >= _RUGCHECK_CACHE_MAX:
+        for k, _ in sorted(_rugcheck_cache.items(), key=lambda kv: kv[1][0])[
+                :len(_rugcheck_cache) - _RUGCHECK_CACHE_MAX + 1]:
+            _rugcheck_cache.pop(k, None)
+    _rugcheck_cache[mint] = (time.time(), data)
+    return data
+
+
+def normalise_rugcheck_holders(report: Optional[dict], *,
+                               creator: str = "",
+                               exclude_owners: Optional[set[str]] = None,
+                               limit: int = 20) -> list[dict]:
+    """RugCheck ``topHolders`` → canonical rows (raw data only).
+
+    RugCheck returns percentages 0-100 and both the token-account `address`
+    and the wallet `owner`.  LP/pool vault rows are excluded by owner match
+    against the mint's pool addresses (DexScreener), and by the caller's
+    system-owned filter on SOL balances.  RugCheck's `insider` flag is
+    discarded — our own chain augment recomputes freshness/funding.
+    """
+    if not report:
+        return []
+    exclude = {str(x) for x in (exclude_owners or set()) if x}
+    out: list[dict] = []
+    for r in report.get("topHolders") or []:
+        try:
+            owner = str(r.get("owner") or "").strip()
+            if not owner or owner in exclude:
+                continue
+            pct = _f(r.get("pct")) / 100.0        # RugCheck is 0-100
+            if pct <= 0:
+                continue
+            out.append({
+                "owner": owner,
+                "token_account": str(r.get("address") or "").strip(),
+                "pct": min(pct, 1.0),
+                "sol": 0.0,
+                "is_new": False,
+                "tags": [],
+                "funder": "",
+                "funder_name": "",
+                "funded_at": 0.0,
+                "start_holding_at": 0.0,
+                "buy_count": 0,
+                "is_creator": bool(creator) and owner == creator,
+            })
+        except Exception:
+            continue
+    out.sort(key=lambda h: -h["pct"])
+    return out[:max(1, int(limit))]
+
+
+async def fetch_rugcheck_holders(mint: str, creator: str = "",
+                                 exclude_owners: Optional[set[str]] = None,
+                                 limit: int = 20,
+                                 call=None) -> list[dict]:
+    """Raw holder rows from RugCheck + wallet SOL balances from RPC.
+
+    One indexer call + one `getMultipleAccounts` call.  The same system-owned
+    test the RPC reader used keeps LP/PDA vaults out of "top holders"; if the
+    balance read fails the rows are still usable (the balance-similarity
+    fingerprint is simply skipped: `evaluate_holders` filters sol == 0).
+    """
+    report = await rugcheck_report(mint)
+    rows = normalise_rugcheck_holders(
+        report, creator=creator, exclude_owners=exclude_owners, limit=limit)
+    if not rows:
+        return []
+    try:
+        import aiohttp
+        if call is None:
+            call = _default_rpc_call()
+        owners = list(dict.fromkeys(h["owner"] for h in rows))
+        async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=15)) as s:
+            bals = await call(s, "getMultipleAccounts",
+                              [owners, {"encoding": "jsonParsed"}])
+            vals = (bals or {}).get("value") or []
+            system_owned: set[str] = set()
+            got_any = False
+            for ow, a in zip(owners, vals):
+                if not a:
+                    continue
+                got_any = True
+                try:
+                    if a.get("owner") == "11111111111111111111111111111111":
+                        system_owned.add(ow)
+                except Exception:
+                    pass
+                try:
+                    for h in rows:
+                        if h["owner"] == ow:
+                            h["sol"] = float(a.get("lamports") or 0) / 1e9
+                except Exception:
+                    pass
+            if got_any and system_owned:
+                rows = [h for h in rows if h["owner"] in system_owned]
+    except Exception as e:
+        logger.debug(f"[OrganicScreen] rugcheck balances failed: {e}")
+    rows.sort(key=lambda h: -h["pct"])
+    return rows[:max(1, int(limit))]
+
+
+# ── GMGN fetch (legacy) ─────────────────────────────────────────────────────
+#
+# Retired from the live feed path (2026-12-08).  Kept only for the parser's
+# unit tests and for an explicit `cli_runner` injection; AutoFeed no longer
+# wires a GMGN CLI runner, so this path is unreachable in production.
 
 RunnerFn = Callable[[list[str]], Awaitable[Optional[dict]]]
 RpcReaderFn = Callable[[str, str], Awaitable[list[dict]]]
@@ -756,16 +926,24 @@ def _first_funder(tx: dict, owner: str) -> str:
 
 
 class OrganicScreen:
-    """Holder-forensics screen; fetch is injected so autofeed reuses its CLI."""
+    """Holder-forensics screen; the raw holder source is injected.
+
+    Default raw source = RugCheck (GMGN-free since 2026-12-08).  `rpc_reader`
+    remains an explicit override for tests/legacy callers, and `cli_runner`
+    (GMGN) is never wired by AutoFeed any more.
+    """
 
     def __init__(self, cfg: Optional[ScreenConfig] = None,
                  cli_runner: Optional[RunnerFn] = None,
                  rpc_reader: Optional[RpcReaderFn] = None,
-                 chain_augmenter=None):
+                 chain_augmenter=None,
+                 holder_reader=None):
         self.cfg = cfg or ScreenConfig()
         self._cli_runner = cli_runner
-        self._rpc_reader = rpc_reader or fetch_rpc_holders
-        # Replaces GMGN's precomputed indications with chain-derived ones.
+        # RugCheck is the production default; an explicit rpc_reader wins so
+        # the legacy RPC reader tests keep their injection point.
+        self._holder_reader = holder_reader or rpc_reader or fetch_rugcheck_holders
+        # Replaces third-party precomputed indications with chain-derived ones.
         self._chain_augmenter = chain_augmenter or augment_rows_from_chain
         self._last_call_at = 0.0
         self._lock = asyncio.Lock()
@@ -776,17 +954,34 @@ class OrganicScreen:
         self.verdict_tally: dict[str, int] = {}
         self.reason_tally: dict[str, int] = {}
         self.source_tally: dict[str, int] = {}
-        # Circuit breaker: the chain head (getTokenLargestAccounts) is
-        # paywalled on every free public RPC; after repeated failures skip it
-        # for a cooldown instead of paying ~8-10 s of doomed retries per
-        # candidate.  GMGN raw holder rows + chain augment still run.
+        # Circuit breaker: when the holder indexer keeps failing, skip it for
+        # a cooldown instead of paying a full timeout per candidate.  With
+        # RugCheck this is a network-outage guard, not the old paywall one.
         self._chain_fail_streak: int = 0
         self._chain_skip_until: float = 0.0
+
+    async def _call_holder_reader(self, mint: str, creator: str,
+                                  pool_owners: Optional[set[str]]) -> list[dict]:
+        """Call the injected reader, passing pool owners only if it accepts them."""
+        import inspect
+        fn = self._holder_reader
+        if fn is None:
+            return []
+        if pool_owners:
+            try:
+                params = inspect.signature(fn).parameters
+                if "exclude_owners" in params:
+                    return await fn(mint, creator,
+                                    exclude_owners=set(pool_owners))
+            except (TypeError, ValueError):
+                pass
+        return await fn(mint, creator)
 
     # -- public ------------------------------------------------------------
     async def screen(self, mint: str, creator: str = "",
                      force_refresh: bool = False,
-                     token_age_minutes: Optional[float] = None) -> ScreenVerdict:
+                     token_age_minutes: Optional[float] = None,
+                     pool_owners: Optional[set[str]] = None) -> ScreenVerdict:
         cfg = self.cfg
         if not cfg.enabled:
             return ScreenVerdict(mint=mint, verdict="pass", source="disabled")
@@ -801,35 +996,37 @@ class OrganicScreen:
         holders: list[dict] = []
         source = ""
         payload: dict = {}
-        # PRIMARY: our own on-chain read (user directive 2026-11-28 — no GMGN
-        # indicators in the filter; Setuh's checks are computed from chain
-        # primitives we fetch ourselves).  One mint at a time; never blocks
-        # the feed beyond the fetch timeout.
+        # PRIMARY: raw holder rows from the chain index (RugCheck by default)
+        # + our own chain augment for first-buy/fresh/funding.  No third-party
+        # INDICATOR (RugCheck insider flag, GMGN tags) is used as a verdict.
         chain_allowed = time.time() >= self._chain_skip_until
-        if self._rpc_reader is not None and chain_allowed:
+        if self._holder_reader is not None and chain_allowed:
             try:
                 holders = await asyncio.wait_for(
-                    self._rpc_reader(mint, creator),
+                    self._call_holder_reader(mint, creator, pool_owners),
                     timeout=self.cfg.fetch_timeout_s + 10.0)
                 if holders:
-                    source = "chain"
+                    reader_name = getattr(self._holder_reader, "__name__", "")
+                    source = ("rugcheck" if "rugcheck" in reader_name
+                              else "chain")
                     self.rpc_fetches += 1
                     self._chain_fail_streak = 0
                 else:
                     self._chain_fail_streak += 1
             except Exception as e:
-                self.last_error = f"chain holders: {type(e).__name__}: {e}"
+                self.last_error = f"holder index: {type(e).__name__}: {e}"
                 logger.debug(f"[OrganicScreen] {self.last_error}")
                 self._chain_fail_streak += 1
             if not holders and self._chain_fail_streak >= 3:
-                self._chain_skip_until = time.time() + 600.0
+                # 60 s, not the old 10 min: the indexer is the primary source
+                # and a short network blip must not disable the screen.
+                self._chain_skip_until = time.time() + 60.0
                 logger.info(
-                    "[OrganicScreen] chain holder reads failing "
-                    f"(streak {self._chain_fail_streak}) - skipping the chain "
-                    "head for 10 min (GMGN rows + chain augment continue)")
-        # FALLBACK: GMGN holder rows only when our chain read failed AND the
-        # fallback is allowed.  GMGN's precomputed tags/is_new/funding are
-        # accepted here but never required.
+                    "[OrganicScreen] holder index reads failing "
+                    f"(streak {self._chain_fail_streak}) - skipping for 60 s")
+        # LEGACY fallback: GMGN holder rows, only when a CLI runner is wired
+        # AND the chain/index read failed.  AutoFeed passes no runner, so this
+        # is unreachable in production (2026-12-08 GMGN retirement).
         if not holders and self._cli_runner is not None \
                 and cfg.allow_gmgn_fallback and not rl.gmgn_banned():
             try:
@@ -847,9 +1044,28 @@ class OrganicScreen:
                 reasons=["holder_data_unavailable"] if cfg.require_holder_data else [],
                 source="none"))
 
+        # RugCheck rows carry only the raw holder index.  Recompute the
+        # freshness/funding primitives from the chain ourselves (first-buy =
+        # token-account oldest sig, wallet birth, funding parent) before the
+        # verdict.  A failure degrades to distribution-only checks — it never
+        # promotes the token (no third-party indicator is trusted instead).
+        if source == "rugcheck":
+            try:
+                holders = await asyncio.wait_for(
+                    self._chain_augmenter(holders), timeout=45.0)
+            except Exception as e:      # pragma: no cover - live RPC
+                logger.debug(f"[OrganicScreen] chain augment failed: {e}")
+
         verdict, reasons, metrics, score = evaluate_holders(
             holders, creator=creator, cfg=cfg,
             token_age_minutes=token_age_minutes)
+        if source == "rugcheck":
+            rep = await rugcheck_report(mint)
+            if rep:
+                metrics["total_holders"] = int(rep.get("totalHolders") or 0)
+                metrics["mint_authority"] = rep.get("mintAuthority")
+                metrics["freeze_authority"] = rep.get("freezeAuthority")
+                metrics["creator"] = rep.get("creator") or creator
         v = ScreenVerdict(mint=mint, verdict=verdict, risk_score=score,
                           reasons=reasons, metrics=metrics, source=source,
                           payload={"holders": holders[:20]},

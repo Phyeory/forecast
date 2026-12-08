@@ -2720,15 +2720,20 @@ async def _create_live_session(
                 str(real_mint), calibration_started_at, _primary_kwargs,
                 persist_result=True,
             )
-        # 2026-12-04 (user directive): live V2 may not trade a token on the
-        # cross-population prior.  If no same-mint fit was recoverable at
-        # tick 0, refuse the session BEFORE a recording/trader exists.  The
-        # replay path retains the snapshot/fallback ladder for old tapes.
-        from strategy_engineV2 import DEFAULT_CONFIG as _V2_DEFAULTS
-        _require_mintcal = bool(primary_kwargs.get(
-            "v2_mintcal_require",
-            _V2_DEFAULTS.get("v2_mintcal_require", 1.0)))
-        if _require_mintcal and calibration_audit.get("source") != "mint_history":
+        # 2026-12-04 / 2026-12-08 (user directive): live V2 may NOT trade a
+        # token on the cross-population prior or on defaults.  This is a LIVE
+        # POLICY, not a dashboard-switchable knob: a stale browser mirror can
+        # echo `v2_mintcal_require: 0` from an old backtest payload, and the
+        # pulse now feeds brand-new migrations where the difference matters.
+        # Backtests keep the configurable knob (they replay the fallback
+        # ladder); this path always requires a same-mint fit.
+        _payload_require = primary_kwargs.get("v2_mintcal_require", None)
+        if _payload_require is not None and not bool(_payload_require):
+            logger.warning(
+                "[Calibration] %s payload tried to disable mintcal "
+                "(v2_mintcal_require=%s) — ignoring for a LIVE session",
+                real_mint[:8], _payload_require)
+        if calibration_audit.get("source") != "mint_history":
             logger.warning(
                 "[Calibration] %s REFUSING live session: mint-history required "
                 "but source=%s (chain_attempted=%s chain_inserted=%s, "
@@ -2999,6 +3004,9 @@ async def _spawn_autofeed_session(cand: Candidate, pk: str, buy_size: float):
             logger.warning(
                 f"[AutoFeed] {cand.symbol} ({cand.mint[:8]}…) not started — "
                 f"at capacity or refused (see [LIVE] warning above)")
+            # Release the mint instead of booking it as fed: a transient
+            # refusal must not burn it for `dedupe_recent_hours`.
+            _autofeed.note_spawn_refused(cand.mint, "not_started")
         if created:
             _autofeed_sessions_started += 1
             logger.info(f"[AutoFeed] Auto-started server-side session for ${cand.symbol} ({cand.mint[:8]}…)")
@@ -3022,6 +3030,19 @@ async def _spawn_autofeed_session(cand: Candidate, pk: str, buy_size: float):
                     pass
     except Exception as e:
         logger.error(f"[AutoFeed] Error auto-starting session for {cand.mint[:8]}…: {e}")
+        # The campaign counts this as a FEED the moment the task is enqueued;
+        # a calibration refusal (mint_history_required on a very fresh token)
+        # or any other creation error must RELEASE the mint so the pulse can
+        # retry it once it has enough pre-session tape for a per-coin fit.
+        # (Live V2 still refuses population/default calibration — this only
+        # changes when the retry happens, never which calibration is legal.)
+        try:
+            _msg = str(e)
+            _reason = ("mint_history_required" if "mint_history_required" in _msg
+                       else type(e).__name__)
+            _autofeed.note_spawn_refused(cand.mint, _reason)
+        except Exception:
+            pass
     finally:
         _autofeed_pending_spawns = max(0, _autofeed_pending_spawns - 1)
 

@@ -2695,12 +2695,13 @@ function afHandleStatus(snap) {
   // Ppopulate form fields from backend (only when local fields untouched -> just always)
   afPopulateForm(snap);
 
-  // CLI configuration status
-  if (snap.cli_configured) {
-    afCliStatus.textContent = "gmgn-cli: ✅ configured";
+  // Discovery source status (pulse = GeckoTerminal new pools + PumpPortal;
+  // GMGN retired 2026-12-08).
+  if (snap.pulse_discovery_enabled !== false) {
+    afCliStatus.textContent = "pulse: ✅ geckoterminal + pumpportal";
     afCliStatus.style.color = "var(--green, #26a69a)";
   } else {
-    afCliStatus.textContent = "gmgn-cli: ⚠ no API key";
+    afCliStatus.textContent = "pulse: ⚠ discovery off";
     afCliStatus.style.color = "var(--red, #ef5350)";
   }
 
@@ -2723,8 +2724,10 @@ function afHandleStatus(snap) {
       .map(([k, v]) => `${k}:${v}`).join("  ");
     afScreenSummary.textContent =
       `Screen pass=${vt.pass || 0} reject=${vt.reject || 0} unavailable=${vt.unavailable || 0}` +
+      ` · watch=${snap.pulse_watch || 0}` +
       ` · tape-rejected=${snap.total_rejected_tape || 0}` +
       ` · fed-not-started=${snap.total_fed_not_started || 0}` +
+      ` · unscreened-kept=${snap.total_screen_unavailable || 0}` +
       ` · stale-dropped=${(snap.total_dropped_stale || 0) + (snap.spawn_dropped_stale || 0)}` +
       ` · spawn-failed=${snap.spawn_failed || 0}` +
       (snap.grad_mcap_usd ? ` · grad-mcap=$${Math.round(snap.grad_mcap_usd / 1000)}k` : "") +
@@ -2746,7 +2749,7 @@ function afHandleStatus(snap) {
   if (snap.is_running) {
     afSetStatus("running", "Running");
   } else {
-    afSetStatus(snap.cli_configured ? "off" : "off", snap.cli_configured ? "Idle" : "gmgn-cli unconfigured");
+    afSetStatus("off", snap.pulse_discovery_enabled !== false ? "Idle" : "pulse discovery off");
   }
 }
 
@@ -2835,12 +2838,14 @@ function afRenderRowHTML(c) {
         <div class="af-sub">Liq: ${fmtUsd(c.liquidity)}</div>
       </div>
       <div>
-        <div class="af-sub">Smart / Holders</div>
-        <div class="af-metric">${c.smart_degen_count || 0} / ${c.holders || 0}</div>
+        <div class="af-sub">Holders</div>
+        <div class="af-metric">${c.holders || 0}</div>
+        <div class="af-sub">${c.discovery_source || c.reason || "pulse"}</div>
       </div>
       <div>
-        <div class="af-sub">Rug / Bund</div>
-        <div class="af-metric">${fmtPct(c.rug_ratio)} / ${fmtPct(c.bundler_rate)}</div>
+        <div class="af-sub">Source</div>
+        <div class="af-metric">${(c.discovery_source || c.reason || "pulse").replace(/^pulse_/, "").replace(/_/g, " ")}</div>
+        <div class="af-sub">Creator: ${(c.creator || "—").slice(0, 6)}…</div>
       </div>
       <div>
         <div class="af-sub">Motion (vol / swaps)</div>

@@ -106,40 +106,9 @@ def test_genuinely_zero_risk_values_pass():
 
 
 # ── discovery liveness: the tape probe decides, not GMGN 5m membership ──────
-
-def test_missing_5m_row_does_not_drop_sustained_candidate():
-    """Global 5m top-100 membership is not proof of death.
-
-    A token at 67 five-minute swaps used to vanish under the 75-swap cutoff;
-    it must survive to the direct on-chain tape probe instead.
-    """
-    feed = make_feed()
-    row = {"address": MINT, "volume": 50_000.0, "swaps": 500}
-
-    async def fetch(interval=None, min_volume=None, min_swaps=None):
-        return [row] if interval is None else []
-
-    feed._fetch_candidates = fetch
-    selected, funnel = asyncio.run(feed._fetch_dual_window())
-    assert [r["address"] for r in selected] == [MINT]
-    assert funnel["live_5m_absent"] == 1
-
-
-def test_discovery_spends_only_one_trending_call():
-    """The 5m enrichment call is retired; its GMGN budget funds trenches."""
-    feed = make_feed()
-    row = {"address": MINT, "volume": 1_000.0, "swaps": 500}
-    calls = []
-
-    async def fetch(interval=None, min_volume=None, min_swaps=None):
-        calls.append(interval)
-        return [row]
-
-    feed._fetch_candidates = fetch
-    selected, funnel = asyncio.run(feed._fetch_dual_window())
-    assert calls == [None]
-    assert [r["address"] for r in selected] == [MINT]
-    assert funnel["selected"] == 1
+# (The GMGN dual-window discovery was retired 2026-12-08; pulse discovery is
+# covered by test_pulse_discovery.py.  These two tests pinned the old
+# `_fetch_dual_window` funnel and are intentionally gone.)
 
 
 # ── fail-closed: every required field missing ⇒ reject ──────────────────────

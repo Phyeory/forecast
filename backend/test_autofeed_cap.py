@@ -131,7 +131,7 @@ def test_screen_reject_is_not_forwarded_or_counted(monkeypatch):
         metrics = {"top1_pct": 0.09}
         source = "gmgn"
 
-    async def fake_screen(cand, creator=""):
+    async def fake_screen(cand, creator="", pool_owners=None):
         return V()
 
     feed.screen_candidate = fake_screen
@@ -158,7 +158,7 @@ def test_unscreened_candidate_survives_trending_rotation(monkeypatch):
         metrics: dict = {}
         source = "gmgn"
 
-    async def fake_screen(cand, creator=""):
+    async def fake_screen(cand, creator="", pool_owners=None):
         calls.append(cand.symbol)
         return V()
 
