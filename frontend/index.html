@@ -384,12 +384,20 @@
                 <input id="lt-buy-size" type="number" class="form-input" value="0.01" step="0.01" min="0.001" />
               </div>
               <div class="form-group">
-                <label class="form-label">Slippage (%)</label>
-                <input id="lt-slippage" type="number" class="form-input" value="15" step="0.5" min="0.1" max="50" />
+                <label class="form-label">Buy Slippage (%)</label>
+                <input id="lt-buy-slippage" type="number" class="form-input" value="35" step="1" min="0" max="90"
+                  title="One-shot buy budget in percent (Jupiter slippageBps). 35% is the measured default for thin pump.fun tokens; a buy is broadcast exactly once." />
               </div>
               <div class="form-group">
-                <label class="form-label">Priority Fee (SOL)</label>
-                <input id="lt-priority-fee" type="number" class="form-input" value="0.0001" step="0.0001" min="0" />
+                <label class="form-label">Sell Slippage (%)</label>
+                <input id="lt-slippage" type="number" class="form-input" value="15" step="0.5" min="0.1" max="50"
+                  title="Sell-side slippage knob in percent. Retry groups escalate from this value up to 90%." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Priority Fee (µ-lamports/CU)</label>
+                <input id="lt-priority-fee" type="number" class="form-input" value="100000" step="10000" min="0"
+                  title="Jupiter computeUnitPriceMicroLamports. Actual cost ≈ value × compute-unit limit / 1e6 lamports — the SOL hint assumes ~200k CU." />
+                <span id="lt-priority-fee-sol" class="form-hint">≈ 0.000020 SOL @200k CU</span>
               </div>
               <div class="form-group">
                 <label class="form-label">Timeframe</label>
@@ -948,12 +956,12 @@
             <input id="tester-slippage" type="number" class="param-input" value="1.0" step="0.1" min="0.0" />
           </div>
           <div class="param-group">
-            <label class="param-label">Priority Fee (SOL)</label>
+            <label class="param-label">Priority Fee (SOL/tx)</label>
             <input id="tester-priority-fee" type="number" class="param-input" value="0.0001" step="0.00001" min="0" />
           </div>
           <div class="param-group">
-            <label class="param-label">Bribe Fee (SOL)</label>
-            <input id="tester-bribe-fee" type="number" class="param-input" value="0.00001" step="0.00001" min="0" />
+            <label class="param-label">Bribe Fee (SOL/tx)</label>
+            <input id="tester-bribe-fee" type="number" class="param-input" value="0" step="0.00001" min="0" />
           </div>
         </div>
         <div class="settings-footer">
@@ -984,7 +992,7 @@
       setTimeout(check, 1000);
     })();
   </script>
-  <script src="/static/js/app.js?v=147"></script>
+  <script src="/static/js/app.js?v=148"></script>
 </body>
 
 </html>

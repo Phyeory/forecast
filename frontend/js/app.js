@@ -1278,6 +1278,23 @@ async function deleteAllBacktests() {
   loadBacktestsList();
 }
 
+/* Tester fee/size config — the backtest panels' editable knobs.
+   Fee defaults mirror the backtester's historical constants (0.0001 SOL/tx
+   priority, 0 bribe) so leaving the fields untouched reproduces old runs. */
+function getTesterConfig() {
+  const num = (id, fallback) => {
+    const v = parseFloat(document.getElementById(id).value);
+    return Number.isFinite(v) && v >= 0 ? v : fallback;
+  };
+  const size = num("tester-buy-size", 0.1);
+  return {
+    buy_size_sol: size > 0 ? size : 0.1,
+    slippage_pct: num("tester-slippage", 1.0),
+    priority_fee: num("tester-priority-fee", 0.0001),
+    bribe_fee: num("tester-bribe-fee", 0.0),
+  };
+}
+
 document.getElementById("bt-run-btn").addEventListener("click", async () => {
   const recId = document.getElementById("bt-recording-select").value;
   if (!recId) return alert("Select a recording first");
@@ -1285,10 +1302,7 @@ document.getElementById("bt-run-btn").addEventListener("click", async () => {
   prog.classList.remove("hidden");
   document.getElementById("bt-run-btn").disabled = true;
 
-  const testerConfig = {
-    buy_size_sol: parseFloat(document.getElementById("tester-buy-size").value) || 0.1,
-    slippage_pct: parseFloat(document.getElementById("tester-slippage").value) || 1.0,
-  };
+  const testerConfig = getTesterConfig();
 
   try {
     const result = await apiFetch("/api/backtest", {
@@ -1325,12 +1339,7 @@ document.getElementById("bt-run-all-btn").addEventListener("click", async () => 
   progLabel.textContent = `Running all ${completed.length} recordings in parallel…`;
 
   try {
-    const testerConfig = {
-      buy_size_sol: parseFloat(document.getElementById("tester-buy-size").value) || 0.1,
-      slippage_pct: parseFloat(document.getElementById("tester-slippage").value) || 1.0,
-      priority_fee: parseFloat(document.getElementById("tester-priority-fee").value) || 0.0001,
-      bribe_fee: parseFloat(document.getElementById("tester-bribe-fee").value) || 0.00001
-    };
+    const testerConfig = getTesterConfig();
 
     const result = await apiFetch("/api/backtest/batch", {
       method: "POST",
@@ -1381,12 +1390,7 @@ document.getElementById("bt-run-last-night-btn").addEventListener("click", async
   progLabel.textContent = `Running last night's ${lastNight.length} recordings in parallel…`;
 
   try {
-    const testerConfig = {
-      buy_size_sol: parseFloat(document.getElementById("tester-buy-size").value) || 0.1,
-      slippage_pct: parseFloat(document.getElementById("tester-slippage").value) || 1.0,
-      priority_fee: parseFloat(document.getElementById("tester-priority-fee").value) || 0.0001,
-      bribe_fee: parseFloat(document.getElementById("tester-bribe-fee").value) || 0.00001
-    };
+    const testerConfig = getTesterConfig();
 
     const result = await apiFetch("/api/backtest/batch", {
       method: "POST",
@@ -1434,12 +1438,7 @@ document.getElementById("bt-run-last-12h-btn").addEventListener("click", async (
   progLabel.textContent = `Running last 12h's ${last12h.length} recordings in parallel…`;
 
   try {
-    const testerConfig = {
-      buy_size_sol: parseFloat(document.getElementById("tester-buy-size").value) || 0.1,
-      slippage_pct: parseFloat(document.getElementById("tester-slippage").value) || 1.0,
-      priority_fee: parseFloat(document.getElementById("tester-priority-fee").value) || 0.0001,
-      bribe_fee: parseFloat(document.getElementById("tester-bribe-fee").value) || 0.00001
-    };
+    const testerConfig = getTesterConfig();
 
     const result = await apiFetch("/api/backtest/batch", {
       method: "POST",
@@ -1487,12 +1486,7 @@ document.getElementById("bt-run-last-7d-btn").addEventListener("click", async ()
   progLabel.textContent = `Running last 7 days' ${last7d.length} recordings in parallel…`;
 
   try {
-    const testerConfig = {
-      buy_size_sol: parseFloat(document.getElementById("tester-buy-size").value) || 0.1,
-      slippage_pct: parseFloat(document.getElementById("tester-slippage").value) || 1.0,
-      priority_fee: parseFloat(document.getElementById("tester-priority-fee").value) || 0.0001,
-      bribe_fee: parseFloat(document.getElementById("tester-bribe-fee").value) || 0.00001
-    };
+    const testerConfig = getTesterConfig();
 
     const result = await apiFetch("/api/backtest/batch", {
       method: "POST",
@@ -1763,25 +1757,55 @@ function getLtConfig() {
   // NaN — every consumer treats `buySize > 0` as the validity gate, and no
   // fallback default exists anywhere (frontend or backend).
   const buySizeRaw = parseFloat($("lt-buy-size").value);
+  const sellRaw = parseFloat($("lt-slippage").value);
+  const buyRaw = parseFloat($("lt-buy-slippage").value);
+  const prioRaw = parseFloat($("lt-priority-fee").value);
+  // Fee defaults mirror LiveTrader's historical constants when a field is
+  // empty/invalid (sell 15%, buy 35%, priority 100k µ-lamports/CU).
+  const sellPct = Number.isFinite(sellRaw) && sellRaw >= 0 ? sellRaw : 15;
+  const buyPct = Number.isFinite(buyRaw) && buyRaw >= 0 ? buyRaw : 35;
+  const prio = Number.isFinite(prioRaw) && prioRaw >= 0
+    ? Math.round(prioRaw) : 100000;
   return {
     buySize: buySizeRaw > 0 ? buySizeRaw : NaN,
-    slippagePct: parseFloat($("lt-slippage").value) || 10,
-    slippageBps: Math.round((parseFloat($("lt-slippage").value) || 10) * 100),
-    priorityFeeSol: 0.0001,               // fixed: 0.0001 SOL per transaction
-    priorityFeeLamports: 100000,          // fixed: 100,000 micro-lamports
+    slippagePct: sellPct,
+    slippageBps: Math.round(sellPct * 100),
+    buySlippagePct: buyPct,
+    buySlippageBps: Math.round(buyPct * 100),
+    priorityFeeMicrolamports: prio,
     timeframe: $("lt-timeframe").value,
   };
 }
 
-/* Push the input-field buy size to the backend store (POST /api/live/buy_size).
-   This is how headless paths (autofeed server-side spawns) learn the size.
-   An invalid field is never pushed — the backend has no default to fall back
-   to, by design. */
-function pushLtBuySize() {
-  const v = parseFloat($("lt-buy-size").value);
-  if (!(v > 0)) return;
-  apiFetch("/api/live/buy_size", { method: "POST", body: JSON.stringify({ buy_size: v }) })
-    .catch(() => { /* backend unreachable — retried on next change/init */ });
+/* Push the Trading Configuration fields to the backend store
+   (POST /api/live/trade_settings).  This is how headless paths (autofeed
+   server-side spawns) learn the size AND fees.  An invalid buy size is never
+   pushed — the backend has no size default to fall back to, by design. */
+function pushLtTradeSettings() {
+  const config = getLtConfig();
+  if (!(config.buySize > 0)) return;
+  apiFetch("/api/live/trade_settings", {
+    method: "POST",
+    body: JSON.stringify({
+      buy_size: config.buySize,
+      buy_slippage_bps: config.buySlippageBps,
+      sell_slippage_bps: config.slippageBps,
+      priority_fee_microlamports: config.priorityFeeMicrolamports,
+    }),
+  }).catch(() => { /* backend unreachable — retried on next change/init */ });
+}
+
+/* Backwards-compatible alias: older call sites push only the size. */
+function pushLtBuySize() { pushLtTradeSettings(); }
+
+/* Show the priority fee's approximate SOL cost at a ~200k CU budget. */
+function updateLtPriorityFeeHint() {
+  const el = $("lt-priority-fee-sol");
+  if (!el) return;
+  const micro = parseFloat($("lt-priority-fee").value);
+  const feeSol = Number.isFinite(micro) && micro >= 0
+    ? (micro * 200000 / 1e6) / 1e9 : 0;
+  el.textContent = `≈ ${feeSol.toFixed(6)} SOL @200k CU`;
 }
 
 /* ── Legacy swap handler removed (moves to backend) ───────────────── */
@@ -2123,17 +2147,20 @@ function startLiveTrader(mint, _delayOverride = null, opts = {}) {
   // if the existing one ended between the status check and this connect.
   // The dashboard config IS still sent on attach: it is ignored when a real
   // session exists, but it guarantees that any session created from this
-  // connect inherits the dashboard's buy size / slippage / engine version.
+  // connect inherits the dashboard's buy size / fees / engine version.
   // The buy_size param is only included when the field holds a valid value —
   // the backend refuses to create a session without one (no default).
   const buySizeParam = config.buySize > 0 ? `&buy_size=${config.buySize}` : "";
+  const feeParams = `&slippage_bps=${config.slippageBps}` +
+    `&buy_slippage_bps=${config.buySlippageBps}` +
+    `&priority_fee_microlamports=${config.priorityFeeMicrolamports}`;
   // iter77 fleet: additional engines beyond the primary (comma-separated).
   // Absent/empty = single-engine session, byte-identical to pre-iter77.
   const fleetParam = ltEngineFleet.length
     ? `&engine_versions=${encodeURIComponent(ltEngineFleet.join(","))}` : "";
   const wsUrl = attach
-    ? `${LT_WS_BASE}/${mint}?timeframe=${encodeURIComponent(opts.timeframe || config.timeframe)}${buySizeParam}&slippage_bps=${config.slippageBps}&params=${paramsStr}&engine_version=${opts.engineVersion || ltEngineVersion}${fleetParam}`
-    : `${LT_WS_BASE}/${mint}?timeframe=${config.timeframe}&private_key=${encodeURIComponent(_privateKey)}${buySizeParam}&slippage_bps=${config.slippageBps}&params=${paramsStr}&engine_version=${ltEngineVersion}${fleetParam}`;
+    ? `${LT_WS_BASE}/${mint}?timeframe=${encodeURIComponent(opts.timeframe || config.timeframe)}${buySizeParam}${feeParams}&params=${paramsStr}&engine_version=${opts.engineVersion || ltEngineVersion}${fleetParam}`
+    : `${LT_WS_BASE}/${mint}?timeframe=${config.timeframe}&private_key=${encodeURIComponent(_privateKey)}${buySizeParam}${feeParams}&params=${paramsStr}&engine_version=${ltEngineVersion}${fleetParam}`;
 
   // Register the card immediately so the UI shows "Connecting…" right away
   const ctx = {
@@ -2502,43 +2529,78 @@ ltTokenInput.addEventListener("keydown", e => { if (e.key === "Enter") ltAddBtn.
 ltStopAllBtn.addEventListener("click", stopAllTraders);
 
 /* ── Trading Configuration persistence ─────────────────────────────────
-   Buy size / slippage / priority fee / timeframe survive page reloads,
-   like the engine version, wallet key, and autofeed switch.  The buy size
-   is the single source of truth for the live trader, so its persisted value
-   is also pushed to the backend store (POST /api/live/buy_size) at load and
-   on every change — headless paths (autofeed server-side spawns) read it
-   from there. */
+   Buy size / buy slippage / sell slippage / priority fee / timeframe survive
+   page reloads.  All four trade knobs are pushed to the backend store
+   (POST /api/live/trade_settings) at load and on every change — headless
+   paths (autofeed server-side spawns) read them from there.  Fields with no
+   localStorage value are seeded from GET /api/live/trade_settings so a fresh
+   browser shows the values autofeed will actually use. */
+function seedLtConfigFromBackend(missing) {
+  apiFetch("/api/live/trade_settings").then(res => {
+    const s = (res && res.settings) || {};
+    const d = (res && res.defaults) || {};
+    const values = {
+      "lt-buy-size": s.buy_size,
+      "lt-buy-slippage": (s.buy_slippage_bps ?? d.buy_slippage_bps ?? 3500) / 100,
+      "lt-slippage": (s.sell_slippage_bps ?? d.sell_slippage_bps ?? 1500) / 100,
+      "lt-priority-fee": s.priority_fee_microlamports ?? d.priority_fee_microlamports ?? 100000,
+    };
+    for (const id of missing) {
+      const v = values[id];
+      if (Number.isFinite(v) && v >= 0) $(id).value = v;
+    }
+    updateLtPriorityFeeHint();
+    pushLtTradeSettings();
+  }).catch(() => { /* backend unreachable — HTML defaults remain */ });
+}
+
 (function restoreLtConfig() {
-  const savedBuySize = parseFloat(localStorage.getItem("lt_buy_size"));
-  if (savedBuySize > 0) $("lt-buy-size").value = savedBuySize;
-  const savedSlippage = parseFloat(localStorage.getItem("lt_slippage"));
-  if (savedSlippage > 0) $("lt-slippage").value = savedSlippage;
-  const savedPrioFee = parseFloat(localStorage.getItem("lt_priority_fee"));
-  if (Number.isFinite(savedPrioFee) && savedPrioFee >= 0) $("lt-priority-fee").value = savedPrioFee;
+  const missing = new Set();
+  const restore = (storageKey, id, isValid) => {
+    const raw = localStorage.getItem(storageKey);
+    const v = raw === null ? NaN : parseFloat(raw);
+    if (isValid(v)) $(id).value = v;
+    else missing.add(id);
+  };
+  restore("lt_buy_size", "lt-buy-size", v => v > 0);
+  restore("lt_buy_slippage", "lt-buy-slippage", v => Number.isFinite(v) && v >= 0);
+  restore("lt_slippage", "lt-slippage", v => Number.isFinite(v) && v >= 0);
+  restore("lt_priority_fee", "lt-priority-fee", v => Number.isFinite(v) && v >= 0);
+  // Migration: the old field was labelled SOL and hardcoded to 0.0001 (it
+  // never reached the trader).  A saved sub-1 value is that legacy number,
+  // not µ-lamports/CU — restore the historical 100_000 instead of letting
+  // Math.round() silently disable the priority fee.  An explicit 0 stays 0.
+  const prioEl = $("lt-priority-fee");
+  const prioVal = parseFloat(prioEl.value);
+  if (prioVal > 0 && prioVal < 1) prioEl.value = 100000;
   const savedTf = localStorage.getItem("lt_timeframe");
   if (savedTf && $("lt-timeframe").querySelector(`option[value="${savedTf}"]`)) {
     $("lt-timeframe").value = savedTf;
   }
-  // Sync the backend store with the (restored) field value.
-  pushLtBuySize();
+  updateLtPriorityFeeHint();
+  if (missing.size) seedLtConfigFromBackend(missing);
+  else pushLtTradeSettings();
 })();
 
-/* Config change listeners — persist, hot-update all active traders, and
-   keep the backend buy-size store in sync */
-["lt-buy-size", "lt-slippage"].forEach(id => {
+/* Config change listeners — persist, hot-update every running session fleet,
+   and keep the backend store (autofeed spawns) in sync. */
+["lt-buy-size", "lt-buy-slippage", "lt-slippage", "lt-priority-fee"].forEach(id => {
   $(id).addEventListener("change", () => {
     const config = getLtConfig();
-    // Persist the field values
     if (config.buySize > 0) localStorage.setItem("lt_buy_size", String(config.buySize));
-    if (config.slippagePct > 0) localStorage.setItem("lt_slippage", String(config.slippagePct));
-    // Keep the backend store (autofeed spawns) in sync with the field
-    pushLtBuySize();
+    localStorage.setItem("lt_buy_slippage", String(config.buySlippagePct));
+    localStorage.setItem("lt_slippage", String(config.slippagePct));
+    localStorage.setItem("lt_priority_fee", String(config.priorityFeeMicrolamports));
+    updateLtPriorityFeeHint();
+    // Keep the backend store (autofeed spawns) in sync with the fields.
+    pushLtTradeSettings();
     for (const ctx of Object.values(ltActiveTraders)) {
       if (ctx.ws && ctx.ws.readyState === WebSocket.OPEN) {
         const msg = {
           type: "update_config",
-          slippage_bps: config.slippageBps,
-          // priority_fee is fixed at 0.0001 SOL — not sent
+          buy_slippage_bps: config.buySlippageBps,
+          sell_slippage_bps: config.slippageBps,
+          priority_fee_microlamports: config.priorityFeeMicrolamports,
         };
         // Only push a valid buy size — an empty/invalid input must never
         // hot-set a running session to a fallback size.
@@ -2548,10 +2610,7 @@ ltStopAllBtn.addEventListener("click", stopAllTraders);
     }
   });
 });
-$("lt-priority-fee").addEventListener("change", () => {
-  const v = parseFloat($("lt-priority-fee").value);
-  if (Number.isFinite(v) && v >= 0) localStorage.setItem("lt_priority_fee", String(v));
-});
+$("lt-priority-fee").addEventListener("input", updateLtPriorityFeeHint);
 $("lt-timeframe").addEventListener("change", () => {
   localStorage.setItem("lt_timeframe", $("lt-timeframe").value);
 });

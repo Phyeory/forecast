@@ -31,7 +31,8 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from candle_aggregator import CandleAggregator, TIMEFRAME_SECONDS
 from pumpfun_client import DexScreenerPollClient, PumpFunWSClient, PumpSwapRPCClient, get_historical_candles, get_token_info, resolve_input, get_ds_pair_by_mint, SUB_MINUTE_TFS
 from forward_tester import ForwardTester
-from live_trader import LiveTrader, keypair_from_private_key, SOLANA_RPC_PRIMARY
+from live_trader import (LiveTrader, keypair_from_private_key,
+                         SOLANA_RPC_PRIMARY, BUY_SLIPPAGE_BPS)
 from autofeed import AutoFeed, AutofeedConfig, Candidate
 from newpairs import NewPairsFeed, NewPairsConfig, NewPairCandidate
 import data_store
@@ -95,35 +96,72 @@ def _load_backend_private_key() -> str:
     return ""
 
 
-# ── Live buy size: single-source-of-truth store ────────────────────────────
-# The dashboard's "Buy Size (SOL)" input field is the ONLY source of the live
-# buy size.  The frontend pushes its value here (POST /api/live/buy_size);
-# every session-creation path (WS connect, autofeed server-side spawn) reads
-# it from this store.  There is deliberately NO default — creation without a
-# user-supplied size is refused instead of guessing one.
+# ── Live trade settings: single-source-of-truth store ─────────────────────
+# The dashboard's Trading Configuration fields are the ONLY source of live
+# trade sizing / fees.  The frontend pushes their values here
+# (POST /api/live/trade_settings); every session-creation path (WS connect,
+# autofeed server-side spawn) reads them from this store.  There is
+# deliberately NO buy-size default — creation without a user-supplied size is
+# refused instead of guessing one.  Fee defaults exist only inside
+# LiveTrader (buy 3500 bps, priority 100_000 µ-lamports/CU) so a session
+# created without fee fields behaves exactly as it historically did.
 LIVE_SETTINGS_PATH = Path(__file__).parent / "data" / "live_settings.json"
+LIVE_SETTINGS_KEYS = (
+    "buy_size",
+    "buy_slippage_bps",
+    "sell_slippage_bps",
+    "priority_fee_microlamports",
+)
 
 
-def _save_live_buy_size(size: float):
+def _save_live_settings(settings: dict):
     try:
         LIVE_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        LIVE_SETTINGS_PATH.write_text(
-            json.dumps({"buy_size": size}), encoding="utf-8"
-        )
+        LIVE_SETTINGS_PATH.write_text(json.dumps(settings), encoding="utf-8")
     except Exception as e:
-        logger.warning(f"[LIVE] Failed to persist buy size to disk: {e}")
+        logger.warning(f"[LIVE] Failed to persist trade settings to disk: {e}")
 
 
-def _load_live_buy_size() -> Optional[float]:
+def _load_live_settings() -> dict:
     try:
         if LIVE_SETTINGS_PATH.exists():
             data = json.loads(LIVE_SETTINGS_PATH.read_text(encoding="utf-8"))
-            size = float(data.get("buy_size", 0.0))
-            if size > 0:
-                return size
+            return {k: data[k] for k in LIVE_SETTINGS_KEYS if k in data}
     except Exception as e:
-        logger.warning(f"[LIVE] Failed to read persistent buy size file: {e}")
-    return None
+        logger.warning(f"[LIVE] Failed to read persistent trade settings file: {e}")
+    return {}
+
+
+def _get_live_settings() -> dict:
+    """Current dashboard-pushed settings (in-memory first, disk fallback)."""
+    settings = dict(getattr(app.state, "lt_settings", None) or {})
+    if not settings:
+        settings = _load_live_settings()
+        if settings:
+            app.state.lt_settings = dict(settings)
+    return settings
+
+
+def _update_live_settings(patch: dict) -> dict:
+    """Validate/persist a settings patch and keep the legacy buy-size mirror."""
+    current = _get_live_settings()
+    for key in LIVE_SETTINGS_KEYS:
+        if key not in patch:
+            continue
+        try:
+            value = float(patch[key])
+        except (TypeError, ValueError):
+            continue
+        if value < 0:
+            continue
+        if value == 0 and key == "buy_size":
+            continue
+        current[key] = value
+    app.state.lt_settings = current
+    if "buy_size" in current:
+        app.state.lt_buy_size = current["buy_size"]
+    _save_live_settings(current)
+    return current
 
 
 def _get_live_buy_size() -> Optional[float]:
@@ -131,13 +169,14 @@ def _get_live_buy_size() -> Optional[float]:
 
     Returns None when the dashboard has never pushed a valid value — callers
     must treat that as 'refuse to trade', never as 'use a default'."""
-    size = getattr(app.state, "lt_buy_size", None)
-    if size is None or not isinstance(size, (int, float)) or size <= 0:
-        size = _load_live_buy_size()
-        if size is not None:
-            app.state.lt_buy_size = size
+    size = _get_live_settings().get("buy_size")
     if isinstance(size, (int, float)) and size > 0:
         return float(size)
+    # Legacy in-memory mirror (set by an older POST /api/live/buy_size path).
+    legacy = getattr(app.state, "lt_buy_size", None)
+    if isinstance(legacy, (int, float)) and legacy > 0:
+        _update_live_settings({"buy_size": float(legacy)})
+        return float(legacy)
     return None
 
 
@@ -559,8 +598,8 @@ async def run_backtest_endpoint(body: dict = Body(...)):
             recording_id=int(recording_id),
             engine_params=engine_params,
             buy_size_sol=body.get("buy_size_sol", 0.1),
-            priority_fee=0.0001,
-            bribe_fee=0.0,
+            priority_fee=float(body.get("priority_fee", 0.0001)),
+            bribe_fee=float(body.get("bribe_fee", 0.0)),
             slippage_pct=body.get("slippage_pct", 1.0),
             starting_balance=body.get("starting_balance", 1.0),
             engine_version=engine_version,
@@ -613,8 +652,8 @@ async def run_backtest_batch_endpoint(body: dict = Body(default={})):
             engine_params=engine_params,
             max_workers=os.cpu_count() or 8,
             buy_size_sol=body.get("buy_size_sol", 0.1),
-            priority_fee=0.0001,
-            bribe_fee=0.0,
+            priority_fee=float(body.get("priority_fee", 0.0001)),
+            bribe_fee=float(body.get("bribe_fee", 0.0)),
             slippage_pct=body.get("slippage_pct", 1.0),
             starting_balance=body.get("starting_balance", 1.0),
             batch_id=batch_id,
@@ -683,6 +722,8 @@ async def chart_ws(
     params: str = Query(default="{}"),
     buy_size: float = Query(default=0.1),
     slippage_pct: float = Query(default=1.0),
+    priority_fee: float = Query(default=0.0001),
+    bribe_fee: float = Query(default=0.0),
     engine_version: int = Query(default=1),
 ):
     # Guard: reject reserved path segments that have dedicated routes.
@@ -746,8 +787,8 @@ async def chart_ws(
     forward_tester = ForwardTester(
         starting_balance=1.0,
         buy_size_sol=buy_size,
-        priority_fee=0.0001,
-        bribe_fee=0.0,
+        priority_fee=priority_fee,
+        bribe_fee=bribe_fee,
         slippage_pct=slippage_pct,
         engine_kwargs=engine_params,
         engine_version=engine_version,
@@ -2451,6 +2492,8 @@ async def _get_or_create_live_session(
     private_key: str = "",
     buy_size: Optional[float] = None,
     slippage_bps: int = 1000,
+    buy_slippage_bps: Optional[int] = None,
+    priority_fee_microlamports: Optional[int] = None,
     skip_sim: bool = True,
     engine_params: Optional[dict] = None,
     engine_version: int = 2,
@@ -2600,6 +2643,8 @@ async def _get_or_create_live_session(
         real_mint=real_mint,
         buy_size=buy_size,
         slippage_bps=slippage_bps,
+        buy_slippage_bps=buy_slippage_bps,
+        priority_fee_microlamports=priority_fee_microlamports,
         skip_sim=skip_sim,
         engine_params=engine_params,
         engine_version=engine_version,
@@ -2639,6 +2684,8 @@ async def _create_live_session(
     real_mint: str,
     buy_size: float,
     slippage_bps: int,
+    buy_slippage_bps: Optional[int] = None,
+    priority_fee_microlamports: Optional[int] = None,
     skip_sim: bool,
     engine_params: Optional[dict],
     engine_version: int,
@@ -2772,12 +2819,23 @@ async def _create_live_session(
             "DIRTY" if _open_dirty else "UNKNOWN-COMMIT",
             _open_commit, _open_dirty)
     _mcap_frac = float(getattr(_autofeed.config, "mcap_floor_frac", 0.15) or 0.0)
+    # Fee inputs: the dashboard's explicit query/API values win; otherwise the
+    # persisted store (what autofeed spawns use); otherwise LiveTrader's
+    # historical defaults (3500 bps buy budget / 100_000 µ-lamports per CU).
+    _live_settings = _get_live_settings()
+    if buy_slippage_bps is None:
+        buy_slippage_bps = int(
+            _live_settings.get("buy_slippage_bps", BUY_SLIPPAGE_BPS))
+    if priority_fee_microlamports is None:
+        priority_fee_microlamports = int(
+            _live_settings.get("priority_fee_microlamports", 100_000))
     live_trader = LiveTrader(
         token_mint=real_mint,
         keypair=keypair,
         buy_size_sol=buy_size / n_engines,
         slippage_bps=slippage_bps,
-        priority_fee_lamports=100_000,
+        buy_slippage_bps=buy_slippage_bps,
+        priority_fee_lamports=priority_fee_microlamports,
         min_market_cap_usd=3_000.0,
         mcap_floor_frac=_mcap_frac,
         engine_kwargs=primary_kwargs,
@@ -2797,7 +2855,8 @@ async def _create_live_session(
             keypair=keypair,
             buy_size_sol=buy_size / n_engines,
             slippage_bps=slippage_bps,
-            priority_fee_lamports=100_000,
+            buy_slippage_bps=buy_slippage_bps,
+            priority_fee_lamports=priority_fee_microlamports,
             min_market_cap_usd=3_000.0,
             mcap_floor_frac=_mcap_frac,
             engine_kwargs=dict(primary_kwargs),   # fresh dict per engine
@@ -2938,9 +2997,9 @@ async def _autofeed_forward(cand: Candidate) -> bool:
     logger.info(f"[AutoFeed] Forward ${cand.symbol} to {pushed}/{n_clients} WS clients")
 
     # If backend has a private key, auto-spawn live trader session server-side.
-    # Buy size comes exclusively from the dashboard input field (pushed via
-    # POST /api/live/buy_size).  Without a pushed size we skip the spawn —
-    # connected dashboards still create the session themselves through
+    # Buy size / fees come exclusively from the dashboard fields (pushed via
+    # POST /api/live/trade_settings).  Without a pushed size we skip the
+    # spawn — connected dashboards still create the session themselves through
     # /ws/live/{mint} carrying the field value in the query string.
     pk = getattr(app.state, "lt_private_key", "") or _load_backend_private_key()
     af_buy_size = _get_live_buy_size()
@@ -2952,7 +3011,7 @@ async def _autofeed_forward(cand: Candidate) -> bool:
     if af_buy_size is None:
         logger.warning(
             "[AutoFeed] No buy size pushed from the dashboard input field "
-            "(POST /api/live/buy_size) — skipping server-side session spawn"
+            "(POST /api/live/trade_settings) — skipping server-side spawn"
         )
         return False
     # Calibration-queue backpressure: serialized walks cannot drain a deep
@@ -2993,6 +3052,12 @@ async def _spawn_autofeed_session(cand: Candidate, pk: str, buy_size: float):
                 real_mint=cand.mint,
                 private_key=pk,
                 buy_size=buy_size,
+                # Fees are read at spawn time so a mid-queue field change wins.
+                slippage_bps=int(_get_live_settings().get(
+                    "sell_slippage_bps", 1000)),
+                buy_slippage_bps=_get_live_settings().get("buy_slippage_bps"),
+                priority_fee_microlamports=_get_live_settings().get(
+                    "priority_fee_microlamports"),
                 token_name=cand.name or "",
                 token_symbol=cand.symbol or "",
                 timeframe="1s",
@@ -3569,14 +3634,116 @@ async def live_set_private_key(body: dict = Body(...)):
     })
 
 
+def _apply_live_settings(patch: dict, sessions=None) -> int:
+    """Hot-apply a settings patch to running session fleets.
+
+    Fleet sessions split the dashboard buy size across their engines (the
+    same contract `_create_live_session` uses), so a mid-session size change
+    keeps the TOTAL notional equal to the input field.  ``sessions`` defaults
+    to every active session (the POST endpoint); the WS update_config handler
+    passes its own session only.
+    """
+    updated = 0
+    targets = list(_active_live_traders.values()) if sessions is None else sessions
+    for session in targets:
+        traders = list(getattr(session, "traders", None) or [])
+        if not traders:
+            trader = getattr(session, "trader", None)
+            traders = [trader] if trader is not None else []
+        if not traders:
+            continue
+        n_engines = len(traders)
+        for trader in traders:
+            try:
+                if "buy_size" in patch:
+                    trader.buy_size_sol = float(patch["buy_size"]) / n_engines
+                if "buy_slippage_bps" in patch:
+                    trader.buy_slippage_bps = max(0, int(patch["buy_slippage_bps"]))
+                if "sell_slippage_bps" in patch:
+                    trader.slippage_bps = max(0, int(patch["sell_slippage_bps"]))
+                if "priority_fee_microlamports" in patch:
+                    trader.priority_fee_lamports = max(
+                        0, int(patch["priority_fee_microlamports"]))
+            except (TypeError, ValueError, AttributeError):
+                continue
+        updated += 1
+    return updated
+
+
+@app.get("/api/live/trade_settings")
+async def live_get_trade_settings():
+    """The dashboard-pushed sizing/fee values currently in force.
+
+    Autofeed server-side spawns read exactly this store, so the UI uses it to
+    seed its fields after a reload instead of silently diverging.
+    """
+    return JSONResponse({
+        "settings": _get_live_settings(),
+        "defaults": {
+            "buy_slippage_bps": BUY_SLIPPAGE_BPS,
+            "sell_slippage_bps": 1500,
+            "priority_fee_microlamports": 100_000,
+        },
+    })
+
+
+@app.post("/api/live/trade_settings")
+async def live_set_trade_settings(body: dict = Body(...)):
+    """Push the dashboard's Trading Configuration fields.
+
+    Accepts any subset of ``buy_size``, ``buy_slippage_bps``,
+    ``sell_slippage_bps``, ``priority_fee_microlamports``.  Values persist for
+    autofeed spawns and hot-apply to every running live session (all fleet
+    engines) so the fields are always authoritative.
+    """
+    patch = {k: body[k] for k in LIVE_SETTINGS_KEYS if k in body}
+    if not patch:
+        return JSONResponse(
+            {"error": f"one of {list(LIVE_SETTINGS_KEYS)} is required"},
+            status_code=400,
+        )
+    try:
+        if "buy_size" in patch:
+            size = float(patch["buy_size"])
+            if not size > 0:
+                return JSONResponse({"error": "buy_size must be > 0"},
+                                    status_code=400)
+            patch["buy_size"] = size
+        for key, lo, hi, label in (
+            ("buy_slippage_bps", 0, 10_000, "buy_slippage_bps"),
+            ("sell_slippage_bps", 0, 9_000, "sell_slippage_bps"),
+            ("priority_fee_microlamports", 0, 1_000_000_000,
+             "priority_fee_microlamports"),
+        ):
+            if key in patch:
+                value = int(float(patch[key]))
+                if not (lo <= value <= hi):
+                    return JSONResponse(
+                        {"error": f"{label} must be between {lo} and {hi}"},
+                        status_code=400,
+                    )
+                patch[key] = value
+    except (TypeError, ValueError):
+        return JSONResponse(
+            {"error": "settings values must be numeric"}, status_code=400)
+
+    settings = _update_live_settings(patch)
+    updated = _apply_live_settings(patch)
+    logger.info(f"[LIVE] Trade settings set from dashboard: {patch} "
+                f"({updated} active session(s) synced)")
+    return JSONResponse({
+        "status": "updated",
+        "settings": settings,
+        "sessions_synced": updated,
+    })
+
+
 @app.post("/api/live/buy_size")
 async def live_set_buy_size(body: dict = Body(...)):
-    """Push the dashboard's Live Trader "Buy Size (SOL)" input value.
+    """Legacy buy-size-only endpoint (kept for older dashboard builds).
 
-    This is the ONLY way the backend learns the live buy size — there is no
-    default anywhere.  The value is persisted, used by autofeed's server-side
-    session spawns, and hot-applied to every running live session so the
-    input field always stays authoritative.
+    Delegates to the unified trade-settings store so there is ONE source of
+    truth.  New dashboards post all four fields to /api/live/trade_settings.
     """
     try:
         size = float(body.get("buy_size"))
@@ -3589,16 +3756,8 @@ async def live_set_buy_size(body: dict = Body(...)):
             {"error": "buy_size must be > 0"}, status_code=400
         )
 
-    app.state.lt_buy_size = size
-    _save_live_buy_size(size)
-
-    # Keep every running session in sync with the field.
-    updated = 0
-    for session in list(_active_live_traders.values()):
-        trader = getattr(session, "trader", None)
-        if trader is not None:
-            trader.buy_size_sol = size
-            updated += 1
+    _update_live_settings({"buy_size": size})
+    updated = _apply_live_settings({"buy_size": size})
 
     logger.info(f"[LIVE] Buy size set from dashboard input field: {size} SOL "
                 f"({updated} active session(s) synced)")
@@ -3647,6 +3806,8 @@ async def live_trading_ws(
     private_key: str = Query(default=""),
     buy_size: Optional[float] = Query(default=None),
     slippage_bps: int = Query(default=1000),
+    buy_slippage_bps: Optional[int] = Query(default=None),
+    priority_fee_microlamports: Optional[int] = Query(default=None),
     skip_sim: bool = Query(default=True),
     params: str = Query(default="{}"),
     engine_version: int = Query(default=2),
@@ -3719,6 +3880,8 @@ async def live_trading_ws(
             private_key=private_key,
             buy_size=buy_size,
             slippage_bps=slippage_bps,
+            buy_slippage_bps=buy_slippage_bps,
+            priority_fee_microlamports=priority_fee_microlamports,
             skip_sim=skip_sim,
             engine_params=engine_params,
             engine_version=engine_version,
@@ -3849,18 +4012,32 @@ async def live_trading_ws(
                 msg_type = msg.get("type", "")
 
                 if msg_type == "update_config":
+                    # All four knobs are live-editable; invalid/missing values
+                    # are ignored (never fall back to a hard-coded size).
+                    patch = {}
                     if "buy_size" in msg:
-                        # Only a valid dashboard-supplied size is applied —
-                        # never a fallback default.
                         try:
                             v = float(msg["buy_size"])
                         except (TypeError, ValueError):
                             v = 0.0
                         if v > 0:
-                            session.trader.buy_size_sol = v
-                    if "slippage_bps" in msg:
-                        session.trader.slippage_bps = int(msg["slippage_bps"])
-                    # priority_fee is fixed at 100_000 micro-lamports (0.0001 SOL) — ignored
+                            patch["buy_size"] = v
+                    # `slippage_bps` is the legacy name for sell slippage.
+                    if "sell_slippage_bps" in msg:
+                        patch["sell_slippage_bps"] = msg["sell_slippage_bps"]
+                    elif "slippage_bps" in msg:
+                        patch["sell_slippage_bps"] = msg["slippage_bps"]
+                    if "buy_slippage_bps" in msg:
+                        patch["buy_slippage_bps"] = msg["buy_slippage_bps"]
+                    if "priority_fee_microlamports" in msg:
+                        patch["priority_fee_microlamports"] = \
+                            msg["priority_fee_microlamports"]
+                    if patch:
+                        applied = _apply_live_settings(patch, sessions=[session])
+                        if applied:
+                            logger.info(
+                                f"[LIVE] update_config {real_mint[:8]}… "
+                                f"applied to {applied} session fleet: {patch}")
                 elif msg_type == "manual_trade":
                     action = msg.get("action")
                     if action == "buy":

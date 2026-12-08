@@ -182,9 +182,8 @@ def run_backtest_batch(
     within the last ``last_days`` days before the moment the batch is run
     are included.
     """
-    # Fee is always fixed at 0.0001 SOL priority + 0.0 bribe = 0.0001 SOL/tx.
-    priority_fee = 0.0001
-    bribe_fee    = 0.0
+    # Fees come from the caller (dashboard tester fields / run_iteration);
+    # defaults preserve the historical 0.0001 SOL priority + 0 bribe.
     db_key = normalize_recordings_db(recordings_db)
     recordings = list_recordings(recordings_db=db_key)
     completed = [r for r in recordings if r.get("status") == "completed"]
@@ -337,9 +336,8 @@ def run_backtest(
     the DB (so results show up on the UI) but skips the heavy per-candle
     series insert, which is what batch mode uses.
     """
-    # Fee is always fixed at 0.0001 SOL priority + 0.0 bribe = 0.0001 SOL/tx.
-    priority_fee = 0.0001
-    bribe_fee    = 0.0
+    # Fees come from the caller (dashboard tester fields / run_iteration);
+    # defaults preserve the historical 0.0001 SOL priority + 0 bribe.
     db_key = normalize_recordings_db(recordings_db)
     recording = get_recording(recording_id, recordings_db=db_key)
     if not recording:

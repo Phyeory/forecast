@@ -316,17 +316,19 @@ BUY_SETTLE_POLL_S:       float = 0.4   # settle-loop iteration cadence (fast)
 # Jupiter outAmount inflated by slippage or a partial fill).
 QUOTE_RETRIES_PER_GROUP = 3          # fresh quotes fetched per sell attempt group
 NONSIMULATION_ABORT_CODES = frozenset({6024, 1, 0x1771})  # swallowed — handled by re-quote
-PRIORITY_FEE_ESCALATION  = [100_000, 100_000, 100_000, 100_000]  # micro-lamports — fixed 0.0001 SOL
-MAX_PRIORITY_FEE         = 100_000  # micro-lamports — 0.0001 SOL, never exceeded
+PRIORITY_FEE_ESCALATION  = [100_000, 100_000, 100_000, 100_000]  # DEPRECATED — kept for imports; LiveTrader.priority_fee_lamports is authoritative
+MAX_PRIORITY_FEE         = 100_000  # DEPRECATED — dashboard-configurable now
 
 # ── BUY SLIPPAGE BUDGET ───────────────────────────────────────────────────────
 # A BUY is broadcast exactly once — there is no retry, ever.  The slippage
 # budget is therefore the only lever that decides whether the one shot lands:
-# measured on-chain landing gaps (blockTime vs broadcast) need ~3500 bps to
-# cover the 97th percentile on thin pump.fun tokens; the historical default
+# measured landing gaps need ~3500 bps to cover the 97th percentile on thin
+# pump.fun tokens; the historical default
 # (1000–1500 bps) rejected landings that had actually executed on-chain,
-# leaving the wallet holding an untracked bag.  Sells keep the configurable
-# knob + escalation ladder below — they land in ~0.5–2 s and never failed.
+# leaving the wallet holding an untracked bag.  This is the DEFAULT budget —
+# the dashboard's "Buy Slippage (%)" field overrides it per session.
+# Sells keep the configurable knob + escalation ladder below — they land in
+# ~0.5–2 s and never failed.
 BUY_SLIPPAGE_BPS = 3500
 
 # ── BUY-FAILURE RE-ENTRY BLOCK ────────────────────────────────────────────────
@@ -557,7 +559,13 @@ class LiveTrader:
         # (via /ws/live query param or the /api/live/buy_size store).  A
         # hard-coded size must never be traded.
         buy_size_sol: float,
+        # Sell-side slippage knob (the ladder below escalates from it).
         slippage_bps: int = 1500,
+        # Buy-side one-shot budget.  3500 bps is the measured landing
+        # requirement (see BUY_SLIPPAGE_BPS); the dashboard may override it.
+        buy_slippage_bps: int = BUY_SLIPPAGE_BPS,
+        # Priority fee in micro-lamports per compute unit — the exact unit
+        # Jupiter's computeUnitPriceMicroLamports takes.  Dashboard-editable.
         priority_fee_lamports: int = 100_000,
         min_market_cap_usd: float = 3_000.0,
         # 2026-11-28 rug protection: the ABSOLUTE floor only catches collapses
@@ -621,7 +629,8 @@ class LiveTrader:
             meta={
                 "buy_size_sol": buy_size_sol,
                 "slippage_bps": slippage_bps,
-                "buy_slippage_bps": BUY_SLIPPAGE_BPS,
+                "buy_slippage_bps": buy_slippage_bps,
+                "priority_fee_microlamports": priority_fee_lamports,
                 "engine_version": engine_version,
                 "engine_kwargs": engine_kwargs,
                 "min_market_cap_usd": min_market_cap_usd,
@@ -661,10 +670,12 @@ class LiveTrader:
             pass
         self.buy_size_sol = buy_size_sol
         self.slippage_bps = slippage_bps
-        # Buy-side budget is a fixed constant (BUY_SLIPPAGE_BPS): the sell-side
-        # knob/ladder below must never silently narrow the one-shot buy window.
-        self.buy_slippage_bps = BUY_SLIPPAGE_BPS
-        self.priority_fee_lamports = 100_000  # fixed: 0.0001 SOL per transaction
+        # Both fee knobs are dashboard-configurable (defaults preserve the
+        # historical constants: 3500 bps buy budget, 100_000 µ-lamports/CU).
+        self.buy_slippage_bps = (BUY_SLIPPAGE_BPS if buy_slippage_bps is None
+                                 else max(0, int(buy_slippage_bps)))
+        self.priority_fee_lamports = (100_000 if priority_fee_lamports is None
+                                      else max(0, int(priority_fee_lamports)))
         self.skip_simulation = skip_simulation
 
         # ── Market-cap safety floor ───────────────────────────────────────
@@ -1439,7 +1450,7 @@ class LiveTrader:
         """Fetch a Jupiter swap quote via the Swap API v1 with fast hedged fallback.
 
         slippage_bps overrides the instance knob (the buy path pins its own
-        BUY_SLIPPAGE_BPS budget; sells use self.slippage_bps so the sell
+        buy_slippage_bps budget; sells use self.slippage_bps so the sell
         escalation ladder keeps working).
         """
         params = {
@@ -2245,7 +2256,11 @@ class LiveTrader:
             # actually needed ≈0.0131+ SOL, so every fresh-mint buy failed
             # on-chain with Custom:1 and burned the priority fee each time.
             first_buy = self._session_first_buy
-            gas_floor = 0.00025
+            # Base fee (5k lamports) + the configured priority fee at a ~200k
+            # compute-unit budget; the floor keeps the historical 0.00025 SOL
+            # estimate at the default 100_000 µ-lamports/CU.
+            _priority_sol = (self.priority_fee_lamports * 200_000 / 1e6) / 1e9
+            gas_floor = max(0.00025, 0.000005 + _priority_sol)
             rent_floor = 0.0034 if first_buy else 0.0
             required_sol = self.buy_size_sol + gas_floor + rent_floor
             # 2026-09-28 consolidation: subtract sibling sessions' pending-buy
@@ -2272,7 +2287,7 @@ class LiveTrader:
             self._sol_reserved = required_sol
 
             # ── Single quote → swap → broadcast (NO retry) ───────────────────
-            fee = PRIORITY_FEE_ESCALATION[0]
+            fee = self.priority_fee_lamports
 
             quote = await self._get_quote(WSOL_MINT, self.token_mint, amount_lam,
                                           slippage_bps=self.buy_slippage_bps)
@@ -3211,7 +3226,8 @@ class LiveTrader:
               Selling more tokens than the wallet actually holds (usually from
               cached buy-quote outAmount inflated by slippage / partial fill)
               is the root cause of `Custom: 6024` on Pump.fun.
-          3.  Priority-fee escalation per group.
+          3. Priority fee per group (the dashboard-configured
+              `priority_fee_lamports`, re-broadcast unchanged on retries).
           4.  Slippage escalation ladder: 1x → 1.5x → 2x → 2.5x of the
               configured `slippage_bps` (capped at 9000 bps) — panicked markets
               need wider slippage bands rather than a failed TX.
@@ -3496,9 +3512,7 @@ class LiveTrader:
 
             while True:  # grouped-retry — never give up while wallet still holds tokens
                 attempt_group += 1
-                fee = PRIORITY_FEE_ESCALATION[
-                    min(attempt_group - 1, len(PRIORITY_FEE_ESCALATION) - 1)
-                ]
+                fee = self.priority_fee_lamports
                 logger.info(
                     f"[SELL] Attempt group {attempt_group} "
                     f"(fee={fee} micro-lamports, slippage={self.slippage_bps} bps)"

@@ -201,8 +201,8 @@ class ForwardTester:
         self.engine = create_engine(engine_version, **engine_kwargs)
         self.balance = starting_balance
         self.buy_size_sol = buy_size_sol
-        self.priority_fee = 0.0001   # fixed: 0.0001 SOL per transaction
-        self.bribe_fee = 0.0          # fixed: no bribe fee
+        self.priority_fee = float(priority_fee)   # SOL per transaction
+        self.bribe_fee = float(bribe_fee)          # SOL per transaction (0 = none)
         self.slippage_pct = slippage_pct
         # iter66: execution-level calibration offsets (default 0.0 = OFF)
         self.exec_offset_pct_buy = float(exec_offset_pct_buy)
