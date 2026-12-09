@@ -1,0 +1,3 @@
+{"t": 1796777749.4786975, "ts": "2026-12-09T00:55:49Z", "event": "order_status", "symbol": "ADBE", "order_id": "de0d2bcf-98ab-487c-9b6a-a23d14316b14", "status": "filled", "filled_qty": 1.0, "avg_price": 214.85, "reason": "state_sync"}
+{"t": 1796777749.5123794, "ts": "2026-12-09T00:55:49Z", "event": "order_status", "symbol": "MSTR", "order_id": "1a63db90-8fed-4aaa-9408-7dd82dda5eba", "status": "filled", "filled_qty": 10.0, "avg_price": 65.48, "reason": "state_sync"}
+{"t": 1796777749.5623207, "ts": "2026-12-09T00:55:49Z", "event": "order_status", "symbol": "META", "order_id": "e3206f38-a1cc-4098-8af6-67537ca8a060", "status": "filled", "filled_qty": 1.0, "avg_price": 658.11, "reason": "state_sync"}
