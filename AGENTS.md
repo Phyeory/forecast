@@ -195,10 +195,12 @@ graph TD
   starve the queue. **Pulse discovery (2026-12-08, replaces GMGN):** three
   surfaces feed one watch buffer — GeckoTerminal `new_pools` (public, no key; every
   new Solana pool, 1 page per 30 s, filtered to `pumpswap`, ~20-40 s indexer lag),
-  PumpPortal `subscribeMigration` (instant pump.fun graduations), and a slow
-  GeckoTerminal `trending_pools?duration=1h` backfill (10 min cadence, ≤6 h old)
-  that recovers movers created while the backend was offline or pushed off page 1
-  by a launch burst (the 5-hour-old $1M-volume 26fF case). Watch expiry is measured
+  PumpPortal `subscribeMigration` (instant pump.fun graduations), and a
+  ROTATING one-board-per-30 s backfill across `trending_pools` 1h p1/p2, 6h p1,
+  24h p1 and `pools?sort=h24_volume_usd_desc` p1/p2 (≤6 h old). The old
+  single-board backfill (1h page 1 only) starved after its first burst —
+  measured 2026-12-08: 3 feeds in the first tick then zero for 6+ minutes, and
+  the one token the user's run fed (BXBL) was sitting on page 2. Watch expiry is measured
   from OUR first-seen time (2 h), not token age; `max_migrated_age_minutes` stays 0
   (no cap) so a still-hot older migration can be fed. Per-mint enrichment is
   DexScreener (mcap/liq/1h volume/1h swaps/1h+5m change) + RugCheck
@@ -206,9 +208,48 @@ graph TD
   with BOTH. GeckoTerminal's public quota is bursty — poll 1 page/30 s and back off
   90 s on HTTP 429; never add a second discovery poll. Cheap gates: mcap ≥$20k,
   liq ≥$5k, vol1h ≥$25k, swaps1h ≥300, holders ≥400, age ≥2 min, chase caps
-  +300% 1h / +25% 5m (all auto-tune-aware). Only `pump_amm`/`pumpswap` pools are
+  +300% 1h / +25% 5m (all auto-tune-aware). **Current-flow gate (2026-12-09,
+  user: feeds were "barely any volume or motion")**: the 1 h floors are
+  CUMULATIVE, so a token whose pump was 30-40 min ago and has since gone quiet
+  still passed them and recorded a dead tape. The pulse now also enforces the
+  same frozen policy on the 5-minute window — DexScreener `volume.m5` ≥
+  effective vol1h floor ÷12 and `txns.m5` swaps ≥ effective swaps1h floor ÷12
+  (explicit overrides `min_live_volume_5m_usd` / `min_live_swaps_5m`; 0 =
+  derive; missing m5 keys are a shape failure, fail-closed). Only `pump_amm`/`pumpswap` pools are
   admitted: the tape/calibration parser prices PumpSwap vaults. The organic screen
   and tape probe remain the quality decision; the pulse only guarantees coverage.
+  **No-motion stop DISABLED (user directive 2026-12-09)** — live sessions pass
+  `no_motion_stop_seconds=0`; the `no_trade_volume` stop (180 s without a REAL
+  trade while flat) remains the dead-tape terminator.
+  **Axiom-style filters (user config 2026-12-08)** are the screen defaults:
+  mcap ≥$20k, dev ≤12% on the **raw mint-creator holding** (Poppy's Axiom row
+  showed dev 0% while its creator wallet held 38.44% on-chain — that bag dumped
+  the token −82% / liq→0 within 20 min, so the raw balance is authoritative;
+  `exclude_creator_holdings` is opt-in and defaults False), insiders
+  (launch-window co-buy supply) ≤10%, "Active Viewers ≥40" translated to ≥40
+  unique traders in the pool's 1h Gecko snapshot, and a "100% bundle"
+  translation: ≥80% of the visible top-10 wallets inside any coordination set
+  rejects (`bundle_holders_8/10` — BITCAT/RWA/BXBL).  Top-10 and bundle-supply
+  fields are left loose per the user's blank Axiom fields; the union cap (35%)
+  remains as the price-control guard.  **Direct PumpSwap pools** (no pumpfun
+  curve pair, mint not ending "pump") must be ≥6 h old
+  (`pulse_direct_pool_min_age_hours`): UBF/BXBL were <2 h and rugged −68/−80%.
+  All knobs are hot-swappable and exposed in the dashboard's Axiom-filters
+  section.
+  **Tape-probe sample override:** a pool doing >1k swaps/1h gets a 20 s
+  newest-200 scan; `thin_tape_N`/`single_actor_tape_N` on that truncated sample
+  are ignored when the candidate already has ≥1,000 swaps and ≥$100k/1h
+  (RUMORS: 17 swaps in the sample, 23k tx/1h).  Dust-farm and top-wallet
+  reasons are never overridden.
+  **Dashboard HTML defaults** are now 20000/5000/400; the old 75000/15000/750
+  values were still hardcoded and got pushed when a tab toggled autofeed
+  before the first status snapshot — the usual "feed is starved" cause.
+  The autofeed config is dashboard-pushed, so start() writes a `__config__` audit
+  event (gates + screen params) and logs **STALE GATES** if the GMGN-era
+  75k/15k/750 floors arrive from an old tab (backend pulse defaults are
+  20k/5k/400) — that is the usual cause of a "starved" pulse. Candidate rows now
+  carry `verdict` (fed / rejected:screen / rejected:tape / queued) so a rejected
+  rug in the panel cannot be mistaken for a feed.
 - **`pumpfun_client.py`** — mint/pool resolution + streaming (PumpPortal WS, pump.fun REST,
   RPC `accountSubscribe` vault-diff, DexScreener), `Semaphore(8)`. FD-leak fix (4731969):
   `stop()` force-closes the aiohttp session — do not remove. Hub resolves per-mint

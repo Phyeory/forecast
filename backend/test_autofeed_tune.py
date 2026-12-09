@@ -170,8 +170,9 @@ def _pair(**over):
         "dexId": "pumpswap",
         "marketCap": 200_000.0,
         "liquidity": {"usd": 20_000.0},
-        "volume": {"h1": 50_000.0},
-        "txns": {"h1": {"buys": 900, "sells": 600}},
+        "volume": {"h1": 50_000.0, "m5": 25_000.0},
+        "txns": {"h1": {"buys": 900, "sells": 600},
+                 "m5": {"buys": 500, "sells": 400}},
         "priceChange": {"h1": 10.0, "m5": 2.0},
         "pairCreatedAt": int((now - 600) * 1000),
         "baseToken": {"address": "Mint" + "x" * 32,
@@ -190,18 +191,18 @@ def test_pulse_cheap_gate_uses_effective_gates():
     }
     entry = {"created_at": time.time() - 600}
     # hot venue: 25k × 1.5 = 37.5k volume floor
-    assert feed._pulse_cheap_ok(_pair(volume={"h1": 40_000.0}),
+    assert feed._pulse_cheap_ok(_pair(volume={"h1": 40_000.0, "m5": 25_000.0}),
                                 entry, time.time()) is True
-    assert feed._pulse_cheap_ok(_pair(volume={"h1": 35_000.0}),
+    assert feed._pulse_cheap_ok(_pair(volume={"h1": 35_000.0, "m5": 25_000.0}),
                                 entry, time.time()) is False
 
 
 def test_pulse_cheap_gate_disabled_matches_user_gates():
     feed = make_feed(auto_tune_enabled=False)
     entry = {"created_at": time.time() - 600}
-    assert feed._pulse_cheap_ok(_pair(volume={"h1": 30_000.0}),
+    assert feed._pulse_cheap_ok(_pair(volume={"h1": 30_000.0, "m5": 25_000.0}),
                                 entry, time.time()) is True
-    assert feed._pulse_cheap_ok(_pair(volume={"h1": 20_000.0}),
+    assert feed._pulse_cheap_ok(_pair(volume={"h1": 20_000.0, "m5": 25_000.0}),
                                 entry, time.time()) is False
 
 

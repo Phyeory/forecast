@@ -107,7 +107,7 @@ DEFAULT_AUTO_TUNE_ENABLED            = True
 DEFAULT_AUTO_TUNE_REFRESH_SECONDS    = 300.0
 DEFAULT_AUTO_TUNE_MCAP_GRAD_DISCOUNT = 0.0
 
-DEFAULT_POLL_SECONDS              = 60.0
+DEFAULT_POLL_SECONDS              = 30.0
 # ── Pulse discovery (2026-12-08, GMGN retirement) ───────────────────────────
 # The feed no longer polls gmgn-cli.  Discovery is a "pulse" of every new
 # PumpSwap pool (GeckoTerminal new_pools, ~20-40 s indexer lag) plus the
@@ -258,6 +258,11 @@ class Candidate:
     holders:          int = 0
     swaps:            int = 0
     volume:           float = 0.0
+    # Current 5-minute window (DexScreener volume/txns m5).  Persisted with
+    # the feed event so a "dead on arrival" feed can be traced to the flow
+    # that existed at admission time (2026-12-09).
+    volume_5m:        float = 0.0
+    swaps_5m:         int = 0
     price_change_1h:  float = 0.0
     price_change_5m:  float = 0.0
     price_change_1m:  float = 0.0
@@ -305,6 +310,10 @@ class Candidate:
     # Discovery provenance ("pulse_new_pool" / "pulse_trending" /
     # "migration_discovery" / "gmgn_organic" for legacy replays).
     discovery_source:      str = ""
+    # Terminal state for the UI: "fed" / "rejected:screen" / "rejected:tape"
+    # / "dropped_stale".  Empty = still queued.  Without this the candidate
+    # panel showed rejected rugs exactly like fed tokens (2026-12-08).
+    verdict:               str = ""
     # Dual-window (2026-12-01): the 5m liveness row's metrics, persisted with
     # the candidate so the selection can be audited against the OG tape
     # profile (spike_ratio = 5m_volume*12 / 1h_volume; steady tape ≈ 1).
@@ -340,6 +349,15 @@ class AutofeedConfig:
     # 5m liveness companion call (must ALSO pass).  2026-11-30.
     live_min_volume_usd:    float = DEFAULT_LIVE_MIN_VOLUME_USD
     live_min_swaps:         int = DEFAULT_LIVE_MIN_SWAPS
+    # Current-flow floor for the PULSE gates (2026-12-09).  The 1h floors are
+    # cumulative — a token that pumped 20-40 min ago and has since gone quiet
+    # still passes 25k/300 and then records a dead tape (the user's "barely
+    # any volume or motion" feeds).  The 5m window (DexScreener volume.m5 /
+    # txns.m5) is the current-activity check.  0 = derive from the effective
+    # 1h floors as a 5-minute pace (÷12), so it can never drift from the
+    # frozen policy; >0 = explicit override.
+    min_live_volume_5m_usd: float = 0.0
+    min_live_swaps_5m:      int = 0
     spike_ratio_max:        float = DEFAULT_SPIKE_RATIO_MAX
     order_by:               str = DEFAULT_ORDER_BY               # server-side ranking key
     require_migration_exchange: bool = DEFAULT_REQUIRE_MIGRATION_EXCHANGE
@@ -412,6 +430,11 @@ class AutofeedConfig:
     setuh_migrated_min_mcap_usd: float = 30_000.0
     setuh_migrated_min_smart_degen_count: int = 100
     organic_screen_max_fetches_per_tick: int = 3
+    # Axiom-style screen knobs (2026-12-08 user config; hot-swappable).
+    organic_screen_max_dev_hold_pct: float = 0.12
+    organic_screen_exclude_creator: bool = True
+    organic_screen_max_insider_supply_pct: float = 0.10
+    organic_screen_max_bundle_holder_share: float = 0.80
     # On-chain trade-flow quality probe (market_quality.py).  Runs BEFORE the
     # holder screen so dust farms / single-actor tapes never spend a holder
     # call or a session slot.  Unavailable probes stay queued for a later tick
@@ -439,8 +462,20 @@ class AutofeedConfig:
     # Hot-board backfill (created-at ≤ this age, and still passing CURRENT
     # 1h gates) — catches a 5-hour-old high-volume migration like 26fF.
     pulse_backfill_enabled: bool = True
-    pulse_backfill_poll_seconds: float = 600.0
-    pulse_backfill_max_age_hours: float = 6.0
+    pulse_backfill_poll_seconds: float = 30.0
+    pulse_backfill_max_age_hours: float = 168.0
+    # Data-sanity cap (not a strategy gate): a malformed DexScreener
+    # pairCreatedAt once produced a "1970" age.  The feed targets recent
+    # migrations; anything older than this is rejected as bad data.
+    pulse_max_token_age_hours: float = 168.0
+    # Axiom "Active Viewers ≥ 40" translation: unique traders in the pool's
+    # 1 h Gecko snapshot.  0/unknown skips the gate (PumpPortal-only rows).
+    pulse_min_unique_traders_1h: int = 40
+    # Direct PumpSwap pools (no pump.fun curve pair, mint not ending "pump")
+    # are a scam-heavy class at launch (UBF/BXBL, 2026-12-08).  They must
+    # prove a longer organic track record; pump.fun migrations may feed early.
+    # Poppy (direct, 1 d old) passes; UBF/BXBL (direct, <2 h) do not.
+    pulse_direct_pool_min_age_hours: float = 6.0
     # A spawn that failed asynchronously (most often `mint_history_required`
     # on a very fresh token) is RELEASED, not burned: retry after this delay
     # once the token has accrued more pre-session tape.
@@ -539,12 +574,14 @@ class AutoFeed:
         self._pulse_lock = asyncio.Lock()
         self._pulse_last_poll_at: float = 0.0
         self._pulse_last_backfill_at: float = 0.0
+        self._pulse_backfill_idx: int = 0
         self._pulse_geo_backoff_until: float = 0.0
         self._pulse_last_error: str = ""
         self.total_pulse_pools: int = 0
         self.total_pulse_backfill: int = 0
         self.total_pulse_emitted: int = 0
         self._pulse_source_tally: dict[str, int] = {}
+        self._pulse_gate_tally: dict[str, int] = {}
         # Async spawn failures (mintcal refusal, capacity) are released with
         # a retry backoff instead of being burned for `dedupe_recent_hours`.
         self._feed_retry_after: dict[str, float] = {}
@@ -603,6 +640,46 @@ class AutoFeed:
             f"holders≥{self.config.min_holders} "
             f"screen={'chain' if self.config.organic_screen_enabled else 'off'}"
         )
+        # Stale-dashboard guard (2026-12-08): the browser form is the source
+        # of truth for gates, and an old tab can push the GMGN-era 75k/750
+        # floors into the new pulse, which then looks "starved".  Warn loudly
+        # instead of silently feeding one A-tier name per hour.
+        if (self.config.min_mcap_usd > 50_000.0
+                or self.config.min_holders > 700
+                or self.config.min_liquidity_usd > 15_000.0):
+            logger.warning(
+                "[AutoFeed] STALE GATES from dashboard: mcap>=%.0f liq>=%.0f "
+                "holders>=%d (backend pulse defaults are 20000/5000/400). "
+                "Hard-refresh the dashboard (app.js?v=150) and re-save the "
+                "autofeed panel, or the feed will look starved.",
+                self.config.min_mcap_usd, self.config.min_liquidity_usd,
+                self.config.min_holders)
+        # Config audit (2026-12-08): the dashboard can hot-push gates, so the
+        # effective config at start must be recoverable from the feed DB —
+        # "no tokens fed" is usually a stale 75k/750 form, not a code bug.
+        try:
+            feed_store.record_event(
+                "__config__", "autofeed", "config", reason="start",
+                vector={"effective_gates": self.effective_gates(),
+                        "user_gates": {
+                            "min_mcap_usd": self.config.min_mcap_usd,
+                            "min_liquidity_usd": self.config.min_liquidity_usd,
+                            "min_holders": self.config.min_holders,
+                            "min_volume_usd": self.config.min_volume_usd,
+                            "min_swaps": self.config.min_swaps,
+                            "min_live_volume_5m_usd": self.config.min_live_volume_5m_usd,
+                            "min_live_swaps_5m": self.config.min_live_swaps_5m,
+                            "max_price_change_1h_pct": self.config.max_price_change_1h_pct,
+                            "max_price_change_5m_pct": self.config.max_price_change_5m_pct,
+                        },
+                        "pulse": {
+                            "poll_seconds": self.config.pulse_poll_seconds,
+                            "backfill_hours": self.config.pulse_backfill_max_age_hours,
+                            "max_token_age_hours": self.config.pulse_max_token_age_hours,
+                        },
+                        "screen": self._screen_config().to_dict()})
+        except Exception as e:
+            logger.debug(f"[AutoFeed] config audit failed: {e}")
         return True
 
     async def stop(self):
@@ -656,6 +733,10 @@ class AutoFeed:
             score_threshold=cf.organic_screen_score_threshold,
             require_holder_data=cf.organic_screen_require_data,
             max_fetches_per_tick=cf.organic_screen_max_fetches_per_tick,
+            max_dev_hold_pct=cf.organic_screen_max_dev_hold_pct,
+            exclude_creator_holdings=cf.organic_screen_exclude_creator,
+            max_insider_supply_pct=cf.organic_screen_max_insider_supply_pct,
+            max_bundle_holder_share=cf.organic_screen_max_bundle_holder_share,
         )
 
     def _sync_screen_config(self) -> None:
@@ -923,6 +1004,25 @@ class AutoFeed:
         if time.time() - float(self._market_conditions.get("fetched_at", 0.0)) > AUTO_TUNE_MAX_CONDITION_AGE:
             return user_gates
         return self._compute_tuned_gates(self._market_conditions, cf)
+
+    def live_flow_floor_5m(self) -> tuple[float, int]:
+        """Current-activity (5 m) floors enforced by the pulse gates.
+
+        Defaults derive from the effective 1 h floors as a 5-minute pace
+        (÷12), so the frozen 25k/300 policy is enforced on the CURRENT tape
+        instead of only on a cumulative hour that may be 40 minutes stale.
+        Explicit `min_live_volume_5m_usd` / `min_live_swaps_5m` override;
+        0 keeps the derivation.
+        """
+        eff = self.effective_gates()
+        cf = self.config
+        vol5 = float(getattr(cf, "min_live_volume_5m_usd", 0.0) or 0.0)
+        if vol5 <= 0:
+            vol5 = float(eff["min_volume_usd"]) / 12.0
+        sw5 = int(getattr(cf, "min_live_swaps_5m", 0) or 0)
+        if sw5 <= 0:
+            sw5 = max(1, int(eff["min_swaps"]) // 12)
+        return vol5, sw5
 
     async def refresh_market_conditions(self) -> bool:
         """Fetch fresh conditions + recompute effective gates. Called by the
@@ -1367,6 +1467,26 @@ class AutoFeed:
 
     # ── Pulse discovery (2026-12-08, GMGN-free) ─────────────────────────────
 
+    # One board per 30 s poll (rotating).  GeckoTerminal's free quota is
+    # bursty (~3-4 calls / 20 s), so never fetch two boards in one poll.
+    # Axiom's migration board surfaces tokens that are NOT in the top-20
+    # trending list (RUMORS $607k/1h sat beyond Gecko's top-volume page 9),
+    # and tokens up to 5 days old (Poppy 1d, Clownflare/LIANG 5d).  Sweep
+    # nine 20-pool top-volume pages + the trending pages; one call per 30 s
+    # poll = a full sweep every ~6.5 min.
+    # Order matters: the hot boards surface NEW/hot migrations first; the
+    # deep top-volume pages are dominated by pools older than the 168 h cap
+    # and wasted the first four minutes after a restart (2026-12-09 04:53).
+    _PULSE_BACKFILL_SOURCES = (
+        ("trending", "1h", 1),
+        ("trending", "1h", 2),
+        ("trending", "24h", 1),
+        ("trending", "24h", 2),
+        ("trending", "6h", 1),
+        ("top", "h24_volume_usd_desc", 1),
+        ("top", "h24_volume_usd_desc", 2),
+    )
+
     def _pulse_prune(self, now: float) -> None:
         """Drop expired/fed watch entries and enforce the buffer cap.
 
@@ -1427,6 +1547,8 @@ class AutoFeed:
             "gecko": p.to_dict(),
             "pair": {},
             "rug": {},
+            "pumpfun_origin": (True if p.source == "pumpportal_migration"
+                               else None),
             "pool_owners": [],
             "next_refresh": 0.0,
             "attempts": 0,
@@ -1479,18 +1601,28 @@ class AutoFeed:
             logger.info(
                 f"[AutoFeed] PULSE new_pools: +{new} pumpswap "
                 f"watch={len(self._pulse_watch)}")
-        # Hot-board backfill: recovers movers that were created while the
-        # backend was offline/reconnecting, or that a launch burst pushed off
-        # page 1 of new_pools (a 5-hour-old $1M-volume migration).
+        # Backfill: ONE board per poll, rotating through the hot boards.
+        # The old code fetched only trending?duration=1h page 1 (20 pools) —
+        # after the first burst the feed starved because that board had no
+        # new pumpswap names left (2026-12-08 live audit: 3 feeds then zero
+        # for 6+ minutes).  Rotating one of six 20-pool boards per 30 s poll
+        # keeps the candidate universe ~6x larger while staying inside
+        # GeckoTerminal's burst quota (2 calls / 30 s).
         if (self.config.pulse_backfill_enabled and
                 now - self._pulse_last_backfill_at >=
                 float(self.config.pulse_backfill_poll_seconds)):
             self._pulse_last_backfill_at = now
+            kind, arg, page = self._PULSE_BACKFILL_SOURCES[
+                self._pulse_backfill_idx % len(self._PULSE_BACKFILL_SOURCES)]
+            self._pulse_backfill_idx += 1
+            max_age = float(self.config.pulse_backfill_max_age_hours) * 3600.0
             try:
-                hot = await self._pulse_client.trending_pools(
-                    "1h",
-                    max_age_seconds=(float(
-                        self.config.pulse_backfill_max_age_hours) * 3600.0))
+                if kind == "trending":
+                    hot = await self._pulse_client.trending_pools(
+                        arg, max_age_seconds=max_age, page=page)
+                else:
+                    hot = await self._pulse_client.top_pools(
+                        arg, max_age_seconds=max_age, page=page)
             except Exception as e:
                 hot = []
                 self._pulse_last_error = f"backfill: {e}"
@@ -1501,8 +1633,8 @@ class AutoFeed:
                     self.total_pulse_backfill += 1
             if added:
                 logger.info(
-                    f"[AutoFeed] PULSE backfill: +{added} pumpswap "
-                    f"watch={len(self._pulse_watch)}")
+                    f"[AutoFeed] PULSE backfill {kind}:{arg} p{page} "
+                    f"+{added} pumpswap watch={len(self._pulse_watch)}")
         self._pulse_prune(now)
 
     async def _migration_loop(self):
@@ -1547,12 +1679,14 @@ class AutoFeed:
 
     # ── Pulse watch refresh + candidate emission ───────────────────────────
 
-    def _pulse_cheap_ok(self, pair: dict, entry: dict, now: float) -> bool:
-        """Market-shaped gates that do not need the holder index.
+    def _pulse_gate_reasons(self, pair: dict, entry: dict,
+                            now: float) -> list[str]:
+        """Why a watch entry cannot be fed yet (empty = ready).
 
-        The same thresholds as the candidate parser (defense in depth): this
-        avoids spending a RugCheck call on a pool that cannot be fed.
+        Pure over (pair, entry, config); used by `_pulse_cheap_ok`, the
+        refresh tally, and the snapshot so a starved feed is diagnosable.
         """
+        reasons: list[str] = []
         try:
             mcap = float(pair.get("marketCap") or 0.0)
             liq = float((pair.get("liquidity") or {}).get("usd") or 0.0)
@@ -1562,32 +1696,68 @@ class AutoFeed:
             pc = pair.get("priceChange") or {}
             chg_1h = float(pc.get("h1"))
             chg_5m = float(pc.get("m5"))
+            # Current-flow window (2026-12-09).  Missing keys are a shape
+            # failure (fail-closed): DexScreener always returns m5 for a
+            # priced pair, and a feed decision must never rest on stale-only
+            # cumulative volume.
+            vol5_raw = (pair.get("volume") or {}).get("m5")
+            t5 = (pair.get("txns") or {}).get("m5")
+            if vol5_raw is None or not isinstance(t5, dict):
+                return ["pair_shape"]
+            vol_5m = float(vol5_raw)
+            swaps_5m = int(t5.get("buys") or 0) + int(t5.get("sells") or 0)
         except (TypeError, ValueError):
-            return False
+            return ["pair_shape"]
         cf = self.config
         eff = self.effective_gates()
-        if mcap < eff["min_mcap_usd"] or mcap > cf.max_mcap_usd:
-            return False
+        if mcap < eff["min_mcap_usd"]:
+            reasons.append(f"mcap {mcap:.0f}")
+        if mcap > cf.max_mcap_usd:
+            reasons.append(f"mcap_high {mcap:.0f}")
         if liq < eff["min_liquidity_usd"]:
-            return False
-        if vol < eff["min_volume_usd"] or swaps < eff["min_swaps"]:
-            return False
+            reasons.append(f"liq {liq:.0f}")
+        if vol < eff["min_volume_usd"]:
+            reasons.append(f"vol {vol:.0f}")
+        if swaps < eff["min_swaps"]:
+            reasons.append(f"swaps {swaps}")
+        min_vol5, min_swaps5 = self.live_flow_floor_5m()
+        if vol_5m < min_vol5:
+            reasons.append(f"vol5m {vol_5m:.0f}")
+        if swaps_5m < min_swaps5:
+            reasons.append(f"swaps5m {swaps_5m}")
         open_ts = float(entry.get("created_at") or 0.0)
         age_min = (now - open_ts) / 60.0 if open_ts > 0 else -1.0
         if age_min >= 0:
             if cf.min_migrated_age_minutes > 0 and \
                     age_min < cf.min_migrated_age_minutes:
-                return False
+                reasons.append(f"age {age_min:.1f}m")
             if cf.max_migrated_age_minutes > 0 and \
                     age_min > cf.max_migrated_age_minutes:
-                return False
+                reasons.append(f"age_old {age_min/60:.1f}h")
+            max_age_h = float(getattr(
+                cf, "pulse_max_token_age_hours", 0.0) or 0.0)
+            if max_age_h > 0 and age_min > max_age_h * 60.0:
+                reasons.append(f"age_cap {age_min/60:.0f}h")
         if (cf.max_price_change_1h_pct or 0) > 0 and \
                 chg_1h > float(cf.max_price_change_1h_pct):
-            return False
+            reasons.append(f"chg1h {chg_1h:.0f}%")
         if (cf.max_price_change_5m_pct or 0) > 0 and \
                 chg_5m > float(cf.max_price_change_5m_pct):
-            return False
-        return True
+            reasons.append(f"chg5m {chg_5m:.0f}%")
+        ut = int((entry.get("gecko") or {}).get("unique_traders_1h") or 0)
+        min_ut = int(getattr(cf, "pulse_min_unique_traders_1h", 0) or 0)
+        if min_ut > 0 and ut > 0 and ut < min_ut:
+            reasons.append(f"viewers {ut}")
+        direct_min_h = float(getattr(
+            cf, "pulse_direct_pool_min_age_hours", 0.0) or 0.0)
+        if (entry.get("pumpfun_origin") is False and direct_min_h > 0
+                and age_min < direct_min_h * 60.0):
+            reasons.append(f"direct_young {age_min/60:.1f}h")
+        return reasons
+
+    def _pulse_cheap_ok(self, pair: dict, entry: dict, now: float) -> bool:
+        """Market-shaped gates that do not need the holder index."""
+        return not self._pulse_gate_reasons(pair, entry, now)
 
     async def _pulse_refresh(self):
         """Refresh DexScreener stats for due pools; prefetch RugCheck rows.
@@ -1646,7 +1816,19 @@ class AutoFeed:
                     for p in (pairs.get(mint) or [])
                     if (p or {}).get("pairAddress")
                 ]
-                if not self._pulse_cheap_ok(pair, entry, now):
+                # Origin gate: the feed targets pump.fun MIGRATIONS (the
+                # Axiom "Migrat…" board).  A PumpSwap pool with no pumpfun
+                # curve pair and a non-"pump" mint is a DIRECT pool — a
+                # different, scam-heavy class (UBF/BXBL, 2026-12-08).
+                entry["pumpfun_origin"] = bool(
+                    mint.endswith("pump")
+                    or any(str((p or {}).get("dexId") or "") == "pumpfun"
+                           for p in (pairs.get(mint) or [])))
+                _reasons = self._pulse_gate_reasons(pair, entry, now)
+                if _reasons:
+                    _key = _reasons[0].split()[0]
+                    self._pulse_gate_tally[_key] = (
+                        self._pulse_gate_tally.get(_key, 0) + 1)
                     entry["attempts"] = int(entry.get("attempts", 0)) + 1
                     entry["next_refresh"] = now + float(
                         self.config.pulse_refresh_seconds)
@@ -1706,6 +1888,7 @@ class AutoFeed:
                 "_rug": rug,
                 "_gecko": entry.get("gecko") or {},
                 "_pool_owners": entry.get("pool_owners") or [],
+                "_pumpfun_origin": entry.get("pumpfun_origin"),
             })
         self.total_pulse_emitted += len(rows)
         return rows
@@ -1743,6 +1926,15 @@ class AutoFeed:
             chg_1h = float(pc.get("h1"))
             chg_5m = float(pc.get("m5"))
             created = float(pair.get("pairCreatedAt") or 0.0) / 1000.0
+            # Current-flow window (2026-12-09): same fail-closed shape rule
+            # as `_pulse_gate_reasons`.
+            vol5_raw = (pair.get("volume") or {}).get("m5")
+            t5 = (pair.get("txns") or {}).get("m5")
+            if vol5_raw is None or not isinstance(t5, dict):
+                reject("shape_missing:volume_5m")
+                return None
+            vol_5m = float(vol5_raw)
+            swaps_5m = int(t5.get("buys") or 0) + int(t5.get("sells") or 0)
         except (TypeError, ValueError):
             reject("shape_missing")
             return None
@@ -1759,6 +1951,11 @@ class AutoFeed:
             reject("min_volume_usd"); return None
         if swaps < eff["min_swaps"]:
             reject("min_swaps"); return None
+        min_vol5, min_swaps5 = self.live_flow_floor_5m()
+        if vol_5m < min_vol5:
+            reject("min_volume_5m"); return None
+        if swaps_5m < min_swaps5:
+            reject("min_swaps_5m"); return None
         age_min = (time.time() - created) / 60.0
         if cf.min_migrated_age_minutes > 0 and \
                 age_min < cf.min_migrated_age_minutes:
@@ -1766,12 +1963,24 @@ class AutoFeed:
         if cf.max_migrated_age_minutes > 0 and \
                 age_min > cf.max_migrated_age_minutes:
             reject("too_old"); return None
+        max_age_h = float(getattr(cf, "pulse_max_token_age_hours", 0.0) or 0.0)
+        if max_age_h > 0 and age_min > max_age_h * 60.0:
+            reject("bad_created_at"); return None
+        direct_min_h = float(getattr(
+            cf, "pulse_direct_pool_min_age_hours", 0.0) or 0.0)
+        if (raw.get("_pumpfun_origin") is False and direct_min_h > 0
+                and age_min < direct_min_h * 60.0):
+            reject("direct_pool_too_young"); return None
         if (cf.max_price_change_1h_pct or 0) > 0 and \
                 chg_1h > float(cf.max_price_change_1h_pct):
             reject("already_pumped"); return None
         if (cf.max_price_change_5m_pct or 0) > 0 and \
                 chg_5m > float(cf.max_price_change_5m_pct):
             reject("already_pumping_5m"); return None
+        ut = int((raw.get("_gecko") or {}).get("unique_traders_1h") or 0)
+        min_ut = int(getattr(cf, "pulse_min_unique_traders_1h", 0) or 0)
+        if min_ut > 0 and ut > 0 and ut < min_ut:
+            reject("min_viewers"); return None
         holders = int(rug.get("total_holders") or 0)
         # A brand-new token may not be indexed yet (totalHolders == 0).  Treat
         # that as UNKNOWN, not as zero holders: the organic screen's
@@ -1795,6 +2004,7 @@ class AutoFeed:
             symbol=str(base.get("symbol") or "").strip(),
             market_cap=mcap, liquidity=liq, holders=holders,
             swaps=swaps, volume=vol,
+            volume_5m=vol_5m, swaps_5m=swaps_5m,
             price_change_1h=chg_1h, price_change_5m=chg_5m,
             renounced_mint=not bool(mint_auth),
             renounced_freeze=not bool(freeze_auth),
@@ -2080,28 +2290,51 @@ class AutoFeed:
                                 self.config.tape_quality_retry_seconds)))
                         continue
                     if q.verdict == "reject":
-                        self.total_rejected_tape += 1
-                        rejected_mints.add(cand.mint)
-                        for r in (q.reasons or ["unknown"]):
-                            self._tape_reject_tally[r] = \
-                                self._tape_reject_tally.get(r, 0) + 1
-                        logger.info(
-                            f"[AutoFeed] TAPE REJECT ${cand.symbol} "
-                            f"mint={cand.mint[:8]}… reasons={q.reasons} "
-                            f"metrics={q.metrics}")
-                        feed_store.record_event(
-                            cand.mint, "autofeed", "rejected",
-                            reason="tape:" + ",".join(q.reasons or []),
-                            symbol=cand.symbol, market_cap=cand.market_cap,
-                            vector={"candidate": cand.to_dict(),
-                                    "tape_quality": q.metrics})
-                        self._pending_screen.pop(cand.mint, None)
-                        self._tape_ok_until.pop(cand.mint, None)
-                        self._tape_retry_after.pop(cand.mint, None)
-                        continue
-                    self._tape_ok_until[cand.mint] = (
-                        time.time() + max(0.0, float(
-                            self.config.tape_quality_pass_cache_seconds)))
+                        # Hot-token sample truncation (2026-12-08): the probe
+                        # scans the newest 200 pool signatures inside a ~20 s
+                        # budget.  On a pool doing >1k swaps/h that sample
+                        # covers seconds and wrongly reports thin_tape /
+                        # single_actor (RUMORS: 17 swaps in the sample, 23k
+                        # tx/1h).  The candidate already passed >=$25k/1h and
+                        # >=300 swaps/1h, so sample-size reasons are not
+                        # evidence of a dead tape; keep dust/top-wallet.
+                        _sample_only = all(
+                            str(r).startswith(("thin_tape", "single_actor_tape"))
+                            for r in (q.reasons or ["unknown"]))
+                        if (_sample_only and cand.swaps >= 1000):
+                            logger.info(
+                                f"[AutoFeed] TAPE SAMPLE OVERRIDE ${cand.symbol} "
+                                f"mint={cand.mint[:8]}… reasons={q.reasons} "
+                                f"(1h swaps={cand.swaps} vol=${cand.volume:.0f})")
+                            self._tape_ok_until[cand.mint] = (
+                                time.time() + max(0.0, float(
+                                    self.config.tape_quality_pass_cache_seconds)))
+                            # fall through to the organic screen
+                        else:
+                            self.total_rejected_tape += 1
+                            cand.verdict = "rejected:tape"
+                            rejected_mints.add(cand.mint)
+                            for r in (q.reasons or ["unknown"]):
+                                self._tape_reject_tally[r] = \
+                                    self._tape_reject_tally.get(r, 0) + 1
+                            logger.info(
+                                f"[AutoFeed] TAPE REJECT ${cand.symbol} "
+                                f"mint={cand.mint[:8]}… reasons={q.reasons} "
+                                f"metrics={q.metrics}")
+                            feed_store.record_event(
+                                cand.mint, "autofeed", "rejected",
+                                reason="tape:" + ",".join(q.reasons or []),
+                                symbol=cand.symbol, market_cap=cand.market_cap,
+                                vector={"candidate": cand.to_dict(),
+                                        "tape_quality": q.metrics})
+                            self._pending_screen.pop(cand.mint, None)
+                            self._tape_ok_until.pop(cand.mint, None)
+                            self._tape_retry_after.pop(cand.mint, None)
+                            continue
+                    if self._tape_ok_until.get(cand.mint, 0.0) <= time.time():
+                        self._tape_ok_until[cand.mint] = (
+                            time.time() + max(0.0, float(
+                                self.config.tape_quality_pass_cache_seconds)))
             if self.config.organic_screen_enabled and screen_fetches >= max(
                     1, int(self.config.organic_screen_max_fetches_per_tick)):
                 break
@@ -2120,6 +2353,7 @@ class AutoFeed:
                     v = None
                 if v is not None and getattr(v, "verdict", "") == "reject":
                     self.total_rejected_screen += 1
+                    cand.verdict = "rejected:screen"
                     rejected_mints.add(cand.mint)
                     for r in (v.reasons or ["unknown"]):
                         key = r.split("_x")[0] if "_x" in r else r
@@ -2191,6 +2425,7 @@ class AutoFeed:
             if self.config.feed_candidate_ttl_seconds > 0 and \
                     waited > self.config.feed_candidate_ttl_seconds:
                 self.total_dropped_stale += 1
+                cand.verdict = "dropped_stale"
                 feed_store.record_event(
                     cand.mint, "autofeed", "dropped_stale",
                     reason=f"waited_{waited:.0f}s", symbol=cand.symbol,
@@ -2198,13 +2433,18 @@ class AutoFeed:
                     vector={"candidate": cand.to_dict()})
                 self._seen.pop(cand.mint, None)
                 continue
+            # Mark before the push: `_autofeed_forward` serializes the
+            # candidate for the WS panel, so the fed badge must already be set.
+            cand.verdict = "fed"
             try:
                 ok = await self._forward_fn(cand)
             except Exception as e:
                 logger.warning(f"[AutoFeed] forward_fn error: {e}")
+                cand.verdict = ""
                 self._seen.pop(cand.mint, None)
                 continue
             if ok is False:
+                cand.verdict = ""
                 # The backend refused / failed to start the session.  Do NOT
                 # count it as fed (the old bug: 26 fed vs 7 recordings) and
                 # release it so a later tick can retry after the cooldown.
@@ -2331,6 +2571,15 @@ class AutoFeed:
             "pulse_last_backfill_at": self._pulse_last_backfill_at,
             "pulse_last_error": self._pulse_last_error,
             "pulse_source_tally": dict(self._pulse_source_tally),
+            "pulse_gate_tally": dict(self._pulse_gate_tally),
+            "pulse_min_unique_traders_1h": self.config.pulse_min_unique_traders_1h,
+            "pulse_direct_pool_min_age_hours": self.config.pulse_direct_pool_min_age_hours,
+            # Current-flow (5 m) gate: 0 = derived from the effective 1 h
+            # floors (÷12); the resolved floors are reported alongside.
+            "min_live_volume_5m_usd": self.config.min_live_volume_5m_usd,
+            "min_live_swaps_5m": self.config.min_live_swaps_5m,
+            "effective_min_volume_5m_usd": self.live_flow_floor_5m()[0],
+            "effective_min_swaps_5m": self.live_flow_floor_5m()[1],
             "total_pulse_pools": self.total_pulse_pools,
             "total_pulse_backfill": self.total_pulse_backfill,
             "total_pulse_emitted": self.total_pulse_emitted,

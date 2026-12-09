@@ -105,6 +105,7 @@ class PulsePool:
     fdv_usd: float = 0.0
     volume_1h: float = 0.0
     swaps_1h: int = 0
+    unique_traders_1h: int = 0
     price_change_1h: float = 0.0
     price_change_5m: float = 0.0
 
@@ -115,6 +116,7 @@ class PulsePool:
             "name": self.name, "symbol": self.symbol, "source": self.source,
             "first_seen": self.first_seen, "fdv_usd": self.fdv_usd,
             "volume_1h": self.volume_1h, "swaps_1h": self.swaps_1h,
+            "unique_traders_1h": self.unique_traders_1h,
             "price_change_1h": self.price_change_1h,
             "price_change_5m": self.price_change_5m,
         }
@@ -173,6 +175,7 @@ def parse_pools_payload(payload: dict, source: str,
                 fdv_usd=_f(attrs.get("fdv_usd")),
                 volume_1h=_f(vol.get("h1")),
                 swaps_1h=swaps,
+                unique_traders_1h=_i(tx1h.get("unique_traders")),
                 price_change_1h=_f(pc.get("h1")),
                 price_change_5m=_f(pc.get("m5")),
             ))
@@ -245,14 +248,37 @@ class GeckoPulseClient:
         return out
 
     async def trending_pools(self, duration: str = "1h",
-                             max_age_seconds: float = 6 * 3600.0) -> list[PulsePool]:
+                             max_age_seconds: float = 6 * 3600.0,
+                             page: int = 1) -> list[PulsePool]:
         """Hot-board backfill (recovers movers missed by the live pulse)."""
         payload = await self._get(
-            f"/networks/{NETWORK}/trending_pools", {"duration": duration})
+            f"/networks/{NETWORK}/trending_pools",
+            {"duration": duration, "page": str(max(1, int(page)))})
         if not payload:
             return []
         return parse_pools_payload(
-            payload, source="gecko_trending", max_age_seconds=max_age_seconds)
+            payload,
+            source=f"gecko_trending_{duration}_p{max(1, int(page))}",
+            max_age_seconds=max_age_seconds)
+
+    async def top_pools(self, sort: str = "h24_volume_usd_desc",
+                        max_age_seconds: float = 6 * 3600.0,
+                        page: int = 1) -> list[PulsePool]:
+        """Volume-ranked board — the broad "movers" universe.
+
+        ``/pools?sort=h24_volume_usd_desc`` lists the highest-24h-volume pools
+        across Solana (GeckoTerminal rejects h1/h6 volume sorts with 400).
+        Filtering by current pool age keeps the feed on recent migrations.
+        """
+        payload = await self._get(
+            f"/networks/{NETWORK}/pools",
+            {"sort": sort, "page": str(max(1, int(page)))})
+        if not payload:
+            return []
+        return parse_pools_payload(
+            payload,
+            source=f"gecko_top_{sort}_p{max(1, int(page))}",
+            max_age_seconds=max_age_seconds)
 
     async def close(self):
         if self._session is not None and not self._session.closed:

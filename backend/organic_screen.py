@@ -86,7 +86,30 @@ class ScreenConfig:
     max_top1_pct: float = 0.10            # price-control: single holder >10%
     max_top10_pct: float = 0.50           # (no Setuh number; safety net)
     dominant_cluster_supply: float = 0.22  # one fingerprint may hold ≤22%
-    max_dev_hold_pct: float = 0.08        # dev >8% is a dump risk; small stakes fine
+    # Axiom translation (user config 2026-12-08): Dev Holding % Max = 12,
+    # Insiders % Max = 10.  Axiom's holder table excludes the mint creator's
+    # bag from the public float (its "dev 0%" rows while the creator wallet
+    # holds 38% on-chain, e.g. Poppy) — we mirror that by excluding the
+    # creator's row from the distribution and evaluating it separately.
+    max_dev_hold_pct: float = 0.12        # dev >12% is a dump risk
+    # 2026-12-08 market audit: Poppy's Axiom row showed dev 0% while its mint
+    # creator wallet held 38.44% on-chain — that bag dumped the token -82% and
+    # drained liquidity within 20 min.  The raw creator holding is
+    # authoritative; do NOT hide it behind Axiom's display.
+    exclude_creator_holdings: bool = False
+    max_insider_supply_pct: float = 0.10  # launch-window co-buy supply ≤10%
+    # Axiom "100% bundle" translation: share of the visible top-10 holders
+    # that belong to ANY coordination fingerprint (identical / similar
+    # balance / shared funder / launch-window).  A launched bundle keeps its
+    # wallets in the top 10 even when the supply per wallet is small; an
+    # organic table has a few flagged wallets, not 8-10 of 10.
+    max_bundle_holder_share: float = 0.80
+    # Young-token dispersed-bundle heuristic (2026-12-08): a 10-minute-old
+    # token with thousands of holders whose top-10 is <5% is a bundled launch
+    # that has already dispersed (BITCAT: 3,733 holders in 13 min, top10 3%).
+    young_bundle_max_age_hours: float = 2.0
+    young_bundle_top10_max: float = 0.05
+    young_bundle_min_holders: int = 1000
     identical_min_holders: int = 3        # 2.5/2.5/2.5 = "stay away immediately"
     identical_rel_tol: float = 0.02
 
@@ -254,6 +277,7 @@ def evaluate_holders(
     creator: str = "",
     cfg: Optional[ScreenConfig] = None,
     token_age_minutes: Optional[float] = None,
+    total_holders: int = 0,
 ) -> tuple[str, list[str], dict, float]:
     """(verdict, reasons, metrics, risk_score 0-100) from canonical holders.
 
@@ -274,14 +298,24 @@ def evaluate_holders(
     cfg = cfg or ScreenConfig()
     aged = (token_age_minutes is not None
             and token_age_minutes > cfg.aged_token_hours * 60.0)
-    hs = [h for h in holders if h.get("pct", 0) > 0]
+    all_hs = [h for h in holders if h.get("pct", 0) > 0]
+    creator_rows = [h for h in all_hs if h.get("is_creator")]
+    if cfg.exclude_creator_holdings:
+        hs = [h for h in all_hs if not h.get("is_creator")]
+    else:
+        hs = list(all_hs)
     hs.sort(key=lambda h: -h["pct"])
     top = hs[:10]
     reasons: list[str] = []
-    metrics: dict = {"holders": len(hs), "top10": len(top), "aged": aged}
+    metrics: dict = {"holders": len(hs), "top10": len(top), "aged": aged,
+                     "total_holders": int(total_holders or 0),
+                     "creator_pct": round(sum(h["pct"] for h in creator_rows), 6)}
 
-    if not hs:
+    if not all_hs:
         return "unavailable", ["no_holders"], metrics, 0.0
+    if not hs:
+        # Every observed holder is the creator: no public float to trade.
+        return "reject", ["creator_only_float"], metrics, 100.0
 
     max_top1 = cfg.aged_top1_pct if aged else cfg.max_top1_pct
     max_top10 = cfg.aged_top10_pct if aged else cfg.max_top10_pct
@@ -297,6 +331,15 @@ def evaluate_holders(
         reasons.append(f"top1_{top1*100:.1f}pct")     # Setuh: >4% = avoid
     if top10_sum > max_top10:
         reasons.append(f"top10_{top10_sum*100:.1f}pct")
+    # Young + mass of equal small holders + tiny top10 = a bundled launch that
+    # already dispersed (the bundle wallets are below the top-20 window).
+    if (not aged and token_age_minutes is not None
+            and cfg.young_bundle_max_age_hours > 0
+            and token_age_minutes <= cfg.young_bundle_max_age_hours * 60.0
+            and int(total_holders or 0) >= cfg.young_bundle_min_holders
+            and top10_sum < cfg.young_bundle_top10_max):
+        reasons.append(
+            f"dispersed_bundle_{total_holders}holders_top10_{top10_sum*100:.1f}pct")
 
     # ── coordination fingerprints (evidence, not rejections) ──────────────
     # identical holdings (Setuh: 2.5/2.5/2.5/2.5)
@@ -371,9 +414,16 @@ def evaluate_holders(
         launch_supply = sum(h["pct"] for h in window)
     metrics["launch_window_holders"] = launch_max
     metrics["launch_window_supply"] = round(launch_supply, 6)
+    metrics["insider_supply"] = round(launch_supply, 6)
     if launch_max >= cfg.launch_bundle_min \
             and launch_supply > cfg.launch_bundle_max_supply:
         reasons.append(f"launch_bundle_x{launch_max}_{launch_supply*100:.1f}pct")
+    # Axiom "Insiders % max 10": the launch-window co-buy supply (creator
+    # excluded) above 10% is an insider-controlled float.
+    if cfg.max_insider_supply_pct is not None \
+            and cfg.max_insider_supply_pct > 0 \
+            and launch_supply > cfg.max_insider_supply_pct:
+        reasons.append(f"insiders_{launch_supply*100:.1f}pct")
 
     # fresh wallets (Setuh: "leaves" in the top 10)
     fresh = [h for h in top
@@ -388,11 +438,14 @@ def evaluate_holders(
     if fresh_supply > fresh_supply_cap:
         reasons.append(f"fresh_supply_{fresh_supply*100:.1f}pct")
 
-    # dev holding
-    dev_pct = max((h["pct"] for h in hs if h["is_creator"]), default=0.0)
-    if not dev_pct and creator:
+    # dev holding: the creator's bag is excluded from the float by default
+    # (Axiom semantics).  When included, the max-dev gate applies.
+    dev_pct = sum(h["pct"] for h in creator_rows)
+    if not dev_pct and creator and not cfg.exclude_creator_holdings:
         dev_pct = max((h["pct"] for h in hs if h["owner"] == creator), default=0.0)
     metrics["dev_pct"] = round(dev_pct, 6)
+    if not cfg.exclude_creator_holdings and dev_pct > cfg.max_dev_hold_pct:
+        reasons.append(f"dev_hold_{dev_pct*100:.1f}pct")
 
     # ── Setuh cluster cap: any ONE coordination cluster >6% of supply ──────
     # ("multiple different wallets holding 6% clusters ... going to build up")
@@ -472,9 +525,20 @@ def evaluate_holders(
     if union_supply > union_cap:
         reasons.append(
             f"bundle_union_{len(union_owners)}x_{union_supply*100:.1f}pct")
+    # Bundle-holder share (Axiom "100% bundle"): fraction of the visible
+    # top-10 wallets inside any coordination set.  RWA 10/10 same funder,
+    # UBF 10/10 launch-window, BITCAT 8/10 equal-balance; Poppy/RUMORS 2/10.
+    if top and cfg.max_bundle_holder_share is not None \
+            and cfg.max_bundle_holder_share > 0:
+        _top_in = sum(1 for h in top if h["owner"] in union_owners)
+        _share = _top_in / len(top)
+        metrics["bundle_holder_share"] = round(_share, 4)
+        if len(top) >= 5 and _share >= cfg.max_bundle_holder_share:
+            reasons.append(f"bundle_holders_{_top_in}/{len(top)}")
 
-    # dev dominance (Setuh: a dev can only naturally buy 3-4%)
-    if dev_pct > cfg.max_dev_hold_pct:
+    # dev dominance (Setuh: a dev can only naturally buy 3-4%).  Skipped when
+    # the creator bag is excluded from the float (Axiom semantics).
+    if not cfg.exclude_creator_holdings and dev_pct > cfg.max_dev_hold_pct:
         reasons.append(f"dev_hold_{dev_pct*100:.1f}pct")
 
     # ── composite risk score (0 = clean, 100 = controlled) ────────────────
@@ -1056,11 +1120,20 @@ class OrganicScreen:
             except Exception as e:      # pragma: no cover - live RPC
                 logger.debug(f"[OrganicScreen] chain augment failed: {e}")
 
+        # Total holder count (RugCheck) feeds the young dispersed-bundle test;
+        # fetch it before the verdict so the heuristic sees it.
+        _rep = None
+        _total_holders = 0
+        if source == "rugcheck":
+            _rep = await rugcheck_report(mint)
+            if _rep:
+                _total_holders = int(_rep.get("totalHolders") or 0)
         verdict, reasons, metrics, score = evaluate_holders(
             holders, creator=creator, cfg=cfg,
-            token_age_minutes=token_age_minutes)
+            token_age_minutes=token_age_minutes,
+            total_holders=_total_holders)
         if source == "rugcheck":
-            rep = await rugcheck_report(mint)
+            rep = _rep
             if rep:
                 metrics["total_holders"] = int(rep.get("totalHolders") or 0)
                 metrics["mint_authority"] = rep.get("mintAuthority")
@@ -1085,6 +1158,12 @@ class OrganicScreen:
             "dominant_cluster_supply": c.dominant_cluster_supply,
             "aged_dominant_cluster_supply": c.aged_dominant_cluster_supply,
             "max_dev_hold_pct": c.max_dev_hold_pct,
+            "exclude_creator_holdings": c.exclude_creator_holdings,
+            "max_insider_supply_pct": c.max_insider_supply_pct,
+            "max_bundle_holder_share": c.max_bundle_holder_share,
+            "young_bundle_max_age_hours": c.young_bundle_max_age_hours,
+            "young_bundle_top10_max": c.young_bundle_top10_max,
+            "young_bundle_min_holders": c.young_bundle_min_holders,
             "identical_min_holders": c.identical_min_holders,
             "identical_rel_tol": c.identical_rel_tol,
             "funder_cluster_min": c.funder_cluster_min,

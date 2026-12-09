@@ -27,7 +27,7 @@ from autofeed import AutoFeed, AutofeedConfig, Candidate
 from pulse import PulsePool, parse_pools_payload
 
 WSOL = autofeed._WSOL_MINT
-MINT = "Pulse" + "x" * 39
+MINT = "Pulse" + "x" * 35 + "pump"
 
 
 def _feed(**over) -> AutoFeed:
@@ -53,8 +53,9 @@ def _pair(**over) -> dict:
         "pairAddress": "Pool" + "p" * 40,
         "marketCap": 60_000.0,
         "liquidity": {"usd": 12_000.0},
-        "volume": {"h1": 90_000.0},
-        "txns": {"h1": {"buys": 800, "sells": 600}},
+        "volume": {"h1": 90_000.0, "m5": 30_000.0},
+        "txns": {"h1": {"buys": 800, "sells": 600},
+                 "m5": {"buys": 400, "sells": 300}},
         "priceChange": {"h1": 40.0, "m5": 3.0},
         "pairCreatedAt": int((now - 300) * 1000),
         "baseToken": {"address": MINT, "name": "Pulse Token",
@@ -194,8 +195,11 @@ def test_pulse_rejects_low_mcap_liq_volume_swaps_and_holders():
     for over, reason in (
         ({"_pair": _pair(marketCap=10_000.0)}, "mcap_window"),
         ({"_pair": _pair(liquidity={"usd": 1_000.0})}, "min_liquidity_usd"),
-        ({"_pair": _pair(volume={"h1": 1_000.0})}, "min_volume_usd"),
-        ({"_pair": _pair(txns={"h1": {"buys": 10, "sells": 5}})}, "min_swaps"),
+        ({"_pair": _pair(volume={"h1": 1_000.0, "m5": 30_000.0})},
+         "min_volume_usd"),
+        ({"_pair": _pair(txns={"h1": {"buys": 10, "sells": 5},
+                               "m5": {"buys": 400, "sells": 300}})},
+         "min_swaps"),
         ({"_rug": _rug(total_holders=100)}, "min_holders"),
     ):
         tally = {}
@@ -314,6 +318,8 @@ def test_note_spawn_failure_releases_mint_with_backoff(monkeypatch):
 
 
 def test_released_mint_is_not_reemitted_during_backoff(monkeypatch):
+    monkeypatch.setattr(autofeed.feed_store, "record_event",
+                        lambda *a, **k: None)
     feed = _feed()
     feed._pulse_add(PulsePool(mint=MINT, created_at=time.time() - 300,
                               source="gecko_new_pool"))
@@ -322,3 +328,107 @@ def test_released_mint_is_not_reemitted_during_backoff(monkeypatch):
     assert feed._pulse_rows()
     feed.note_spawn_refused(MINT, "mint_history_required")
     assert feed._pulse_rows() == []
+
+
+# ── broadened backfill (2026-12-08 live audit) ─────────────────────────────
+
+def test_backfill_rotates_through_multiple_boards(monkeypatch):
+    """The old code fetched ONLY trending?duration=1h page 1 (20 pools) and
+    starved after the first burst. One board per poll must rotate across the
+    six boards so the candidate universe is ~6x larger."""
+    feed = _feed()
+    calls = []
+
+    class FakeClient:
+        last_status = 200
+
+        async def new_pools(self, pages=1):
+            return []
+
+        async def trending_pools(self, duration="1h", max_age_seconds=0,
+                                 page=1):
+            calls.append(("trending", duration, page))
+            return []
+
+        async def top_pools(self, sort="h24_volume_usd_desc",
+                            max_age_seconds=0, page=1):
+            calls.append(("top", sort, page))
+            return []
+
+    feed._pulse_client = FakeClient()
+    feed.config.pulse_backfill_poll_seconds = 0.0
+    for _ in range(len(feed._PULSE_BACKFILL_SOURCES)):
+        asyncio.run(feed._pulse_poll())
+    assert calls == list(feed._PULSE_BACKFILL_SOURCES)
+
+
+def test_backfill_boards_are_all_geckoterminal_paths():
+    srcs = autofeed.AutoFeed._PULSE_BACKFILL_SOURCES
+    assert ("trending", "1h", 1) in srcs
+    assert ("trending", "1h", 2) in srcs          # page 2 is where BXBL sat
+    assert ("top", "h24_volume_usd_desc", 1) in srcs
+    assert len(srcs) >= 6
+
+
+def test_absurd_created_at_is_rejected_as_bad_data():
+    """A malformed pairCreatedAt once produced a 1970 age (688k minutes)."""
+    feed = _feed()
+    old = _pair(pairCreatedAt=12345)              # 1970
+    entry = {"created_at": 12.3}
+    assert feed._pulse_cheap_ok(old, entry, time.time()) is False
+    tally = {}
+    assert feed._to_candidate(_raw(_pair=old), tally) is None
+    assert "bad_created_at" in tally
+
+
+# ── Current-flow (5 m) gate: dead-after-pump tokens (2026-12-09) ───────────
+
+def test_dead_current_flow_is_rejected_despite_1h_volume():
+    """1 h volume is cumulative: a token that pumped 30-40 min ago and has
+    since gone quiet still passes 25k/300, then records a dead tape."""
+    feed = _feed()
+    entry = {"created_at": time.time() - 600}
+    pair = _pair(volume={"h1": 90_000.0, "m5": 150.0},
+                 txns={"h1": {"buys": 800, "sells": 600},
+                       "m5": {"buys": 1, "sells": 1}})
+    assert feed._pulse_cheap_ok(pair, entry, time.time()) is False
+    reasons = feed._pulse_gate_reasons(pair, entry, time.time())
+    assert any(r.startswith("vol5m") for r in reasons)
+    assert any(r.startswith("swaps5m") for r in reasons)
+
+
+def test_5m_flow_floor_tracks_effective_1h_floors():
+    """Default 5 m floors are the frozen 1 h floors as a 5-minute pace."""
+    feed = _feed(auto_tune_enabled=False)
+    vol5, sw5 = feed.live_flow_floor_5m()
+    assert vol5 == 25_000.0 / 12.0
+    assert sw5 == 300 // 12
+    # A hot venue scales the 1 h floors up; the 5 m floor must follow.
+    feed.config.auto_tune_enabled = True
+    feed._market_conditions = {
+        "sol_usd": 240.0, "sol_chg_24h_pct": 0.0, "venue_ratio": 1.5,
+        "fetched_at": time.time(),
+    }
+    vol5, sw5 = feed.live_flow_floor_5m()
+    assert vol5 == 25_000.0 * 1.5 / 12.0
+    assert sw5 == 450 // 12
+
+
+def test_candidate_parser_rejects_dead_current_flow():
+    feed = _feed()
+    pair = _pair(volume={"h1": 90_000.0, "m5": 100.0},
+                 txns={"h1": {"buys": 800, "sells": 600},
+                       "m5": {"buys": 2, "sells": 2}})
+    tally = {}
+    assert feed._to_candidate(_raw(_pair=pair), tally) is None
+    assert "min_volume_5m" in tally
+
+
+def test_missing_5m_metrics_fail_closed():
+    """DexScreener always returns m5 keys; absence is a shape failure."""
+    feed = _feed()
+    entry = {"created_at": time.time() - 600}
+    pair = _pair()
+    pair["volume"] = {"h1": 90_000.0}
+    assert feed._pulse_cheap_ok(pair, entry, time.time()) is False
+

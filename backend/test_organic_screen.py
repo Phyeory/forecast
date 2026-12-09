@@ -183,12 +183,16 @@ def test_two_fresh_wallets_pass():
 
 
 def test_dev_holding_rule():
-    """The dev is just a holder: >8% of supply is a dump risk, less is fine."""
-    hs = _clean() + [_h("DEV", 0.03, creator=True, sol=2.2, funder="FDEV")]
-    verdict, _, metrics, _ = evaluate_holders(hs, creator="DEV")
+    """When the creator is part of the float (exclude_creator_holdings=False),
+    >12% is a dump risk; less is fine.  Axiom semantics exclude the creator
+    by default (Poppy's mint creator holds 38% on-chain while Axiom shows 0%),
+    so this test opts back into the dev gate explicitly."""
+    cfg = ScreenConfig(exclude_creator_holdings=False)
+    hs = _clean() + [_h("DEV", 0.05, creator=True, sol=2.2, funder="FDEV")]
+    verdict, _, metrics, _ = evaluate_holders(hs, creator="DEV", cfg=cfg)
     assert verdict == "pass" and metrics["dev_pct"] > 0.02
-    hs2 = _clean() + [_h("DEV", 0.09, creator=True, sol=2.2, funder="FDEV")]
-    verdict2, reasons2, _, _ = evaluate_holders(hs2, creator="DEV")
+    hs2 = _clean() + [_h("DEV", 0.13, creator=True, sol=2.2, funder="FDEV")]
+    verdict2, reasons2, _, _ = evaluate_holders(hs2, creator="DEV", cfg=cfg)
     assert verdict2 == "reject"
     assert any(r.startswith("dev_hold_") for r in reasons2)
 
@@ -272,8 +276,10 @@ def test_top10_dominance_rejects():
 
 
 def test_dev_dominance_rejects():
-    hs = _clean() + [_h("DEV", 0.12, creator=True, sol=2.2, funder="FDEV")]
-    verdict, reasons, _, _ = evaluate_holders(hs, creator="DEV")
+    hs = _clean() + [_h("DEV", 0.15, creator=True, sol=2.2, funder="FDEV")]
+    verdict, reasons, _, _ = evaluate_holders(
+        hs, creator="DEV",
+        cfg=ScreenConfig(exclude_creator_holdings=False))
     assert verdict == "reject"
     assert any(r.startswith("dev_hold_") for r in reasons)
 
@@ -479,7 +485,8 @@ def test_slight_single_fingerprint_passes():
     hs += [_h(f"N{i}", p, sol=40.0 + i * 7,
               start=90000.0 + i * 900)
            for i, p in enumerate([0.010, 0.008, 0.006, 0.005])]
-    verdict, reasons, metrics, _ = evaluate_holders(hs, cfg=ScreenConfig())
+    verdict, reasons, metrics, _ = evaluate_holders(
+        hs, cfg=ScreenConfig(max_insider_supply_pct=0.0))
     assert verdict == "pass", reasons
     assert abs(metrics["fresh_supply"] - 0.175) < 1e-6
 
@@ -490,8 +497,10 @@ def test_union_of_two_small_clusters_rejects_price_control():
                  start=1000.0 + i) for i in range(10)]     # 19.6% launch
     fresh = [_h(f"FR{i}", 0.0197 + i * 0.0002, sol=40.0 + i * 3.1,
                 is_new=True, start=5000.0 + i) for i in range(10)]  # 19.8%
-    verdict, reasons, metrics, _ = evaluate_holders(launch + fresh,
-                                                    cfg=ScreenConfig())
+    # Isolate the union-supply cap: the bundle-holder-share heuristic would
+    # also reject this table (all 12 wallets are in the launch/fresh sets).
+    verdict, reasons, metrics, _ = evaluate_holders(
+        launch + fresh, cfg=ScreenConfig(max_bundle_holder_share=0.0))
     assert verdict == "reject"
     assert any(r.startswith("bundle_union_") for r in reasons), reasons
     assert metrics["union_cluster_supply"] > 0.35
@@ -502,7 +511,9 @@ def test_union_below_cap_with_two_small_clusters_passes():
                  start=1000.0 + i) for i in range(6)]      # 8.5% launch
     fresh = [_h(f"FR{i}", 0.014 + i * 0.0002, sol=40.0 + i * 3.1,
                 is_new=True, start=5000.0 + i) for i in range(6)]   # 8.5%
-    verdict, reasons, metrics, _ = evaluate_holders(launch + fresh,
-                                                    cfg=ScreenConfig())
+    # Isolate the union-supply cap: the bundle-holder-share heuristic would
+    # also reject this table (all 12 wallets are in the launch/fresh sets).
+    verdict, reasons, metrics, _ = evaluate_holders(
+        launch + fresh, cfg=ScreenConfig(max_bundle_holder_share=0.0))
     assert verdict == "pass", reasons
     assert metrics["union_cluster_supply"] < 0.35

@@ -2841,11 +2841,12 @@ async def _create_live_session(
         engine_kwargs=primary_kwargs,
         skip_simulation=skip_sim,
         engine_version=engine_version,
-        # User policy (2026-08-26): terminate motionless coins to free
-        # hardware.  Fires ONLY while fully idle (no position / pending
-        # signal / swap), so teardown never needs an emergency sell; the
-        # auto-recording is finalised by the normal session teardown.
-        no_motion_stop_seconds=120.0,
+        # User directive 2026-12-09: the no-motion stop is DISABLED (0.0).
+        # Quiet stretches are normal in these tapes, and terminating after
+        # 120 s of unchanged price ended otherwise-live sessions.  The
+        # no_trade_volume stop (180 s without a REAL trade while flat) in
+        # _LiveSession remains the dead-tape terminator.
+        no_motion_stop_seconds=0.0,
         calibration_audit=calibration_audit,
     )
     extra_traders: list[LiveTrader] = []
@@ -2862,7 +2863,7 @@ async def _create_live_session(
             engine_kwargs=dict(primary_kwargs),   # fresh dict per engine
             skip_simulation=skip_sim,
             engine_version=ev,
-            no_motion_stop_seconds=120.0,
+            no_motion_stop_seconds=0.0,           # disabled (2026-12-09)
             calibration_audit=calibration_audit,
         ))
     live_trader.start_watchdog()

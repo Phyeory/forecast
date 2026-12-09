@@ -2884,11 +2884,22 @@ function afRenderRowHTML(c) {
     const cls = good ? "af-flag-ok" : "af-flag-bad";
     return `<span class="${cls}">${good ? "✓" : "✗"}</span>`;
   };
+  // Terminal state badge — a rejected candidate must never look "fed"
+  // (2026-12-08: the panel showed rejected rugs exactly like feeds).
+  const verdict = String(c.verdict || "");
+  const vLabel = verdict === "fed"
+    ? `<span class="af-flag-ok" title="Session spawned">✅ FED</span>`
+    : verdict.startsWith("rejected")
+      ? `<span class="af-flag-bad" title="Filtered before a session">⛔ ${verdict.split(":")[1] || "rejected"}</span>`
+      : verdict === "dropped_stale"
+        ? `<span class="af-sub">⏳ dropped</span>`
+        : `<span class="af-sub">queued</span>`;
   return `
     <div class="af-candidate" data-mint="${c.mint}">
       <div>
         <span class="af-name">${c.symbol || mint_short}</span>
         <span class="af-sub"> / ${c.name || "—"}</span>
+        <div class="af-sub">${vLabel}</div>
         <div class="af-sub">${c.mint}</div>
       </div>
       <div>
@@ -3038,6 +3049,12 @@ const AF_FIELD_MAP = [
   ["af-screen-enabled", "organic_screen_enabled", "bool"],
   ["af-screen-enforce-hard", "organic_screen_enforce_hard", "bool"],
   ["af-screen-enforce-score", "organic_screen_enforce_score", "bool"],
+  ["af-max-dev", "organic_screen_max_dev_hold_pct", "pct"],
+  ["af-max-insiders", "organic_screen_max_insider_supply_pct", "pct"],
+  ["af-max-bundle-share", "organic_screen_max_bundle_holder_share", "pct"],
+  ["af-min-viewers", "pulse_min_unique_traders_1h", "int"],
+  ["af-min-vol-5m", "min_live_volume_5m_usd", "float"],
+  ["af-min-swaps-5m", "min_live_swaps_5m", "int"],
   ["af-cooldown", "cooldown_after_feed_minutes", "float"],
   ["af-exclude", "exclude_mints", "str"],
   ["af-req-renounced-mint", "require_renounced_mint", "bool"],
@@ -3052,6 +3069,7 @@ function afPopulateForm(snap) {
     const el = $(id);
     if (!el || snap[key] === undefined || snap[key] === null) continue;
     if (type === "bool") el.checked = !!snap[key];
+    else if (type === "pct") el.value = Math.round(Number(snap[key]) * 100);
     else el.value = snap[key];
   }
 }
@@ -3063,6 +3081,7 @@ function afReadForm() {
     if (!el) continue;
     if (type === "bool") out[key] = !!el.checked;
     else if (type === "int") out[key] = parseInt(el.value, 10) || 0;
+    else if (type === "pct") out[key] = (parseFloat(el.value) || 0) / 100;
     else if (type === "float") out[key] = parseFloat(el.value) || 0;
     else out[key] = el.value.trim();
   }
@@ -3970,6 +3989,7 @@ function npPopulateForm(snap) {
     const el = $(id);
     if (!el || snap[key] === undefined || snap[key] === null) continue;
     if (type === "bool") el.checked = !!snap[key];
+    else if (type === "pct") el.value = Math.round(Number(snap[key]) * 100);
     else el.value = snap[key];
   }
 }
@@ -3981,6 +4001,7 @@ function npReadForm() {
     if (!el) continue;
     if (type === "bool") out[key] = !!el.checked;
     else if (type === "int") out[key] = parseInt(el.value, 10) || 0;
+    else if (type === "pct") out[key] = (parseFloat(el.value) || 0) / 100;
     else if (type === "float") out[key] = parseFloat(el.value) || 0;
     else out[key] = el.value.trim();
   }

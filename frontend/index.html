@@ -492,8 +492,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min MCap ($) — absolute floor</label>
-                <input id="af-min-mcap" type="number" class="form-input" value="75000" step="5000" min="0"
-                  title="Quality floor: tokens below this market cap were the dead/rug cohort in the labelled feed outcomes." />
+                <input id="af-min-mcap" type="number" class="form-input" value="20000" step="1000" min="0"
+                  title="Axiom filter: Market Cap Min $20,000. The pulse feeds recently-migrated PumpSwap pools; the organic screen is the rug decision." />
               </div>
               <div class="form-group">
                 <label class="form-label">Max MCap ($)</label>
@@ -501,11 +501,11 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min Liquidity ($)</label>
-                <input id="af-min-liq" type="number" class="form-input" value="15000" step="1000" min="0" />
+                <input id="af-min-liq" type="number" class="form-input" value="5000" step="1000" min="0" />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Holders</label>
-                <input id="af-min-holders" type="number" class="form-input" value="750" step="50" min="0" />
+                <input id="af-min-holders" type="number" class="form-input" value="400" step="50" min="0" />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Smart Money</label>
@@ -651,6 +651,40 @@
               <label><input type="checkbox" id="af-screen-enabled" checked /> Holder forensics ON</label>
               <label><input type="checkbox" id="af-screen-enforce-hard" checked /> Enforce bundle rules</label>
               <label><input type="checkbox" id="af-screen-enforce-score" /> Enforce risk score (shadow otherwise)</label>
+            </div>
+
+            <h4 class="af-subhead">Axiom-style filters (2026-12-08 user config)</h4>
+            <div class="af-grid">
+              <div class="form-group">
+                <label class="form-label">Max Dev Holding % (12)</label>
+                <input id="af-max-dev" type="number" class="form-input" value="12" step="1" min="0"
+                  title="Axiom Dev Holding % Max. Mint creator is excluded from the public float by default (Axiom semantics); this gate applies to non-excluded creator rows." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Max Insiders % (10)</label>
+                <input id="af-max-insiders" type="number" class="form-input" value="10" step="1" min="0"
+                  title="Launch-window co-buy supply (creator excluded) above this % is an insider-controlled float." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Max Bundle Holders % of top10 (80)</label>
+                <input id="af-max-bundle-share" type="number" class="form-input" value="80" step="5" min="0"
+                  title="Axiom '100% bundle' translation: share of the visible top-10 wallets inside any coordination set." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Min Unique Traders 1h (40)</label>
+                <input id="af-min-viewers" type="number" class="form-input" value="40" step="10" min="0"
+                  title="Axiom 'Active Viewers ≥40' translation: unique traders in the pool's 1h Gecko snapshot." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Min 5m Volume $ (0 = auto)</label>
+                <input id="af-min-vol-5m" type="number" class="form-input" value="0" step="500" min="0"
+                  title="CURRENT-activity floor (DexScreener 5m volume). 0 derives it from the 1h floor ÷12, so a token that pumped 30+ min ago and went quiet cannot be fed on stale cumulative volume." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Min 5m Swaps (0 = auto)</label>
+                <input id="af-min-swaps-5m" type="number" class="form-input" value="0" step="5" min="0"
+                  title="CURRENT-activity floor (DexScreener 5m txns). 0 derives it from the 1h floor ÷12." />
+              </div>
             </div>
 
             <div class="af-actions">
@@ -992,7 +1026,7 @@
       setTimeout(check, 1000);
     })();
   </script>
-  <script src="/static/js/app.js?v=148"></script>
+  <script src="/static/js/app.js?v=150"></script>
 </body>
 
 </html>
