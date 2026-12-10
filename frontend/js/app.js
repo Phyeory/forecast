@@ -394,11 +394,15 @@ const closeSettingsBtn = $("close-settings");
 const applySettingsBtn = $("apply-settings-btn");
 const settingsForm = $("settings-form");
 
-function formatMcap(v) {
+function formatMcapCcy(v, ccy) {
   if (!v || v <= 0) return "—";
-  const prefix = chartCurrency === "USD" ? "$" : "";
-  const suffix = chartCurrency === "SOL" ? " SOL" : "";
+  const prefix = ccy === "USD" ? "$" : "";
+  const suffix = ccy === "SOL" ? " SOL" : "";
   return prefix + fmtLarge(v) + suffix;
+}
+
+function formatMcap(v) {
+  return formatMcapCcy(v, chartCurrency);
 }
 
 function timeframeToSeconds(tf) {
@@ -980,31 +984,47 @@ async function formatOfflineCandles(mint, rawCandles, timeframeStr) {
   let baseMcap = 0;
   let ccy = "SOL";
 
-  try {
-    const tInfo = await apiFetch(`/api/token/${mint}`);
-    if (tInfo && !tInfo.error) {
-      // Determine SOL/USD price
-      let solPrice = 160;
-      if (tInfo.price_usd && tInfo.price_sol) {
-        const pU = parseFloat(tInfo.price_usd);
-        const pS = parseFloat(tInfo.price_sol);
-        if (pU > 0 && pS > 0) solPrice = pU / pS;
-      } else if (tInfo.usd_market_cap && tInfo.market_cap) {
-        const sp = tInfo.usd_market_cap / tInfo.market_cap;
-        if (sp > 50 && sp < 1000) solPrice = sp;
+  // The feed records the authoritative USD market cap on every candle
+  // (`market_cap_usd`).  Anchor the chart on the first candle that carries
+  // one and scale by price — never re-derive from /api/token when the data
+  // is already here.  That resolver is rate-limited and can fail for every
+  // live mint at once on a page reload (2026-12-09: all live sessions
+  // resolved to "unresolved" and the old fallback silently switched the
+  // axis to price x 1e9, i.e. market cap in SOL — ~61x too low at
+  // SOL ~ $62 — while still printing a "$" prefix).
+  const mcapAnchor = rawCandles.find(c =>
+    Number(c.market_cap_usd) > 0 && Number(c.close) > 0);
+  if (mcapAnchor) {
+    basePrice = Number(mcapAnchor.close);
+    baseMcap = Number(mcapAnchor.market_cap_usd);
+    ccy = "USD";
+  } else {
+    // Old recordings without a recorded USD mcap: derive from token info.
+    // Only a REAL SOL price is accepted (price_usd/price_sol or
+    // usd_market_cap/market_cap); a hardcoded SOL price must never be used
+    // — it silently labels the axis at a synthetic rate.
+    let solPrice = 0;
+    try {
+      const tInfo = await apiFetch(`/api/token/${mint}`);
+      if (tInfo && !tInfo.error) {
+        if (tInfo.price_usd && tInfo.price_sol) {
+          const pU = parseFloat(tInfo.price_usd);
+          const pS = parseFloat(tInfo.price_sol);
+          if (pU > 0 && pS > 0) solPrice = pU / pS;
+        } else if (tInfo.usd_market_cap && tInfo.market_cap) {
+          const sp = parseFloat(tInfo.usd_market_cap) / parseFloat(tInfo.market_cap);
+          if (sp > 1 && sp < 10_000) solPrice = sp;
+        }
       }
-
-      if (tInfo.usd_market_cap || tInfo.price_usd) {
-        baseMcap = basePrice * 1_000_000_000 * solPrice;
-        ccy = "USD";
-      } else {
-        baseMcap = basePrice * 1e9;
-      }
+    } catch (e) {
+      // Resolver unavailable — the SOL basis below is honest, not a guess.
+    }
+    if (solPrice > 0) {
+      baseMcap = basePrice * 1_000_000_000 * solPrice;
+      ccy = "USD";
     } else {
       baseMcap = basePrice * 1e9;
     }
-  } catch (e) {
-    baseMcap = basePrice * 1e9;
   }
 
   if (!baseMcap || isNaN(baseMcap) || baseMcap <= 0) baseMcap = basePrice * 1e9;
@@ -2015,7 +2035,7 @@ function updateTraderCard(mint) {
     const cSeries = chart.addCandlestickSeries({
       upColor: '#26a69a', downColor: '#ef5350', borderVisible: false,
       wickUpColor: '#26a69a', wickDownColor: '#ef5350',
-      priceFormat: { type: 'custom', minMove: 1, formatter: p => formatMcap(p) }
+      priceFormat: { type: 'custom', minMove: 1, formatter: p => formatMcapCcy(p, ctx.currency || "USD") }
     });
     const vSeries = chart.addHistogramSeries({
       color: '#5865f222', priceFormat: { type: 'volume' }, priceScaleId: 'vol'
@@ -2178,6 +2198,7 @@ function startLiveTrader(mint, _delayOverride = null, opts = {}) {
     engineVersion: opts.engineVersion || ltEngineVersion,
     engineVersions: [ltEngineVersion, ...ltEngineFleet],  // full fleet (primary first)
     timeframe: opts.timeframe || config.timeframe,
+    currency: "USD",     // chart mcap basis (USD when the feed records one)
     realMint: null,     // resolved on-chain mint (from session_info)
     manualStop: false,  // true once the user (or session_ended) closed this card — blocks reconnect
   };
@@ -2245,6 +2266,7 @@ function startLiveTrader(mint, _delayOverride = null, opts = {}) {
           ctx.basePrice = res.basePrice;
           ctx.lastClose = res.lastClose;
           ctx.lastTime = res.lastTime;
+          ctx.currency = res.currency || "USD";
 
           ctx.candleSeries.setData(res.candles);
           ctx.volSeries.setData(res.candles.map(c => ({ time: c.time, value: c.volume || 0, color: c.color })));
@@ -2263,7 +2285,19 @@ function startLiveTrader(mint, _delayOverride = null, opts = {}) {
         const s = msg.strategy;
         if (ctx.candleSeries && msg.candle) {
           if (!ctx.baseMcap) {
-            ctx.baseMcap = msg.market_cap_usd || (msg.candle.close * 1e9);
+            // Prefer the USD mcap carried by the tick itself (the candle's
+            // value is the same number the auto-recording stores, so a
+            // reload reproduces exactly this basis).  Only a tick with no
+            // mcap at all falls back to the SOL basis — and says so.
+            const tickMcap = Number(msg.candle.market_cap_usd)
+              || Number(msg.market_cap_usd) || 0;
+            if (tickMcap > 0) {
+              ctx.baseMcap = tickMcap;
+              ctx.currency = "USD";
+            } else {
+              ctx.baseMcap = msg.candle.close * 1e9;
+              ctx.currency = "SOL";
+            }
             ctx.basePrice = msg.candle.close;
             ctx.lastClose = null;
             ctx.lastTime = null;

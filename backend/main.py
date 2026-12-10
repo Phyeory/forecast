@@ -29,10 +29,10 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 
 from candle_aggregator import CandleAggregator, TIMEFRAME_SECONDS
-from pumpfun_client import DexScreenerPollClient, PumpFunWSClient, PumpSwapRPCClient, get_historical_candles, get_token_info, resolve_input, get_ds_pair_by_mint, SUB_MINUTE_TFS
+from pumpfun_client import DexScreenerPollClient, PumpFunWSClient, PumpSwapRPCClient, get_historical_candles, get_token_info, resolve_input, get_ds_pair_by_mint, SUB_MINUTE_TFS, _sol_usd_spot
 from forward_tester import ForwardTester
 from live_trader import (LiveTrader, keypair_from_private_key,
-                         SOLANA_RPC_PRIMARY, BUY_SLIPPAGE_BPS)
+                         SOLANA_RPC_PRIMARY, BUY_SLIPPAGE_BPS, trade_mcap_usd)
 from autofeed import AutoFeed, AutofeedConfig, Candidate
 from newpairs import NewPairsFeed, NewPairsConfig, NewPairCandidate
 import data_store
@@ -1409,6 +1409,19 @@ class _LiveSession:
                         # dev trades via the watcher's ATA subscription).
                         if holder_monitor is not None:
                             holder_monitor.observe_trade(real_mint, trade)
+                    # PumpPortal / bonding-curve prints carry market_cap_sol
+                    # only.  Convert once with the cached SOL spot so the mcap
+                    # floor, pool-drain guard, candle, engine, recording and
+                    # broadcast all agree (and a reload can anchor the chart
+                    # on the recorded market_cap_usd).
+                    try:
+                        _mcap_sol_live = float(trade.get("market_cap_sol") or 0.0)
+                    except (TypeError, ValueError):
+                        _mcap_sol_live = 0.0
+                    if not trade.get("market_cap_usd") and _mcap_sol_live > 0:
+                        _mcap_usd = trade_mcap_usd(trade, await _sol_usd_spot())
+                        if _mcap_usd > 0:
+                            trade["market_cap_usd"] = _mcap_usd
                     candle, is_new = aggregator.process_trade(
                         trade["price"], trade["sol_amount"], trade["timestamp"],
                         synthetic=is_synthetic,

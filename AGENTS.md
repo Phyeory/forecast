@@ -317,6 +317,12 @@ graph TD
 - **`frontend/`** — vanilla JS + LightweightCharts; `app.js::engineParamsV2` mirrors all knobs.
   Session/trader cards + portfolio show **Model PnL vs Wallet Δ** side by side, labelled
   (iter95, GLM-FIX); trade rows carry a Cash PnL column.
+  **Reload mcap basis (2026-12-09):** the live card's mcap axis is anchored on the first
+  recorded candle's `market_cap_usd` (the feed's own USD mcap) and scaled by price.
+  `/api/token/{mint}` is only a fallback for old tapes without a recorded mcap; never
+  re-derive with a hardcoded 1e9 supply / SOL price (a resolver outage on reload silently
+  switched the axis to price×1e9 = mcap in SOL, ~61× low at SOL≈$62, which made sessions
+  look below their floor while the backend's USD mcap was fine).
 
 Removed (graveyard — need a new data channel to resurrect): futures, sniper, MSM/HMM gate (reverted
 2026-09-11), iter57 Q-layer, whale-dump/SPE/pool-drain exits, V1 trailing stop, mayhem V7.

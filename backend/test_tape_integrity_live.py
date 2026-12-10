@@ -101,6 +101,19 @@ def test_effective_mcap_floor_scales_with_reference():
     assert effective_mcap_floor(0.0, 2_000.0, 3_000.0, 0.15) == 3_000.0
 
 
+def test_trade_mcap_usd_converts_pumpportal_sol_basis():
+    from live_trader import trade_mcap_usd
+    # PumpSwap / DexScreener prints already carry USD — used as-is
+    assert trade_mcap_usd({"market_cap_usd": 45_000.0,
+                           "market_cap_sol": 999.0}, 61.0) == 45_000.0
+    # PumpPortal / bonding-curve prints carry SOL only — converted at spot
+    assert trade_mcap_usd({"market_cap_sol": 1_000.0}, 61.0) == 61_000.0
+    # no spot price available -> no USD basis (never a guessed rate)
+    assert trade_mcap_usd({"market_cap_sol": 1_000.0}, 0.0) == 0.0
+    # no mcap at all
+    assert trade_mcap_usd({}, 61.0) == 0.0
+
+
 # ── Live tripwire contract (2026-12-06 final-pass fix) ────────────────────
 
 def _wire_tripwire(monkeypatch, candles, cancelled: bool):

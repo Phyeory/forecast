@@ -487,6 +487,27 @@ def effective_mcap_floor(ref_usd: float, current_usd: float,
     return floor
 
 
+def trade_mcap_usd(trade: dict, sol_usd: float) -> float:
+    """USD market cap for one feed trade.
+
+    PumpSwap / DexScreener prints carry ``market_cap_usd`` directly.
+    Bonding-curve prints (PumpFunWSClient / PumpPortal) carry only
+    ``market_cap_sol``; convert with the cached SOL spot so the mcap floor,
+    pool-drain guard, candle, engine and recording all agree.  Returns 0.0
+    when neither basis is available.
+    """
+    try:
+        mcap_usd = float(trade.get("market_cap_usd") or 0.0)
+        if mcap_usd > 0:
+            return mcap_usd
+        mcap_sol = float(trade.get("market_cap_sol") or 0.0)
+        if mcap_sol > 0 and sol_usd and sol_usd > 0:
+            return mcap_sol * float(sol_usd)
+    except (TypeError, ValueError):
+        pass
+    return 0.0
+
+
 @dataclass
 class LiveTraderStats:
     starting_balance: float = 0.0
@@ -4363,8 +4384,8 @@ class LiveTrader:
         # ── Threshold breached ────────────────────────────────────────────
         await self._handle_emergency_stop(
             "mcap_floor_stop", "mcap_stop",
-            f"Market cap ${market_cap_usd:,.0f} below ${self.min_market_cap_usd:,.0f} floor — session stopped",
-            f"Market cap ${market_cap_usd:,.0f} dropped below floor for {self.token_mint[:8]}… (ref ${self._mcap_ref_usd:,.0f})",
+            f"Market cap ${market_cap_usd:,.0f} below ${effective_floor:,.0f} floor — session stopped",
+            f"Market cap ${market_cap_usd:,.0f} dropped below floor ${effective_floor:,.0f} for {self.token_mint[:8]}… (ref ${self._mcap_ref_usd:,.0f})",
         )
         return True
 
