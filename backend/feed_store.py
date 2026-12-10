@@ -243,6 +243,60 @@ def load_profile(mint: str, ttl_s: float = PROFILE_TTL_S,
         return None
 
 
+def recent_screen_reject(mint: str, since_ts: float,
+                         params: Optional[dict] = None) -> Optional[dict]:
+    """Newest prior organic-screen reject for `mint` at/after `since_ts`.
+
+    Durable reject memory (2026-12-10, TOWN case): the holder screen is a
+    current-top-holders snapshot, so a bundled token can "clean up" simply by
+    letting its launch cohort sell out of the top-20 window and then pass.
+    The append-only `feed_events` ledger remembers the original reject for
+    `reject_memory_hours` even though `organic_profiles` (10-min cache,
+    INSERT OR REPLACE) has long been overwritten by the later pass.
+
+    Only genuine screen rejects count: `decision='rejected'` autofeed events
+    whose vector carries the screen metrics, excluding tape-probe rejects
+    (`tape:*`) and excluding prior-memory pseudo-rejects
+    (`prior_screen_reject...`) so a blocked retry cannot extend its own
+    window.  When the stored event carries a `screen_params` fingerprint and
+    it differs from the caller's current params, the reject is ignored (the
+    user intentionally changed thresholds); legacy rejects without a
+    fingerprint still block within the window.
+    """
+    try:
+        with _get_read_conn() as conn:
+            rows = conn.execute(
+                "SELECT ts, reason, risk_score, vector_json FROM feed_events "
+                "WHERE mint=? AND source='autofeed' AND decision='rejected' "
+                "AND ts>=? ORDER BY ts DESC LIMIT 50",
+                (mint, float(since_ts))).fetchall()
+    except Exception as e:
+        logger.debug(f"[FeedStore] recent_screen_reject failed: {e}")
+        return None
+    for row in rows:
+        reason = str(row["reason"] or "")
+        if reason.startswith("tape:") or reason.startswith("prior_screen_reject"):
+            continue
+        try:
+            vector = json.loads(row["vector_json"] or "{}")
+        except ValueError:
+            vector = {}
+        if not isinstance(vector, dict) or "screen" not in vector:
+            continue
+        stored_params = vector.get("screen_params")
+        if params is not None and isinstance(stored_params, dict) \
+                and stored_params and stored_params != params:
+            continue
+        return {
+            "mint": mint,
+            "ts": float(row["ts"]),
+            "reasons": [r for r in reason.split(",") if r],
+            "risk_score": float(row["risk_score"] or 0.0),
+            "screen_params": stored_params if isinstance(stored_params, dict) else {},
+        }
+    return None
+
+
 def blacklist_add(kind: str, key: str, *, mint: str = "",
                   reason: str = "") -> None:
     """Persist a rug verdict (creator or mint) so the feed never re-feeds it.
@@ -359,6 +413,12 @@ def _find_recording_for_event(conn: sqlite3.Connection, mint: str, event_ts: flo
     """Recording whose tape covers the event (mint match, started_at within
     slack before the event).  Reads the UNSEEN corpus (the live feed's corpus)
     through the corpus selector, read-only."""
+    rec_id, _meta = _find_recording_meta(mint, event_ts)
+    return rec_id
+
+
+def _find_recording_meta(mint: str, event_ts: float) -> tuple[Optional[int], Optional[dict]]:
+    """(recording_id, {status, stopped_at}) for the event's recording."""
     rec_db = data_store.recordings_db_path(data_store.normalize_recordings_db("unseen"))
     try:
         rconn = sqlite3.connect(f"file:{rec_db}?mode=ro", uri=True)
@@ -369,16 +429,23 @@ def _find_recording_for_event(conn: sqlite3.Connection, mint: str, event_ts: flo
             # walk).  Use the same slack on both sides — the outcome math is
             # still strictly causal (only candles at/after event_ts count).
             row = rconn.execute(
-                "SELECT id FROM recordings WHERE mint = ? AND started_at <= ? "
-                "AND started_at >= ? ORDER BY started_at DESC LIMIT 1",
+                "SELECT id, status, stopped_at FROM recordings WHERE mint = ? "
+                "AND started_at <= ? AND started_at >= ? "
+                "ORDER BY started_at DESC LIMIT 1",
                 (mint, event_ts + JOIN_SLACK_S, event_ts - JOIN_SLACK_S),
             ).fetchone()
-            return row["id"] if row else None
+            if row is None:
+                return None, None
+            return int(row["id"]), {
+                "status": str(row["status"] or ""),
+                "stopped_at": (float(row["stopped_at"])
+                               if row["stopped_at"] is not None else None),
+            }
         finally:
             rconn.close()
     except Exception as e:
         logger.debug(f"[FeedStore] recording lookup failed: {e}")
-        return None
+        return None, None
 
 
 def _load_recording_candles(recording_id: int) -> Optional[list[dict]]:
@@ -414,7 +481,7 @@ def run_outcome_reaper(limit: int = 200) -> int:
             (now - OUTCOME_MIN_AGE_S, limit),
         ).fetchall()
         for r in rows:
-            rec_id = _find_recording_for_event(conn, r["mint"], r["ts"])
+            rec_id, meta = _find_recording_meta(r["mint"], r["ts"])
             if rec_id is None:
                 # no recording covers this event — mark as computed-empty so
                 # the reaper doesn't retry forever
@@ -426,7 +493,16 @@ def run_outcome_reaper(limit: int = 200) -> int:
                 continue
             last_t = float(candles[-1].get("time") or 0)
             if last_t < r["ts"] + OUTCOME_WINDOW_S:
-                continue   # window not yet covered — retry later
+                # A TERMINAL recording (status 'completed' / stopped_at set)
+                # will never cover the full window: compute the outcome over
+                # the available causal candles instead of retrying forever
+                # (CATCLIPSE #291 ended at +1192s, TOWN #292 at +384s).
+                # candle_count_window exposes that the window was partial.
+                terminal = bool(meta and (
+                    meta.get("status") == "completed"
+                    or meta.get("stopped_at") is not None))
+                if not terminal:
+                    continue   # still running — retry later
             metrics = compute_tape_outcome(candles, r["ts"])
             record_outcome(r["mint"], r["ts"], rec_id, metrics)
             computed += 1

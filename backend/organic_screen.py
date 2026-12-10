@@ -156,6 +156,14 @@ class ScreenConfig:
 
     # ── Data path ─────────────────────────────────────────────────────────
     require_holder_data: bool = False
+    # Durable reject memory (2026-12-10, TOWN): a token the screen rejected
+    # stays rejected for this many hours even if its launch cohort later
+    # sells out of the visible top-20 and a fresh snapshot would pass.
+    # The screen has no memory of its own (organic_profiles is a 10-min
+    # cache overwritten by the next pass); the append-only feed_events
+    # ledger is the memory.  0 disables.  Memory-hit rejects do not extend
+    # the window (they are excluded from the lookup).
+    reject_memory_hours: float = 24.0
     # 2026-11-28: GMGN's precomputed indicators are out of the filter; the
     # chain reader is primary.  GMGN holder rows remain available as an
     # availability fallback (they carry the same primitives precomputed).
@@ -181,6 +189,10 @@ class ScreenVerdict:
     source: str = ""                      # gmgn | rpc | cache | ""
     payload: dict = field(default_factory=dict)
     hard_reject: bool = False
+    # Threshold fingerprint that produced this verdict.  Persisted on the
+    # feed event so reject memory survives config changes correctly: a
+    # prior reject blocks only while the current params still match.
+    params: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1051,6 +1063,28 @@ class OrganicScreen:
             return ScreenVerdict(mint=mint, verdict="pass", source="disabled")
 
         params = self._cache_params(token_age_minutes=token_age_minutes)
+        # Durable reject memory (2026-12-10): a token the screen rejected
+        # within `reject_memory_hours` stays rejected even if this snapshot
+        # would now pass (TOWN: launch cohort sold out of the top-20 between
+        # the reject and the feed).  Checked BEFORE the profile cache and
+        # BEFORE any holder fetch; memory-hit rejects are excluded from the
+        # lookup so retries cannot extend the window.  `force_refresh`
+        # bypasses (explicit operator re-screen).
+        memory_h = float(getattr(cfg, "reject_memory_hours", 0.0) or 0.0)
+        if (not force_refresh and cfg.enforce_hard and memory_h > 0):
+            prior = feed_store.recent_screen_reject(
+                mint, time.time() - memory_h * 3600.0, params=params)
+            if prior is not None:
+                age_h = max(0.0, (time.time() - prior["ts"]) / 3600.0)
+                v = ScreenVerdict(
+                    mint=mint, verdict="reject",
+                    risk_score=float(prior.get("risk_score") or 0.0),
+                    reasons=[f"prior_screen_reject_{age_h:.0f}h:"
+                             + ",".join(prior.get("reasons") or ["unknown"])],
+                    metrics={"prior_reject_ts": prior["ts"],
+                             "prior_reasons": prior.get("reasons") or []},
+                    source="reject_memory", hard_reject=True, params=params)
+                return self._record(mint, v)
         cached = (None if force_refresh
                   else feed_store.load_profile(mint, params=params))
         if cached is not None:
@@ -1142,7 +1176,7 @@ class OrganicScreen:
         v = ScreenVerdict(mint=mint, verdict=verdict, risk_score=score,
                           reasons=reasons, metrics=metrics, source=source,
                           payload={"holders": holders[:20]},
-                          hard_reject=bool(reasons))
+                          hard_reject=bool(reasons), params=params)
         return self._record(mint, v)
 
     def _cache_params(self, token_age_minutes: Optional[float] = None) -> dict:
@@ -1199,6 +1233,7 @@ class OrganicScreen:
             metrics=dict(p.get("metrics") or {}),
             source="cache", payload={},
             hard_reject=bool(p.get("reasons")) and p.get("verdict") == "reject",
+            params=dict(p.get("params") or {}),
         )
 
     # -- fetch -------------------------------------------------------------

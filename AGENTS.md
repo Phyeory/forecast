@@ -127,6 +127,14 @@ graph TD
   same-terminal (need an indexer or terminal attribution). Candidates that miss the
   per-tick holder budget stay in `_pending_screen`; a screen `unavailable` verdict is
   FAIL-CLOSED — the candidate stays queued and is never fed unscreened.
+  **Screen-reject memory (2026-12-10, TOWN):** a screen reject is durable for
+  `organic_screen_reject_memory_hours` (24, hot-swappable) via the append-only
+  `feed_events` ledger (`feed_store.recent_screen_reject`) — the snapshot
+  screen alone re-qualified TOWN 6 h after its correct reject once the launch
+  cohort sold out of the top-20 window. Memory-hit retries do not extend the
+  window; a threshold-fingerprint mismatch (intentional config change) clears
+  it; `force_refresh` bypasses. Mint-level only (no creator memory). No
+  threshold changes accompanied it (frozen policy intact).
   `tape_integrity.py` holds the iter103 rules and feeds the live post-feed tripwire
   (60 s, FULL session lifetime since 2026-11-28 — ZK6900's dev pulled the pool 20 min
   after a clean-table feed, five minutes after the old window expired; it scores

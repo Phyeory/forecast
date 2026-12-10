@@ -435,6 +435,11 @@ class AutofeedConfig:
     organic_screen_exclude_creator: bool = True
     organic_screen_max_insider_supply_pct: float = 0.10
     organic_screen_max_bundle_holder_share: float = 0.80
+    # Durable reject memory (2026-12-10, TOWN): a screen reject blocks
+    # re-feeding the mint for this many hours even if the holder snapshot
+    # later cleans up (launch cohort sells out of the top-20).  0 disables.
+    # Memory-hit retries do not extend the window.
+    organic_screen_reject_memory_hours: float = 24.0
     # On-chain trade-flow quality probe (market_quality.py).  Runs BEFORE the
     # holder screen so dust farms / single-actor tapes never spend a holder
     # call or a session slot.  Unavailable probes stay queued for a later tick
@@ -737,6 +742,7 @@ class AutoFeed:
             exclude_creator_holdings=cf.organic_screen_exclude_creator,
             max_insider_supply_pct=cf.organic_screen_max_insider_supply_pct,
             max_bundle_holder_share=cf.organic_screen_max_bundle_holder_share,
+            reject_memory_hours=cf.organic_screen_reject_memory_hours,
         )
 
     def _sync_screen_config(self) -> None:
@@ -2370,7 +2376,8 @@ class AutoFeed:
                         symbol=cand.symbol, market_cap=cand.market_cap,
                         risk_score=float(v.risk_score or 0.0),
                         vector={"candidate": cand.to_dict(),
-                                "screen": v.metrics, "source": v.source})
+                                "screen": v.metrics, "source": v.source,
+                                "screen_params": getattr(v, "params", {}) or {}})
                     # Keep it in `_seen` (negative cache) but never forward
                     # it, and never re-queue it for screening.
                     self._pending_screen.pop(cand.mint, None)

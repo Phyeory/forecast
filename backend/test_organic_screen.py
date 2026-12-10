@@ -517,3 +517,154 @@ def test_union_below_cap_with_two_small_clusters_passes():
         launch + fresh, cfg=ScreenConfig(max_bundle_holder_share=0.0))
     assert verdict == "pass", reasons
     assert metrics["union_cluster_supply"] < 0.35
+
+
+# ── durable reject memory (2026-12-10, TOWN) ─────────────────────────────────
+# A screen reject must survive the holder snapshot cleaning up: the launch
+# cohort selling out of the top-20 must not turn a rejected token into a
+# pass within the memory window.
+
+def _mem_feed(tmp_path, monkeypatch):
+    monkeypatch.setattr(feed_store, "FEED_DB", tmp_path / "feed.db")
+    feed_store.init_feed_db()
+    return feed_store
+
+
+def _seed_screen_reject(mint, ts, reason="insiders_20.4pct,bundle_holders_10/10",
+                        params=None):
+    feed_store.record_event(
+        mint, "autofeed", "rejected", reason=reason, symbol="TOWN",
+        risk_score=56.9, ts=ts,
+        vector={"candidate": {"mint": mint}, "screen": {"top10_pct": 0.2},
+                "source": "rugcheck",
+                "screen_params": params or {}})
+
+
+def _memory_screen(chain_calls, *, memory_hours=24.0, **cfg_over):
+    async def chain(mint, creator=""):
+        chain_calls["n"] += 1
+        return [dict(r) for r in _CHAIN_ROWS]
+    cfg = ScreenConfig(reject_memory_hours=memory_hours, **cfg_over)
+    return OrganicScreen(cfg=cfg, rpc_reader=chain)
+
+
+def test_prior_screen_reject_blocks_within_memory_window(tmp_path, monkeypatch):
+    _mem_feed(tmp_path, monkeypatch)
+    now = time.time()
+    scr = _memory_screen({"n": 0})
+    _seed_screen_reject("TOWNX", now - 6 * 3600,
+                        params=scr._cache_params())
+    calls = {"n": 0}
+    scr2 = _memory_screen(calls)
+    v = asyncio.run(scr2.screen("TOWNX", creator=""))
+    assert v.verdict == "reject"
+    assert v.reasons and v.reasons[0].startswith("prior_screen_reject_6h:")
+    assert "insiders_20.4pct" in v.reasons[0]
+    assert calls["n"] == 0           # no holder fetch spent on memory
+
+
+def test_prior_reject_expires_after_memory_window(tmp_path, monkeypatch):
+    _mem_feed(tmp_path, monkeypatch)
+    now = time.time()
+    scr = _memory_screen({"n": 0})
+    _seed_screen_reject("TOWNX", now - 25 * 3600,
+                        params=scr._cache_params())
+    calls = {"n": 0}
+    scr2 = _memory_screen(calls)
+    v = asyncio.run(scr2.screen("TOWNX", creator=""))
+    assert v.verdict != "reject" or not v.reasons[0].startswith("prior_screen_reject")
+    assert calls["n"] == 1           # fresh fetch proceeded
+
+
+def test_memory_hit_does_not_extend_window(tmp_path, monkeypatch):
+    _mem_feed(tmp_path, monkeypatch)
+    now = time.time()
+    scr = _memory_screen({"n": 0})
+    params = scr._cache_params()
+    _seed_screen_reject("TOWNX", now - 23 * 3600, params=params)
+    # a memory-hit pseudo-reject one hour later must not extend the window
+    _seed_screen_reject("TOWNX", now - 1 * 3600,
+                        reason="prior_screen_reject_5h:insiders_20.4pct",
+                        params=params)
+    hit = feed_store.recent_screen_reject("TOWNX", now - 24 * 3600, params=params)
+    assert hit is not None
+    assert abs(hit["ts"] - (now - 23 * 3600)) < 1.0
+
+
+def test_tape_rejects_do_not_create_screen_memory(tmp_path, monkeypatch):
+    _mem_feed(tmp_path, monkeypatch)
+    now = time.time()
+    feed_store.record_event(
+        "TOWNX", "autofeed", "rejected", reason="tape:thin_tape_3",
+        symbol="TOWN", ts=now - 3600,
+        vector={"candidate": {"mint": "TOWNX"}, "tape_quality": {}})
+    assert feed_store.recent_screen_reject("TOWNX", now - 24 * 3600) is None
+
+
+def test_fingerprint_mismatch_ignores_prior_reject(tmp_path, monkeypatch):
+    _mem_feed(tmp_path, monkeypatch)
+    now = time.time()
+    scr = _memory_screen({"n": 0})
+    old_params = dict(scr._cache_params())
+    old_params["max_insider_supply_pct"] = 0.05      # thresholds changed
+    _seed_screen_reject("TOWNX", now - 3600, params=old_params)
+    assert feed_store.recent_screen_reject(
+        "TOWNX", now - 24 * 3600, params=scr._cache_params()) is None
+    # legacy rejects without a fingerprint still block
+    _seed_screen_reject("TOWNY", now - 3600, params={})
+    assert feed_store.recent_screen_reject(
+        "TOWNY", now - 24 * 3600, params=scr._cache_params()) is not None
+
+
+def test_force_refresh_bypasses_reject_memory(tmp_path, monkeypatch):
+    _mem_feed(tmp_path, monkeypatch)
+    now = time.time()
+    scr = _memory_screen({"n": 0})
+    _seed_screen_reject("TOWNX", now - 3600, params=scr._cache_params())
+    calls = {"n": 0}
+    scr2 = _memory_screen(calls)
+    v = asyncio.run(scr2.screen("TOWNX", creator="", force_refresh=True))
+    assert calls["n"] == 1
+    assert not (v.reasons and v.reasons[0].startswith("prior_screen_reject"))
+
+
+def test_outcome_reaper_computes_terminal_short_recordings(tmp_path, monkeypatch):
+    """A completed recording shorter than the 30m outcome window must still
+    get an outcome (partial window) instead of retrying forever."""
+    _mem_feed(tmp_path, monkeypatch)
+    db = tmp_path / "unseen.db"
+    import sqlite3
+    conn = sqlite3.connect(str(db))
+    conn.executescript("""
+        CREATE TABLE recordings (id INTEGER PRIMARY KEY, mint TEXT,
+            started_at REAL, stopped_at REAL, status TEXT);
+        CREATE TABLE candles (recording_id INTEGER, time REAL, open REAL,
+            high REAL, low REAL, close REAL, volume REAL);
+    """)
+    t0 = 1_800_000_000.0
+    conn.execute("INSERT INTO recordings VALUES (1,'SHORT',?,?,?)",
+                 (t0, t0 + 384, "completed"))
+    for i in range(384):
+        p = 100.0 * (0.999 ** i)
+        conn.execute("INSERT INTO candles VALUES (1,?,?,?,?,?,?)",
+                     (t0 + i, p, p, p * 0.999, p, 1.0))
+    conn.commit(); conn.close()
+    monkeypatch.setattr(feed_store.data_store, "recordings_db_path",
+                        lambda sel: db)
+    monkeypatch.setattr(feed_store.data_store, "normalize_recordings_db",
+                        lambda s: s)
+    feed_store.record_event("SHORT", "autofeed", "fed", reason="test",
+                            symbol="SHORT", ts=t0 - 100)
+    # terminal + short: computed with a partial window
+    with monkeypatch.context() as mp:
+        mp.setattr(feed_store.time, "time", lambda: t0 + 3600)
+        n = feed_store.run_outcome_reaper()
+    assert n == 1
+    import json as _json
+    conn = sqlite3.connect(str(feed_store.FEED_DB))
+    conn.row_factory = sqlite3.Row
+    out = conn.execute("SELECT candle_count_window, forward_return_pct_30m "
+                       "FROM feed_outcomes WHERE mint='SHORT'").fetchone()
+    assert out is not None and out["candle_count_window"] == 384
+    assert out["forward_return_pct_30m"] < 0
+    conn.close()
