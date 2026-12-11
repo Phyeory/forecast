@@ -1,9 +1,9 @@
 {
- "saved_at": 1796973381.9718258,
+ "saved_at": 1796986343.7464306,
  "book": {
-  "equity": 94032.55,
-  "cash": 59810.48,
-  "buying_power": 323383.08,
+  "equity": 94339.93,
+  "cash": 59810.45,
+  "buying_power": 324091.32,
   "positions": [
    {
     "asset_id": "2ac633b5-b3a7-4ba6-975d-f0f1e12dd1e4",
@@ -15,15 +15,15 @@
     "qty_available": "34",
     "avg_entry_price": "241.771471",
     "side": "long",
-    "market_value": "6839.1",
+    "market_value": "6888.4",
     "cost_basis": "8220.230014",
-    "unrealized_pl": "-1381.130014",
-    "unrealized_plpc": "-0.16802",
-    "unrealized_intraday_pl": "-97.41",
-    "unrealized_intraday_plpc": "-0.01404",
-    "current_price": "201.15",
+    "unrealized_pl": "-1331.830014",
+    "unrealized_plpc": "-0.16202",
+    "unrealized_intraday_pl": "-48.11",
+    "unrealized_intraday_plpc": "-0.00694",
+    "current_price": "202.6",
     "lastday_price": "204.015",
-    "change_today": "-0.01404"
+    "change_today": "-0.00694"
    },
    {
     "asset_id": "c00df298-9fb1-49e6-b9d9-92e3749ec5be",
@@ -35,15 +35,15 @@
     "qty_available": "11",
     "avg_entry_price": "650.043636",
     "side": "long",
-    "market_value": "6949.47",
+    "market_value": "6983.68",
     "cost_basis": "7150.479996",
-    "unrealized_pl": "-201.009996",
-    "unrealized_plpc": "-0.02811",
-    "unrealized_intraday_pl": "-30.25",
-    "unrealized_intraday_plpc": "-0.00433",
-    "current_price": "631.77",
+    "unrealized_pl": "-166.799996",
+    "unrealized_plpc": "-0.02333",
+    "unrealized_intraday_pl": "3.96",
+    "unrealized_intraday_plpc": "0.00057",
+    "current_price": "634.88",
     "lastday_price": "634.52",
-    "change_today": "-0.00433"
+    "change_today": "0.00057"
    },
    {
     "asset_id": "21d40833-6d13-4031-9af3-02f6a516d791",
@@ -55,15 +55,15 @@
     "qty_available": "25",
     "avg_entry_price": "276.01",
     "side": "long",
-    "market_value": "6899.75",
+    "market_value": "6977.5",
     "cost_basis": "6900.25",
-    "unrealized_pl": "-0.5",
-    "unrealized_plpc": "-0.00007",
-    "unrealized_intraday_pl": "-59.75",
-    "unrealized_intraday_plpc": "-0.00859",
-    "current_price": "275.99",
+    "unrealized_pl": "77.25",
+    "unrealized_plpc": "0.0112",
+    "unrealized_intraday_pl": "18",
+    "unrealized_intraday_plpc": "0.00259",
+    "current_price": "279.1",
     "lastday_price": "278.38",
-    "change_today": "-0.00859"
+    "change_today": "0.00259"
    },
    {
     "asset_id": "fc6a5dcd-4a70-4b8d-b64f-d83a6dae9ba4",
@@ -75,15 +75,15 @@
     "qty_available": "11",
     "avg_entry_price": "618.73",
     "side": "long",
-    "market_value": "7044.51",
+    "market_value": "7106",
     "cost_basis": "6806.03",
-    "unrealized_pl": "238.48",
-    "unrealized_plpc": "0.03504",
-    "unrealized_intraday_pl": "-98.23",
-    "unrealized_intraday_plpc": "-0.01375",
-    "current_price": "640.41",
+    "unrealized_pl": "299.97",
+    "unrealized_plpc": "0.04407",
+    "unrealized_intraday_pl": "-36.74",
+    "unrealized_intraday_plpc": "-0.00514",
+    "current_price": "646",
     "lastday_price": "649.34",
-    "change_today": "-0.01375"
+    "change_today": "-0.00514"
    },
    {
     "asset_id": "a9be5ee1-9ac7-4dbc-a09e-bb4ba98a3a19",
@@ -93,17 +93,17 @@
     "asset_marginable": true,
     "qty": "102",
     "qty_available": "101",
-    "avg_entry_price": "100.994414",
+    "avg_entry_price": "97.991275",
     "side": "long",
-    "market_value": "6489.24",
-    "cost_basis": "10301.430228",
-    "unrealized_pl": "-3812.190228",
-    "unrealized_plpc": "-0.37006",
-    "unrealized_intraday_pl": "-72.42",
-    "unrealized_intraday_plpc": "-0.01104",
-    "current_price": "63.62",
+    "market_value": "6573.9",
+    "cost_basis": "9995.11005",
+    "unrealized_pl": "-3421.21005",
+    "unrealized_plpc": "-0.34229",
+    "unrealized_intraday_pl": "12.24",
+    "unrealized_intraday_plpc": "0.00187",
+    "current_price": "64.45",
     "lastday_price": "64.33",
-    "change_today": "-0.01104"
+    "change_today": "0.00187"
    }
   ],
   "paper": true
