@@ -1,1 +1,1 @@
-{"buy_size": 0.01, "buy_slippage_bps": 3500.0, "sell_slippage_bps": 1500.0, "priority_fee_microlamports": 100000.0}
+{"buy_size":0.01,"buy_slippage_bps":3500.0,"priority_fee_microlamports":100000.0,"sell_slippage_bps":1500.0}
