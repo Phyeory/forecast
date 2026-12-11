@@ -1093,7 +1093,8 @@ class _LiveSession:
         # volume while the price jitters, so the no-motion stop never fires
         # and a dead tape is recorded for hours.  An IDLE session that has
         # seen no REAL trade for this many seconds is terminated.  0 disables.
-        self.no_trade_stop_seconds: float = 180.0
+        # User directive 2026-12-11: disabled for live sessions.
+        self.no_trade_stop_seconds: float = 0.0
         self._last_real_trade_ts: float = time.time()
         self.subscribers: set[asyncio.Queue] = set()
         self.task: Optional[asyncio.Task] = None
@@ -2854,12 +2855,12 @@ async def _create_live_session(
         engine_kwargs=primary_kwargs,
         skip_simulation=skip_sim,
         engine_version=engine_version,
-        # User directive 2026-12-09: the no-motion stop is DISABLED (0.0).
-        # Quiet stretches are normal in these tapes, and terminating after
-        # 120 s of unchanged price ended otherwise-live sessions.  The
-        # no_trade_volume stop (180 s without a REAL trade while flat) in
-        # _LiveSession remains the dead-tape terminator.
+        # User directives 2026-12-09/11: no-motion, no-trade-volume, and
+        # pool-drain stops are DISABLED (0.0) for live sessions.  Quiet or
+        # rapidly draining tapes no longer terminate the session; the
+        # market-cap floor and tape-integrity tripwire remain active.
         no_motion_stop_seconds=0.0,
+        rug_pool_drain_pct=0.0,
         calibration_audit=calibration_audit,
     )
     extra_traders: list[LiveTrader] = []
@@ -2876,7 +2877,8 @@ async def _create_live_session(
             engine_kwargs=dict(primary_kwargs),   # fresh dict per engine
             skip_simulation=skip_sim,
             engine_version=ev,
-            no_motion_stop_seconds=0.0,           # disabled (2026-12-09)
+            no_motion_stop_seconds=0.0,           # disabled (2026-12-09/11)
+            rug_pool_drain_pct=0.0,               # disabled (2026-12-11)
             calibration_audit=calibration_audit,
         ))
     live_trader.start_watchdog()
