@@ -1093,8 +1093,9 @@ class _LiveSession:
         # volume while the price jitters, so the no-motion stop never fires
         # and a dead tape is recorded for hours.  An IDLE session that has
         # seen no REAL trade for this many seconds is terminated.  0 disables.
-        # User directive 2026-12-11: disabled for live sessions.
-        self.no_trade_stop_seconds: float = 0.0
+        # RESTORED 2026-12-12 to 180.0 (5620f14 had disabled it for live
+        # sessions alongside the pool-drain guard the same evening).
+        self.no_trade_stop_seconds: float = 180.0
         self._last_real_trade_ts: float = time.time()
         self.subscribers: set[asyncio.Queue] = set()
         self.task: Optional[asyncio.Task] = None
@@ -2855,12 +2856,13 @@ async def _create_live_session(
         engine_kwargs=primary_kwargs,
         skip_simulation=skip_sim,
         engine_version=engine_version,
-        # User directives 2026-12-09/11: no-motion, no-trade-volume, and
-        # pool-drain stops are DISABLED (0.0) for live sessions.  Quiet or
-        # rapidly draining tapes no longer terminate the session; the
-        # market-cap floor and tape-integrity tripwire remain active.
-        no_motion_stop_seconds=0.0,
-        rug_pool_drain_pct=0.0,
+        # RESTORED 2026-12-12 to the pre-Dec-9 behaviour: the no-motion stop
+        # (120 s, 3dee615→0.0) and the fast pool-drain rug guard (35% of the
+        # 90 s pool-SOL peak, 5620f14→rug_pool_drain_pct=0.0) are active again
+        # for live sessions.  The 0.35 default is LiveTrader's own; pass it
+        # explicitly so a future default change cannot silently disarm it.
+        no_motion_stop_seconds=120.0,
+        rug_pool_drain_pct=0.35,
         calibration_audit=calibration_audit,
     )
     extra_traders: list[LiveTrader] = []
@@ -2877,8 +2879,8 @@ async def _create_live_session(
             engine_kwargs=dict(primary_kwargs),   # fresh dict per engine
             skip_simulation=skip_sim,
             engine_version=ev,
-            no_motion_stop_seconds=0.0,           # disabled (2026-12-09/11)
-            rug_pool_drain_pct=0.0,               # disabled (2026-12-11)
+            no_motion_stop_seconds=120.0,         # restored 2026-12-12
+            rug_pool_drain_pct=0.35,              # restored 2026-12-12
             calibration_audit=calibration_audit,
         ))
     live_trader.start_watchdog()

@@ -431,8 +431,13 @@ class AutofeedConfig:
     setuh_migrated_min_smart_degen_count: int = 100
     organic_screen_max_fetches_per_tick: int = 3
     # Axiom-style screen knobs (2026-12-08 user config; hot-swappable).
-    organic_screen_max_dev_hold_pct: float = 0.12
-    organic_screen_exclude_creator: bool = True
+    # RESTORED 2026-12-12 to the pre-3dee615 behaviour (Dec 8 feed: 0% severe
+    # drawdowns): the raw on-chain creator holding is authoritative — the
+    # creator's bag stays IN the distribution and the dev gate applies to it.
+    # The Dec 9 `exclude_creator=True` default hid creator bags (BITPENGU
+    # passed at 38.45% creator holding, then rugged −92%).
+    organic_screen_max_dev_hold_pct: float = 0.08
+    organic_screen_exclude_creator: bool = False
     organic_screen_max_insider_supply_pct: float = 0.10
     organic_screen_max_bundle_holder_share: float = 0.80
     # Durable reject memory (2026-12-10, TOWN): a screen reject blocks
@@ -468,11 +473,15 @@ class AutofeedConfig:
     # 1h gates) — catches a 5-hour-old high-volume migration like 26fF.
     pulse_backfill_enabled: bool = True
     pulse_backfill_poll_seconds: float = 30.0
-    pulse_backfill_max_age_hours: float = 168.0
+    # RESTORED 2026-12-12 from 168.0 (3dee615): the week-long trending-board
+    # backfill dredged already-pumped apex rugs (Dec 10-11: 21-24% of fed
+    # outcomes had a ≥50% 30m drawdown, vs 0% on Dec 8 at the 6h window).
+    pulse_backfill_max_age_hours: float = 6.0
     # Data-sanity cap (not a strategy gate): a malformed DexScreener
     # pairCreatedAt once produced a "1970" age.  The feed targets recent
     # migrations; anything older than this is rejected as bad data.
-    pulse_max_token_age_hours: float = 168.0
+    # RESTORED 2026-12-12 from 168.0 (3dee615 added this cap at 168h).
+    pulse_max_token_age_hours: float = 6.0
     # Axiom "Active Viewers ≥ 40" translation: unique traders in the pool's
     # 1 h Gecko snapshot.  0/unknown skips the gate (PumpPortal-only rows).
     pulse_min_unique_traders_1h: int = 40

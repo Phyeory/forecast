@@ -86,12 +86,14 @@ class ScreenConfig:
     max_top1_pct: float = 0.10            # price-control: single holder >10%
     max_top10_pct: float = 0.50           # (no Setuh number; safety net)
     dominant_cluster_supply: float = 0.22  # one fingerprint may hold ≤22%
-    # Axiom translation (user config 2026-12-08): Dev Holding % Max = 12,
-    # Insiders % Max = 10.  Axiom's holder table excludes the mint creator's
-    # bag from the public float (its "dev 0%" rows while the creator wallet
-    # holds 38% on-chain, e.g. Poppy) — we mirror that by excluding the
-    # creator's row from the distribution and evaluating it separately.
-    max_dev_hold_pct: float = 0.12        # dev >12% is a dump risk
+    # Axiom translation (user config 2026-12-08): Dev Holding % Max, Insiders
+    # % Max = 10.  Axiom's holder table excludes the mint creator's bag from
+    # the public float (its "dev 0%" rows while the creator wallet holds 38%
+    # on-chain, e.g. Poppy) — we do NOT mirror that: the raw creator holding
+    # stays in the distribution (exclude_creator_holdings=False below) and
+    # the dev gate applies to it.  RESTORED 2026-12-12 to the pre-3dee615
+    # 8% bound; the Dec 9 raise to 12% rode along with the exclusion default.
+    max_dev_hold_pct: float = 0.08        # dev >8% is a dump risk
     # 2026-12-08 market audit: Poppy's Axiom row showed dev 0% while its mint
     # creator wallet held 38.44% on-chain — that bag dumped the token -82% and
     # drained liquidity within 20 min.  The raw creator holding is

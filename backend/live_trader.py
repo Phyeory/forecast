@@ -627,7 +627,7 @@ class LiveTrader:
         # Fraction of the 90 s pool-SOL peak whose loss triggers the shared
         # emergency-stop path.  0.0 disables the guard entirely.  The
         # historical default remains 0.35; live-session creation in main.py
-        # explicitly passes 0.0 (2026-12-11 user directive).
+        # explicitly passes 0.35 (restored 2026-12-12; 5620f14 had passed 0.0).
         rug_pool_drain_pct: float = 0.35,
 
         # ── Pending-signal staleness bound (iter57 parity fix) ────────────
@@ -723,8 +723,8 @@ class LiveTrader:
         # fired on NONE of them.  35% (≈one third of the quote vault gone in
         # 90 s) is still far beyond ordinary sell pressure on a live tape and
         # catches 8/14 without touching the mcap floor.  Live-session
-        # creation passes 0.0 (2026-12-11 user directive: disable the pool
-        # drain stop); the guard's existing `> 0` check makes that inert.
+        # creation passes 0.35 (restored 2026-12-12; 5620f14 passed 0.0,
+        # which made the guard inert via its `> 0` check).
         self._pool_sol_win: list[tuple[float, float]] = []
         self.rug_pool_drain_pct: float = float(rug_pool_drain_pct)
         self.rug_pool_drain_window_s: float = 90.0
