@@ -1,9 +1,9 @@
 {
- "saved_at": 1797057927.0377734,
+ "saved_at": 1797059580.0544343,
  "book": {
   "equity": 94372.36,
   "cash": 59321.84,
-  "buying_power": 323517.14,
+  "buying_power": 323086.35,
   "positions": [
    {
     "asset_id": "2ac633b5-b3a7-4ba6-975d-f0f1e12dd1e4",
@@ -278,10 +278,9 @@
    "desired": 1,
    "reason": "state_sync",
    "submitted": true,
-   "order_id": "c7692f92-38e5-45b2-b875-f2aca67d22c8",
-   "target_qty": 110.09444703686422,
-   "late": false,
-   "booked_qty": 9.0
+   "order_id": "63e55013-6756-4141-a216-b02948a1b869",
+   "target_qty": 117.57353820598009,
+   "late": false
   }
  }
 }
