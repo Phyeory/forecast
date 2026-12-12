@@ -1,9 +1,9 @@
 {
- "saved_at": 1797059580.0544343,
+ "saved_at": 1797073087.9139805,
  "book": {
-  "equity": 94372.36,
-  "cash": 59321.84,
-  "buying_power": 323086.35,
+  "equity": 94372.34,
+  "cash": 59321.82,
+  "buying_power": 323086.27,
   "positions": [
    {
     "asset_id": "2ac633b5-b3a7-4ba6-975d-f0f1e12dd1e4",
@@ -93,12 +93,12 @@
     "asset_marginable": true,
     "qty": "110",
     "qty_available": "110",
-    "avg_entry_price": "94.988443",
+    "avg_entry_price": "94.651727",
     "side": "long",
     "market_value": "6617.6",
-    "cost_basis": "10448.72873",
-    "unrealized_pl": "-3831.12873",
-    "unrealized_plpc": "-0.36666",
+    "cost_basis": "10411.68997",
+    "unrealized_pl": "-3794.08997",
+    "unrealized_plpc": "-0.36441",
     "unrealized_intraday_pl": "0",
     "unrealized_intraday_plpc": "0",
     "current_price": "60.16",
