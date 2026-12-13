@@ -32,13 +32,17 @@ MINT = "Pulse" + "x" * 35 + "pump"
 
 def _feed(**over) -> AutoFeed:
     cfg = AutofeedConfig()
+    cfg.pulse_watch_persist = False   # tests never touch the real watch file
     cfg.organic_screen_enabled = False
     cfg.tape_quality_enabled = False
     cfg.min_mcap_usd = 20_000.0
     cfg.min_liquidity_usd = 5_000.0
-    cfg.min_holders = 400
-    cfg.min_volume_usd = 25_000.0
-    cfg.min_swaps = 300
+    cfg.min_holders = 150
+    cfg.min_volume_usd = 2_500.0
+    cfg.min_swaps = 60
+    cfg.min_live_volume_5m_usd = 150.0
+    cfg.min_live_swaps_5m = 8
+    cfg.pulse_min_unique_traders_1h = 12
     cfg.cooldown_after_feed_minutes = 0.0
     cfg.dedupe_recent_hours = 0.0
     for k, v in over.items():
@@ -171,6 +175,55 @@ def test_prune_drops_expired_and_fed_entries():
     assert old not in feed._pulse_watch
     assert new in feed._pulse_watch
     assert MINT not in feed._pulse_watch
+
+
+# ── Watch persistence across restarts (2026-12-13) ────────────────────────
+
+def test_watch_persists_and_restores_after_restart(tmp_path):
+    """A restart must not lose queued candidates (67f88ZPK loss)."""
+    path = str(tmp_path / "pulse_watch.json")
+    feed = _feed(pulse_watch_persist=True)
+    feed._pulse_watch_path = path
+    feed._pulse_add(PulsePool(mint=MINT, pool="Pool" + "p" * 40,
+                              created_at=time.time() - 300,
+                              source="gecko_new_pool"))
+    # Simulate a refreshed entry (pair/rug landed before the restart).
+    feed._pulse_watch[MINT]["pair"] = {"dexId": "pumpswap"}
+    feed._pulse_watch[MINT]["rug"] = {"total_holders": 5}
+    feed._pulse_watch_persist(force=True)
+
+    feed2 = _feed(pulse_watch_persist=True)
+    feed2._pulse_watch_path = path
+    assert feed2._pulse_watch_restore() == 1
+    e = feed2._pulse_watch[MINT]
+    assert e["first_seen"] <= time.time()      # watch age preserved
+    assert e["pair"] == {} and e["rug"] == {}  # must refresh live first
+    assert e["next_refresh"] == 0.0
+
+
+def test_watch_restore_drops_expired_entries(tmp_path):
+    """Entries whose watch window expired offline are not resurrected."""
+    path = str(tmp_path / "pulse_watch.json")
+    feed = _feed(pulse_watch_persist=True, pulse_watch_hours=2.0)
+    feed._pulse_watch_path = path
+    feed._pulse_add(PulsePool(mint=MINT, created_at=time.time() - 300,
+                              source="gecko_new_pool"))
+    feed._pulse_watch[MINT]["first_seen"] = time.time() - 3 * 3600
+    feed._pulse_watch_persist(force=True)
+
+    feed2 = _feed(pulse_watch_persist=True, pulse_watch_hours=2.0)
+    feed2._pulse_watch_path = path
+    assert feed2._pulse_watch_restore() == 0
+    assert MINT not in feed2._pulse_watch
+
+
+def test_watch_persist_disabled_is_noop(tmp_path):
+    feed = _feed()   # persist off by default in tests
+    feed._pulse_watch_path = str(tmp_path / "pulse_watch.json")
+    feed._pulse_add(PulsePool(mint=MINT, created_at=time.time() - 10,
+                              source="gecko_new_pool"))
+    feed._pulse_watch_persist(force=True)
+    assert not (tmp_path / "pulse_watch.json").exists()
 
 
 # ── pulse candidate gates / parse ──────────────────────────────────────────
@@ -382,13 +435,17 @@ def test_absurd_created_at_is_rejected_as_bad_data():
 
 
 # ── Current-flow (5 m) gate: dead-after-pump tokens (2026-12-09) ───────────
+# 2026-12-13: the 5m floors are ABSOLUTE motion floors (any recent prints),
+# not a ÷12 pace of the 1h floors — the pace derivation rejected tapes
+# trading every ~30 s.  Burst-then-silence continuity is the tape probe's
+# gap test; the 5m gate only proves the token printed at all recently.
 
 def test_dead_current_flow_is_rejected_despite_1h_volume():
     """1 h volume is cumulative: a token that pumped 30-40 min ago and has
-    since gone quiet still passes 25k/300, then records a dead tape."""
+    since gone quiet must still fail the current-flow floor."""
     feed = _feed()
     entry = {"created_at": time.time() - 600}
-    pair = _pair(volume={"h1": 90_000.0, "m5": 150.0},
+    pair = _pair(volume={"h1": 90_000.0, "m5": 40.0},
                  txns={"h1": {"buys": 800, "sells": 600},
                        "m5": {"buys": 1, "sells": 1}})
     assert feed._pulse_cheap_ok(pair, entry, time.time()) is False
@@ -398,20 +455,37 @@ def test_dead_current_flow_is_rejected_despite_1h_volume():
 
 
 def test_5m_flow_floor_tracks_effective_1h_floors():
-    """Default 5 m floors are the frozen 1 h floors as a 5-minute pace."""
+    """Explicit 5m floors win; 0 = derive from effective 1h floors ÷12."""
     feed = _feed(auto_tune_enabled=False)
     vol5, sw5 = feed.live_flow_floor_5m()
-    assert vol5 == 25_000.0 / 12.0
-    assert sw5 == 300 // 12
-    # A hot venue scales the 1 h floors up; the 5 m floor must follow.
+    assert vol5 == 150.0 and sw5 == 8
+    # 0 keeps the legacy derivation (dashboard can still re-tighten).
+    feed.config.min_live_volume_5m_usd = 0.0
+    feed.config.min_live_swaps_5m = 0
+    vol5, sw5 = feed.live_flow_floor_5m()
+    assert vol5 == 2_500.0 / 12.0
+    assert sw5 == 60 // 12
+    # A hot venue scales the 1 h floors up; the derived floor must follow.
     feed.config.auto_tune_enabled = True
     feed._market_conditions = {
         "sol_usd": 240.0, "sol_chg_24h_pct": 0.0, "venue_ratio": 1.5,
         "fetched_at": time.time(),
     }
     vol5, sw5 = feed.live_flow_floor_5m()
-    assert vol5 == 25_000.0 * 1.5 / 12.0
-    assert sw5 == 450 // 12
+    assert vol5 == 2_500.0 * 1.5 / 12.0
+    assert sw5 == 90 // 12
+
+
+def test_slow_continuous_tape_passes_pulse_gates():
+    """2026-12-13 motion policy: ~120 swaps/1h, ~$4k/1h, 10 swaps/$400 in
+    5m — continuous motion with pauses — clears every pulse gate."""
+    feed = _feed()
+    entry = {"created_at": time.time() - 3600}
+    pair = _pair(volume={"h1": 4_000.0, "m5": 400.0},
+                 txns={"h1": {"buys": 70, "sells": 50},
+                       "m5": {"buys": 6, "sells": 4}})
+    assert feed._pulse_gate_reasons(pair, entry, time.time()) == []
+    assert feed._to_candidate(_raw(_pair=pair)) is not None
 
 
 def test_candidate_parser_rejects_dead_current_flow():

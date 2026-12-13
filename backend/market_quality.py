@@ -5,9 +5,13 @@ wash churn, dust activity or a single actor manufacturing volume.  This module
 reads the candidate's recent PumpSwap transactions directly and evaluates the
 trade flow BEFORE a live session is opened.
 
-The expensive I/O is bounded (newest 200 in-window transactions, 20 s) and
-uses the same endpoint failover as tick-0 calibration.  ``evaluate_trades`` is
-pure and unit-tested offline; ``probe_market_quality`` is the network wrapper.
+The expensive I/O is bounded (newest 600 in-window transactions over a
+30 min lookback, 20 s) and uses the same endpoint failover as tick-0
+calibration.  ``evaluate_trades`` is pure and unit-tested offline;
+``probe_market_quality`` is the network wrapper.  Since 2026-12-13 the
+verdict is continuity-based: pace floors are gone, and the probe rejects a
+tape whose motion is a burst followed by ages of silence (bucket coverage /
+quiet-run / recency), while a slow tape with recurring prints passes.
 
 Screen-phase persistence (2026-12-13): probed trades are ALSO aggregated to
 1 s candles and persisted with ``source='watch'`` so tick-0 calibration can
@@ -31,15 +35,37 @@ logger = logging.getLogger("market_quality")
 @dataclass
 class QualityConfig:
     enabled: bool = True
-    max_swaps: int = 200
-    lookback_seconds: float = 600.0
+    max_swaps: int = 600
+    # 2026-12-13 (continuous-motion directive): the probe window widens
+    # 600 s → 1800 s so a tape trading every ~30 s (a few dozen prints in
+    # 10 min) is measured over ~60+ trades.  The verdict is about CONTINUITY
+    # (inter-trade gaps), not pace: a steady slow tape passes, a burst-then-
+    # silence tape fails however much cumulative volume it did an hour ago.
+    lookback_seconds: float = 1800.0
     timeout_seconds: float = 20.0
-    min_swaps: int = 20
-    min_unique_traders: int = 15
+    min_swaps: int = 12
+    min_unique_traders: int = 6
     min_median_trade_sol: float = 0.005
     dust_threshold_sol: float = 0.005
     max_dust_share: float = 0.60
     max_top_wallet_volume_share: float = 0.65
+    # Continuity gate (2026-12-13).  Trades are bucketed into 90 s buckets
+    # over the window actually spanned by the sample (first→last trade, so a
+    # hot tape's 600-trade sample spanning seconds is judged on its real
+    # span, not the full lookback).  A token "has motion" when motion recurs
+    # through the span: at least half the buckets traded, no single silent
+    # stretch longer than 6 min (three quiet buckets ≈ four missed motions
+    # at the bucket size), and at least one trade in the last 3 min (the
+    # tape is moving NOW, not just earlier in the window).
+    motion_bucket_seconds: int = 90
+    motion_min_bucket_coverage: float = 0.50
+    motion_max_quiet_bucket_run: int = 3
+    motion_max_recency_seconds: float = 180.0
+    # Samples spanning less than this are a truncated burst (hot pool outran
+    # the fetch cap): continuity cannot be judged, so the gap rules are
+    # skipped and the two-sided/dust/wallet rules decide (the 1h aggregates
+    # upstream already proved heavy flow).
+    motion_min_span_seconds: float = 600.0
 
 
 @dataclass
@@ -62,7 +88,11 @@ def evaluate_trades(trades: list[dict], cfg: Optional[QualityConfig] = None,
       * too little verifiable flow to support the discovery claim;
       * dust farming (tiny prints dominating the tape);
       * too few independent actors;
-      * one wallet supplying most of the volume.
+      * one wallet supplying most of the volume;
+      * no CONTINUOUS motion (2026-12-13): motion that happened once then
+        stopped for ages — judged by 90 s bucket coverage / longest quiet
+        run / recency of the last print, never by pace.  A slow but steady
+        tape (a print every ~30 s with ordinary pauses) passes.
     Price direction is deliberately NOT a rejection reason here; the feed's
     chase gates handle entry timing separately.
     """
@@ -96,8 +126,37 @@ def evaluate_trades(trades: list[dict], cfg: Optional[QualityConfig] = None,
     sell = total - buy
     first = min(valid, key=lambda t: t.get("time") or 0)
     last = max(valid, key=lambda t: t.get("time") or 0)
+    t_first = float(first.get("time") or 0)
+    t_last = float(last.get("time") or 0)
     p0 = float(first.get("price") or 0)
     p1 = float(last.get("price") or 0)
+
+    # ── Continuity of motion (2026-12-13) ─────────────────────────────────
+    # Bucket the sampled trades (90 s buckets over first→last).  "Motion"
+    # means prints recurring through the span: coverage of traded buckets,
+    # the longest run of silent buckets, and how long ago the last print
+    # was.  Gaps are measured between TRADES (bucket runs), so one long
+    # silence — the burst-then-dead fingerprint — fails even when the
+    # token's cumulative 1h volume looks fine.
+    span = max(0.0, t_last - t_first)
+    bucket_s = max(10, int(cfg.motion_bucket_seconds))
+    n_buckets = int(span // bucket_s) + 1 if span > 0 else 1
+    traded_buckets = {int((float(t.get("time") or t_first) - t_first)
+                           // bucket_s) for t in valid}
+    coverage = len(traded_buckets) / n_buckets if n_buckets else 0.0
+    longest_quiet_run = 0
+    run = 0
+    for b in range(n_buckets):
+        if b in traded_buckets:
+            run = 0
+        else:
+            run += 1
+            longest_quiet_run = max(longest_quiet_run, run)
+    times_sorted = sorted(float(t.get("time") or 0) for t in valid)
+    max_gap = (max(b - a for a, b in zip(times_sorted, times_sorted[1:]))
+               if len(times_sorted) > 1 else span)
+    recency = max(0.0, time.time() - t_last) if t_last > 0 else None
+    motion_judged = span >= float(cfg.motion_min_span_seconds)
 
     v.metrics.update({
         "volume_sol": round(total, 6),
@@ -107,8 +166,16 @@ def evaluate_trades(trades: list[dict], cfg: Optional[QualityConfig] = None,
         "dust_share": round(dust, 6),
         "unique_traders": unique_traders,
         "top_wallet_volume_share": round(top_wallet, 6),
-        "window_seconds": max(0, int((last.get("time") or 0) - (first.get("time") or 0))),
+        "window_seconds": max(0, int(span)),
         "price_change_pct": round((p1 / p0 - 1.0) * 100.0, 4) if p0 > 0 else None,
+        "motion_span_seconds": round(span, 1),
+        "motion_buckets": n_buckets,
+        "motion_bucket_coverage": round(coverage, 4),
+        "motion_longest_quiet_run": longest_quiet_run,
+        "motion_max_gap_seconds": round(max_gap, 1),
+        "motion_recency_seconds": (round(recency, 1)
+                                   if recency is not None else None),
+        "motion_judged": motion_judged,
     })
 
     if dust > cfg.max_dust_share and median < cfg.min_median_trade_sol:
@@ -117,6 +184,23 @@ def evaluate_trades(trades: list[dict], cfg: Optional[QualityConfig] = None,
         v.reasons.append(f"single_actor_tape_{unique_traders}wallets")
     if top_wallet > cfg.max_top_wallet_volume_share:
         v.reasons.append(f"wallet_volume_control_{top_wallet*100:.0f}pct")
+    if motion_judged:
+        if coverage < float(cfg.motion_min_bucket_coverage):
+            v.reasons.append(
+                f"no_motion_coverage_{coverage*100:.0f}pct"
+                f"_{n_buckets}buckets")
+        elif longest_quiet_run > int(cfg.motion_max_quiet_bucket_run):
+            v.reasons.append(
+                f"no_motion_gap_{longest_quiet_run}quiet_buckets")
+        elif (recency is not None
+              and recency > float(cfg.motion_max_recency_seconds)):
+            v.reasons.append(f"no_motion_stale_{recency:.0f}s")
+    elif (recency is not None
+          and recency > float(cfg.motion_max_recency_seconds)
+          and float(cfg.motion_max_recency_seconds) > 0):
+        # Short-span samples (truncated burst) skip the coverage rules but
+        # never the recency rule: the last print must still be recent.
+        v.reasons.append(f"no_motion_stale_{recency:.0f}s")
 
     v.verdict = "reject" if v.reasons else "pass"
     return v

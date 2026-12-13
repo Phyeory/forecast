@@ -505,7 +505,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min Holders</label>
-                <input id="af-min-holders" type="number" class="form-input" value="400" step="50" min="0" />
+                <input id="af-min-holders" type="number" class="form-input" value="150" step="50" min="0"
+                  title="Participation floor (2026-12-13): lowered 400 → 150 — a quiet-but-steady tape legitimately has fewer holders; motion continuity is judged by the tape probe." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Smart Money</label>
@@ -513,13 +514,13 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min Volume ($) — sustained (trending interval)</label>
-                <input id="af-min-volume" type="number" class="form-input" value="25000" step="1000" min="0"
-                  title="Sustained 1h USD volume — the OG-era gate (900 swaps/1h + $25k/1h selected mid-wave tapes). Must ALSO pass the 5m live gate below." />
+                <input id="af-min-volume" type="number" class="form-input" value="2500" step="500" min="0"
+                  title="1h USD volume existence floor (2026-12-13: was $25k — that demanded a hyperactive tape). Continuity (prints recurring, no ages-long silence) is decided by the tape probe, not pace." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Swaps — sustained (trending interval)</label>
-                <input id="af-min-swaps" type="number" class="form-input" value="300" step="50" min="0"
-                  title="Sustained 1h swap count. 900 selected mid-wave tapes; 300 keeps real markets while the tape probe verifies recent two-sided flow." />
+                <input id="af-min-swaps" type="number" class="form-input" value="60" step="10" min="0"
+                  title="1h swap existence floor (2026-12-13: was 300). A tape trading every ~30s has ~120/h — continuous motion the old floor rejected. The probe verifies the prints recur without long silences." />
               </div>
               <div class="form-group">
                 <label class="form-label">Live Min Volume ($) — 5m liveness</label>
@@ -596,8 +597,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Candidate TTL (s)</label>
-                <input id="af-feed-ttl" type="number" class="form-input" value="300" step="30" min="0"
-                  title="A candidate that cannot start within this window is dropped (the pump it was selected for is over). 300s = one 5m discovery window." />
+                <input id="af-feed-ttl" type="number" class="form-input" value="900" step="30" min="0"
+                  title="A candidate that cannot start within this window is dropped. 2026-12-13: 300 → 900s — the probe/screen queue legitimately takes longer than 5 min to reach a quiet candidate; 300s dropped them unchecked." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Migration Age (min)</label>
@@ -671,19 +672,19 @@
                   title="Axiom '100% bundle' translation: share of the visible top-10 wallets inside any coordination set." />
               </div>
               <div class="form-group">
-                <label class="form-label">Min Unique Traders 1h (40)</label>
-                <input id="af-min-viewers" type="number" class="form-input" value="40" step="10" min="0"
-                  title="Axiom 'Active Viewers ≥40' translation: unique traders in the pool's 1h Gecko snapshot." />
+                <label class="form-label">Min Unique Traders 1h (12)</label>
+                <input id="af-min-viewers" type="number" class="form-input" value="12" step="5" min="0"
+                  title="Axiom 'Active Viewers' translation: unique traders in the pool's 1h Gecko snapshot. 2026-12-13: 40 → 12 — steady quiet tapes have few distinct traders/hour; the probe checks actor diversity directly." />
               </div>
               <div class="form-group">
-                <label class="form-label">Min 5m Volume $ (0 = auto)</label>
-                <input id="af-min-vol-5m" type="number" class="form-input" value="0" step="500" min="0"
-                  title="CURRENT-activity floor (DexScreener 5m volume). 0 derives it from the 1h floor ÷12, so a token that pumped 30+ min ago and went quiet cannot be fed on stale cumulative volume." />
+                <label class="form-label">Min 5m Volume $</label>
+                <input id="af-min-vol-5m" type="number" class="form-input" value="150" step="50" min="0"
+                  title="CURRENT-activity floor (DexScreener 5m volume). 2026-12-13: absolute $150 (was 0=auto ÷12 pace, which rejected tapes trading every ~30s). Burst-then-silence is rejected by the tape probe's gap test." />
               </div>
               <div class="form-group">
-                <label class="form-label">Min 5m Swaps (0 = auto)</label>
-                <input id="af-min-swaps-5m" type="number" class="form-input" value="0" step="5" min="0"
-                  title="CURRENT-activity floor (DexScreener 5m txns). 0 derives it from the 1h floor ÷12." />
+                <label class="form-label">Min 5m Swaps</label>
+                <input id="af-min-swaps-5m" type="number" class="form-input" value="8" step="1" min="0"
+                  title="CURRENT-activity floor (DexScreener 5m txns). 2026-12-13: absolute 8 (was 0=auto ÷12 pace = 25). Any recent prints pass; continuity is the probe's gap test." />
               </div>
             </div>
 

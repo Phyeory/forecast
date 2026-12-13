@@ -37,10 +37,13 @@ to the dashboard so the user can tune them in real-time.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import sqlite3
 import time
 from dataclasses import dataclass, field, asdict
+from pathlib import Path
 from typing import Optional, Callable, Awaitable
 
 import feed_store
@@ -128,7 +131,11 @@ DEFAULT_MIN_LIQUIDITY_USD         = 5_000.0
 # Soft participation floor from RugCheck's totalHolders.  The old 750 floor
 # was a shape gate from the GMGN era; the migration-board names carry
 # 435-1,990 holders at discovery.  0 disables the gate entirely.
-DEFAULT_MIN_HOLDERS               = 400
+# 2026-12-13 (user directive: feed anything with CONTINUOUS motion, not only
+# hyperactive tapes): the holder floor only counts mints that EXIST — a
+# token trading a few times a minute legitimately has fewer holders.  The
+# continuity decision now belongs to the tape probe's inter-trade gap test.
+DEFAULT_MIN_HOLDERS               = 150
 DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate retired 2026-11-28)
 # OP: "lots of motion - trending coins" — require minimum USD volume over the
 # trending interval to ensure a token is actively traded (not idle rope).
@@ -137,10 +144,19 @@ DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate
 # arbitrary bucket edges; `market_quality.probe_market_quality` now verifies
 # the token's own recent swaps directly.  The saved GMGN call funds the
 # completed-trenches source.
-DEFAULT_MIN_VOLUME_USD            = 25_000.0
+# 2026-12-13 (user directive): the 1h pace floors ($25k / 300 swaps) demanded
+# a HYPERACTIVE tape — a token trading every ~30 s (~120/h, a few $k/h) has
+# continuous motion with ordinary pauses, yet could never clear them, so
+# the feed starved while discovery was healthy (watch≈260, ~1-4 feeds/h).
+# The 1h aggregates now only require that the token EXISTED and traded at
+# all; whether its motion is continuous (vs a burst then ages of silence) is
+# decided by the tape probe's gap metrics over a ~30 min on-chain window
+# (market_quality.evaluate_trades).  The chase caps (+300% 1h / +25% 5m) and
+# the organic screen are unchanged — this loosens pacing, not rug safety.
+DEFAULT_MIN_VOLUME_USD            = 2_500.0
 # Trending activity floor — real motion, not churn: the good cohort was
 # SLOWER than the rug cohort, so 900 swaps/1h merely preferred wash tapes.
-DEFAULT_MIN_SWAPS                 = 300
+DEFAULT_MIN_SWAPS                 = 60
 # Legacy 5m/1h intersection knobs (no longer used by discovery; kept so an
 # older dashboard payload still validates).  `spike_ratio_max` is likewise
 # retained for config compatibility.
@@ -241,7 +257,13 @@ DEFAULT_MAX_FEEDS_PER_TICK          = 4
 # was selected for is over).  Dropped and released, never silently burned.
 # 2026-11-30: tightened 900 → 300 alongside the 5m discovery window — a
 # candidate older than one 5m window may already be dead when it spawns.
-DEFAULT_FEED_CANDIDATE_TTL_SECONDS  = 300.0
+# 2026-12-13: back to 900 (the 2026-11-30 value).  Under the continuous-
+# motion policy the probe/screen queue legitimately takes longer than 5 min
+# to reach a quiet candidate (6 probes + 3 screens per 30 s tick, ranked
+# motion-first); a 300 s TTL silently dropped them as "stale" before they
+# were ever checked.  The motion the probe verified is still inside its
+# window at spawn, so a 15 min queue wait is not a dead-chase risk.
+DEFAULT_FEED_CANDIDATE_TTL_SECONDS  = 900.0
 DEFAULT_COOLDOWN_AFTER_FEED_MINUTES = 1.0
 DEFAULT_EXCLUDE_MINTS              = ""   # comma-separated manual exclusion
 
@@ -356,8 +378,15 @@ class AutofeedConfig:
     # txns.m5) is the current-activity check.  0 = derive from the effective
     # 1h floors as a 5-minute pace (÷12), so it can never drift from the
     # frozen policy; >0 = explicit override.
-    min_live_volume_5m_usd: float = 0.0
-    min_live_swaps_5m:      int = 0
+    # 2026-12-13 (continuous-motion directive): the derived ÷12 pace is the
+    # SAME hyperactivity mistake one window down — it rejects a tape trading
+    # every ~30 s.  The defaults are now ABSOLUTE motion floors (any recent
+    # prints at all): the burst-then-silence pattern the 5m gate exists to
+    # kill is rejected by the tape probe's gap test, which sees actual
+    # inter-trade times instead of a 5m aggregate.  Set explicitly on the
+    # dashboard to re-tighten.
+    min_live_volume_5m_usd: float = 150.0
+    min_live_swaps_5m:      int = 8
     spike_ratio_max:        float = DEFAULT_SPIKE_RATIO_MAX
     order_by:               str = DEFAULT_ORDER_BY               # server-side ranking key
     require_migration_exchange: bool = DEFAULT_REQUIRE_MIGRATION_EXCHANGE
@@ -463,7 +492,18 @@ class AutofeedConfig:
     # volume/swaps needed to qualify (fresh pools start at 0 on the pool).
     pulse_watch_hours: float = 2.0
     pulse_max_watch: int = 300
-    pulse_new_pool_pages: int = 1
+    # Persist the watch buffer to data/pulse_watch.json (throttled writes)
+    # and restore it on start.  Without this every backend restart wiped
+    # all queued candidates; recovery depended on the rotating backfill
+    # boards re-surfacing them — a 40-min-old mover not on any current
+    # trending page was lost permanently (67f88ZPK/HhRJEB3F, 2026-12-13).
+    pulse_watch_persist: bool = True
+    pulse_watch_persist_seconds: float = 30.0
+    # 2 pages: page 1 covers ~75 s of chain time; a launch burst pushes a
+    # PumpSwap creation off page 1 between 30 s polls (2026-12-13 audit).
+    # Total Gecko budget stays ~3 calls/30 s (2 new + 1 backfill), inside
+    # the burst quota with the existing 429 backoff.
+    pulse_new_pool_pages: int = 2
     # Hot-board backfill (created-at ≤ this age, and still passing CURRENT
     # 1h gates) — catches a 5-hour-old high-volume migration like 26fF.
     pulse_backfill_enabled: bool = True
@@ -475,7 +515,10 @@ class AutofeedConfig:
     pulse_max_token_age_hours: float = 168.0
     # Axiom "Active Viewers ≥ 40" translation: unique traders in the pool's
     # 1 h Gecko snapshot.  0/unknown skips the gate (PumpPortal-only rows).
-    pulse_min_unique_traders_1h: int = 40
+    # 2026-12-13: lowered 40 → 12 under the continuous-motion policy — a
+    # quiet-but-steady tape has few distinct traders per hour, and the probe
+    # now checks actor diversity (≥6 wallets in the probe window) directly.
+    pulse_min_unique_traders_1h: int = 12
     # Direct PumpSwap pools (no pump.fun curve pair, mint not ending "pump")
     # are a scam-heavy class at launch (UBF/BXBL, 2026-12-08).  They must
     # prove a longer organic track record; pump.fun migrations may feed early.
@@ -576,6 +619,15 @@ class AutoFeed:
         self._pulse_task: Optional[asyncio.Task] = None
         self._pulse_client = GeckoPulseClient()
         self._pulse_watch: dict[str, dict] = {}
+        # Watch persistence (2026-12-13): throttled atomic writes to
+        # data/pulse_watch.json + restore on start, so a restart no longer
+        # loses every queued candidate (see pulse_watch_persist config).
+        self._pulse_watch_path = (
+            os.environ.get("PUMPCHART_PULSE_WATCH")
+            or str(Path(__file__).parent / "data" / "pulse_watch.json"))
+        self._pulse_watch_last_persist = 0.0
+        self._pulse_watch_dirty = False
+        self._pulse_restored = 0
         self._pulse_lock = asyncio.Lock()
         self._pulse_last_poll_at: float = 0.0
         self._pulse_last_backfill_at: float = 0.0
@@ -628,6 +680,16 @@ class AutoFeed:
             logger.warning("[AutoFeed] Already running — ignoring duplicate start()")
             return False
 
+        # Restore the persisted watch buffer before the loops start so a
+        # restart resumes queued candidates instead of re-discovering them
+        # from scratch (2026-12-13).  Restored entries refresh live before
+        # any emission (see _pulse_watch_restore).
+        _restored = self._pulse_watch_restore()
+        if _restored:
+            logger.info(
+                f"[AutoFeed] Restored {_restored} watch entries from "
+                f"{self._pulse_watch_path}")
+
         self._stop_evt.clear()
         self._task = asyncio.ensure_future(self._loop())
         if self.config.pulse_discovery_enabled:
@@ -654,7 +716,7 @@ class AutoFeed:
                 or self.config.min_liquidity_usd > 15_000.0):
             logger.warning(
                 "[AutoFeed] STALE GATES from dashboard: mcap>=%.0f liq>=%.0f "
-                "holders>=%d (backend pulse defaults are 20000/5000/400). "
+                "holders>=%d (backend pulse defaults are 20000/5000/150). "
                 "Hard-refresh the dashboard (app.js?v=150) and re-save the "
                 "autofeed panel, or the feed will look starved.",
                 self.config.min_mcap_usd, self.config.min_liquidity_usd,
@@ -710,6 +772,9 @@ class AutoFeed:
             await self._pulse_client.close()
         except Exception:
             pass
+        # Final forced persist so a clean stop loses nothing (a hard kill
+        # still keeps the last throttled snapshot, ≤30 s stale).
+        self._pulse_watch_persist(force=True)
         logger.info("[AutoFeed] Stopped")
 
     def is_running(self) -> bool:
@@ -1491,7 +1556,87 @@ class AutoFeed:
         ("trending", "6h", 1),
         ("top", "h24_volume_usd_desc", 1),
         ("top", "h24_volume_usd_desc", 2),
+        # 2026-12-13: page 3 of the 1h board — a mover that fell off p1/p2
+        # during a burst (and any restart) previously had no path back in;
+        # persistence covers the in-watch window, this covers the rest.
+        ("trending", "1h", 3),
+        ("trending", "6h", 2),
     )
+
+    # ── Watch persistence (2026-12-13) ────────────────────────────────────
+    # The watch buffer used to be memory-only: every restart lost all
+    # queued candidates, and recovery depended on the rotating backfill
+    # boards re-surfacing them (67f88ZPK/HhRJEB3F lost exactly this way).
+    # Entries are now written atomically (tmp + replace) to
+    # data/pulse_watch.json, throttled, and restored on start with
+    # `first_seen` preserved (expiry still measures OUR watch time) but
+    # pair/rug/refesh timestamps reset so a stale snapshot never emits
+    # without a live refresh.  Persist failure never breaks the feed.
+
+    def _pulse_watch_persist(self, force: bool = False) -> None:
+        if not getattr(self.config, "pulse_watch_persist", True):
+            return
+        now = time.time()
+        interval = max(5.0, float(
+            getattr(self.config, "pulse_watch_persist_seconds", 30.0) or 30.0))
+        if not force and not self._pulse_watch_dirty:
+            return
+        if not force and now - self._pulse_watch_last_persist < interval:
+            return
+        try:
+            path = self._pulse_watch_path
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(list(self._pulse_watch.values()), f)
+            os.replace(tmp, path)
+            self._pulse_watch_last_persist = now
+            self._pulse_watch_dirty = False
+        except Exception as e:
+            logger.debug(f"[AutoFeed] pulse watch persist failed: {e}")
+
+    def _pulse_watch_restore(self) -> int:
+        """Restore persisted watch entries.  Returns the count restored.
+
+        Stale/corrupt snapshots degrade to an empty watch (the poll loop
+        refills within a minute) — never a crash.  Entries whose watch
+        window already expired are dropped by the normal prune.
+        """
+        self._pulse_restored = 0
+        if not getattr(self.config, "pulse_watch_persist", True):
+            return 0
+        try:
+            with open(self._pulse_watch_path) as f:
+                rows = json.load(f)
+        except FileNotFoundError:
+            return 0
+        except Exception as e:
+            logger.warning(f"[AutoFeed] pulse watch restore failed: {e}")
+            return 0
+        now = time.time()
+        watch_h = max(0.1, float(self.config.pulse_watch_hours))
+        if not isinstance(rows, list):
+            return 0
+        for entry in rows:
+            if not isinstance(entry, dict):
+                continue
+            mint = str(entry.get("mint") or "").strip()
+            if not mint or mint in self._pulse_watch:
+                continue
+            first_seen = float(entry.get("first_seen") or now)
+            if now - first_seen > watch_h * 3600.0:
+                continue  # watch window already expired while offline
+            # Never trust a restored snapshot for emission: force a live
+            # DexScreener/RugCheck refresh before any row is emitted.
+            entry["pair"] = {}
+            entry["rug"] = {}
+            entry["rug_at"] = 0.0
+            entry["next_refresh"] = 0.0
+            entry["attempts"] = 0
+            entry["first_seen"] = first_seen
+            self._pulse_watch[mint] = entry
+            self._pulse_restored += 1
+        return self._pulse_restored
 
     def _pulse_prune(self, now: float) -> None:
         """Drop expired/fed watch entries and enforce the buffer cap.
@@ -1503,6 +1648,7 @@ class AutoFeed:
         Token age still feeds the lifecycle band inside the candidate parser.
         """
         watch_h = max(0.1, float(self.config.pulse_watch_hours))
+        _before = len(self._pulse_watch)
         for mint, entry in list(self._pulse_watch.items()):
             if now - float(entry.get("first_seen") or now) > watch_h * 3600.0:
                 self._pulse_watch.pop(mint, None)
@@ -1521,6 +1667,11 @@ class AutoFeed:
             keep = {m for m, _ in ranked[:cap]}
             self._pulse_watch = {m: e for m, e in self._pulse_watch.items()
                                  if m in keep}
+        if len(self._pulse_watch) != _before:
+            self._pulse_watch_dirty = True
+        # Throttled persist: catches up adds (marked dirty in _pulse_add)
+        # and prunes at most once per persist interval per prune call.
+        self._pulse_watch_persist()
 
     def _pulse_add(self, p: PulsePool) -> bool:
         """Add a discovered pool to the watch buffer (dedupe by mint)."""
@@ -1561,6 +1712,7 @@ class AutoFeed:
         }
         self._pulse_source_tally[p.source] = (
             self._pulse_source_tally.get(p.source, 0) + 1)
+        self._pulse_watch_dirty = True
         return True
 
     async def _pulse_loop(self):
@@ -1588,8 +1740,19 @@ class AutoFeed:
         if now < self._pulse_geo_backoff_until:
             return
         self._pulse_last_poll_at = now
-        pools = await self._pulse_client.new_pools(
-            pages=int(self.config.pulse_new_pool_pages))
+        # Alternate the new_pools page poll-to-poll (2026-12-13): fetching
+        # pages 1+2 AND a backfill board every 30 s = 3 calls/poll tripped
+        # GeckoTerminal's burst quota every poll (logged 429s, silent
+        # backfill starvation).  Alternating keeps 2 calls/30 s — the
+        # pre-existing budget — while still covering page 2 every minute,
+        # so a burst still cannot push a PumpSwap creation past us.
+        _np_pages = max(1, int(self.config.pulse_new_pool_pages))
+        if _np_pages >= 2:
+            _page = 1 + (getattr(self, "_pulse_np_idx", 0) % _np_pages)
+            self._pulse_np_idx = getattr(self, "_pulse_np_idx", 0) + 1
+            pools = await self._pulse_client.new_pools(pages=_page)
+        else:
+            pools = await self._pulse_client.new_pools(pages=1)
         if int(getattr(self._pulse_client, "last_status", 0) or 0) == 429:
             # GeckoTerminal's public quota is bursty (~3-4 calls / 20 s).
             # Back off for 90 s and skip the backfill call as well; the
@@ -1632,6 +1795,16 @@ class AutoFeed:
             except Exception as e:
                 hot = []
                 self._pulse_last_error = f"backfill: {e}"
+            if int(getattr(self._pulse_client, "last_status", 0) or 0) == 429:
+                # A backfill-board 429 must back off too — previously only
+                # new_pools 429s did, so a quota squeeze silently starved
+                # the backfill every poll (2026-12-13 audit).
+                self._pulse_geo_backoff_until = now + 90.0
+                self._pulse_last_error = "geckoterminal 429 (backfill) — backing off 90s"
+                logger.info(
+                    "[AutoFeed] Pulse: geckoterminal 429 (backfill) — backoff 90s")
+                self._pulse_prune(now)
+                return
             added = 0
             for p in hot:
                 if self._pulse_add(p):
@@ -1782,7 +1955,12 @@ class AutoFeed:
                    and self._feed_retry_after.get(e["mint"], 0.0) <= now]
             if not due:
                 return
-            due.sort(key=lambda e: (-float((e.get("gecko") or {})
+            # Never-refreshed entries first (restored snapshots have no
+            # pair yet and stale/zero gecko volume — ranking them by that
+            # volume starved them behind the whole buffer, 2026-12-13),
+            # then by known volume, then newest.
+            due.sort(key=lambda e: (0 if not e.get("pair") else 1,
+                                    -float((e.get("gecko") or {})
                                            .get("volume_1h") or 0.0),
                                     -float(e.get("created_at") or 0.0)))
             batch = due[:90]
@@ -2297,15 +2475,21 @@ class AutoFeed:
                         continue
                     if q.verdict == "reject":
                         # Hot-token sample truncation (2026-12-08): the probe
-                        # scans the newest 200 pool signatures inside a ~20 s
+                        # scans the newest pool signatures inside a ~20 s
                         # budget.  On a pool doing >1k swaps/h that sample
                         # covers seconds and wrongly reports thin_tape /
                         # single_actor (RUMORS: 17 swaps in the sample, 23k
-                        # tx/1h).  The candidate already passed >=$25k/1h and
-                        # >=300 swaps/1h, so sample-size reasons are not
-                        # evidence of a dead tape; keep dust/top-wallet.
+                        # tx/1h).  The candidate already passed the 1h
+                        # aggregates, so sample-size reasons are not evidence
+                        # of a dead tape; keep dust/top-wallet.
+                        # 2026-12-13: no_motion_* joins the sample-artifact
+                        # family — a truncated burst sample has no span to
+                        # judge continuity on (evaluate_trades already skips
+                        # the coverage rules there; a stale last print on a
+                        # proven 1h mover is still a sample artifact).
                         _sample_only = all(
-                            str(r).startswith(("thin_tape", "single_actor_tape"))
+                            str(r).startswith(("thin_tape", "single_actor_tape",
+                                                "no_motion_"))
                             for r in (q.reasons or ["unknown"]))
                         if (_sample_only and cand.swaps >= 1000):
                             logger.info(
@@ -2574,6 +2758,9 @@ class AutoFeed:
             "pulse_watch_hours": self.config.pulse_watch_hours,
             "pulse_watch": len(self._pulse_watch),
             "pulse_max_watch": self.config.pulse_max_watch,
+            "pulse_watch_persist": bool(
+                getattr(self.config, "pulse_watch_persist", True)),
+            "pulse_watch_restored": int(getattr(self, "_pulse_restored", 0)),
             "pulse_last_poll_at": self._pulse_last_poll_at,
             "pulse_last_backfill_at": self._pulse_last_backfill_at,
             "pulse_last_error": self._pulse_last_error,
@@ -2648,6 +2835,18 @@ class AutoFeed:
             "tape_unavailable_tally": dict(self._tape_unavailable_tally),
             "tape_quality_enabled": self.config.tape_quality_enabled,
             "tape_quality_max_probes_per_tick": self.config.tape_quality_max_probes_per_tick,
+            # Continuity-of-motion probe config (2026-12-13): report the
+            # live QualityConfig defaults so the dashboard can show what
+            # "has motion" means without a probe import on the hot path.
+            "tape_motion": {
+                "bucket_seconds": 90,
+                "min_bucket_coverage": 0.50,
+                "max_quiet_bucket_run": 3,
+                "max_recency_seconds": 180.0,
+                "min_span_seconds": 600.0,
+                "min_swaps": 12,
+                "min_unique_traders": 6,
+            },
             "migration_discovery_enabled": self.config.migration_discovery_enabled,
             "total_migration_events": self.total_migration_events,
             "last_migration_event_at": self.last_migration_event_at,
