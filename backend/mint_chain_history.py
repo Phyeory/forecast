@@ -145,8 +145,15 @@ def _ensure_table(conn: sqlite3.Connection) -> None:
 
 
 def persist_mint_history(mint: str, candles: list[dict],
-                         db_path: str = _DB_PATH) -> int:
-    """INSERT OR IGNORE fetched candles.  Returns rows actually inserted."""
+                         db_path: str = _DB_PATH,
+                         source: str = "chain") -> int:
+    """INSERT OR IGNORE fetched candles.  Returns rows actually inserted.
+
+    ``source`` distinguishes tick-0 calibration fetches ('chain') from
+    screen-phase watch tails ('watch', 2026-12-13): same table (the PK
+    includes source, so the two never collide); calibration unions them
+    with per-second precedence recordings > chain > watch.
+    """
     if not candles:
         return 0
     now = int(time.time())
@@ -160,11 +167,11 @@ def persist_mint_history(mint: str, candles: list[dict],
                 """INSERT OR IGNORE INTO mint_history_candles
                    (mint, time, open, high, low, close, volume,
                     buy_volume, sell_volume, pool_sol, source, fetched_at)
-                   VALUES (?,?,?,?,?,?,?,?,?,?, 'chain', ?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?, ?, ?)""",
                 (mint, int(c["time"]), float(c["open"]), float(c["high"]),
                  float(c["low"]), float(c["close"]), float(c["volume"]),
                  float(c["buy_volume"]), float(c["sell_volume"]),
-                 float(c.get("pool_sol", 0.0)), now),
+                 float(c.get("pool_sol", 0.0)), str(source), now),
             )
             inserted += cur.rowcount if cur.rowcount > 0 else 0
         conn.commit()
@@ -192,8 +199,8 @@ def load_chain_candles(mint: str, before_unix: float,
             """SELECT time, open, high, low, close, volume,
                       buy_volume, sell_volume, pool_sol
                FROM mint_history_candles
-               WHERE mint=? AND time >= ? AND time < ? AND source='chain'
-               ORDER BY time ASC""",
+               WHERE mint=? AND time >= ? AND time < ? AND source IN ('chain', 'watch')
+               ORDER BY time ASC, source DESC""",
             (mint, float(lower), float(upper)),
         ).fetchall()
         return [

@@ -902,8 +902,8 @@ def calibrate_from_mint_history(
                 """SELECT time, open, high, low, close, volume,
                           buy_volume, sell_volume, pool_sol
                    FROM mint_history_candles
-                   WHERE mint=? AND time >= ? AND time < ? AND source='chain'
-                   ORDER BY time ASC""",
+                   WHERE mint=? AND time >= ? AND time < ? AND source IN ('chain', 'watch')
+                   ORDER BY time ASC, source DESC""",
                 (mint, lower, before),
             ).fetchall()
         except sqlite3.OperationalError:

@@ -64,8 +64,9 @@ def _init_cache_key(mint: str, cutoff: float, lookback_seconds: float,
     # v2 (2026-12-13): the chain-history fetch underneath this key changed
     # (batched transactions, 6000-sig cap) — pre-fix snapshots are fitted on
     # starved 20-70 candle surfaces and must never satisfy a post-fix replay.
+    # v3 (2026-12-13): screen-phase watch tails join the calibration union.
     raw = '|'.join((
-        'v2',
+        'v3',
         str(mint or ''),
         f'{float(cutoff):.0f}',
         repr(float(lookback_seconds)),

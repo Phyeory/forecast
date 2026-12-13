@@ -8,6 +8,12 @@ trade flow BEFORE a live session is opened.
 The expensive I/O is bounded (newest 200 in-window transactions, 20 s) and
 uses the same endpoint failover as tick-0 calibration.  ``evaluate_trades`` is
 pure and unit-tested offline; ``probe_market_quality`` is the network wrapper.
+
+Screen-phase persistence (2026-12-13): probed trades are ALSO aggregated to
+1 s candles and persisted with ``source='watch'`` so tick-0 calibration can
+union the probe tail instead of refetching it.  Persistence is best-effort
+and never affects the verdict; causality is preserved because calibration
+only ever reads rows with ``time < session_anchor``.
 """
 
 from __future__ import annotations
@@ -131,8 +137,10 @@ async def probe_market_quality(mint: str,
                                cfg: Optional[QualityConfig] = None) -> QualityVerdict:
     """Read recent pool swaps and return a flow-quality verdict.
 
-    No data is persisted: the full tick-0 calibration walk still runs at
-    session creation, so this probe never shrinks the calibration sample.
+    Probed trades are persisted as ``source='watch'`` 1 s candles (2026-12-13)
+    so tick-0 calibration unions this tail instead of refetching it; the
+    verdict itself is computed from the in-memory trades exactly as before.
+    Persistence failure never changes the verdict.
     """
     cfg = cfg or QualityConfig()
     if not cfg.enabled:
@@ -188,6 +196,16 @@ async def probe_market_quality(mint: str,
             )
         if not trades:
             return QualityVerdict(mint=mint, reasons=["no_trade_data"])
+        # Persist the probe tail for tick-0 calibration (best-effort; the
+        # verdict below is computed from `trades` regardless).
+        try:
+            _candles = mch._candles_from_trades(
+                [{k: v for k, v in t.items() if k != "trader"} for t in trades])
+            if _candles:
+                mch.persist_mint_history(mint, _candles, source="watch")
+        except Exception as _persist_exc:
+            logger.debug("[MarketQuality] %s… watch persist failed: %s",
+                         mint[:8], _persist_exc)
         return evaluate_trades(trades, cfg=cfg, mint=mint)
     except Exception as e:
         logger.debug(f"[MarketQuality] {mint[:8]}… probe failed: {e}")
