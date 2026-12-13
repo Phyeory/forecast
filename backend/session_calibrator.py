@@ -926,6 +926,41 @@ def calibrate_from_mint_history(
     # Keep only the rolling tail (most recent physics), then build the
     # (N, 9) candle array the estimator expects (rec-id column unused here).
     rows = rows[-MAX_MINT_CANDLES:]
+
+    # Gap-segmentation (2026-12-13): chain-fetched history can be SPARSE
+    # (stride-sampled signatures → seconds with no trade become holes, and a
+    # quiet token genuinely has empty seconds).  The estimator assumes a
+    # contiguous 1 s grid — its coarse autocorrelation windows then mix
+    # across hours-long holes and clip-pin (the Dec-12 thin-fit failure).
+    # Keep the LONGEST contiguous segment (single missing seconds bridged by
+    # forward-fill below); fall back to the full tail when no segment is
+    # meaningfully dense, so dense recordings are untouched.
+    times = [int(r[0]) for r in rows]
+    bridged: list[list] = []
+    seg_start = 0
+    last_kept_t = times[0]
+    for i in range(1, len(times)):
+        if times[i] - last_kept_t > 10:
+            bridged.append(rows[seg_start:i])
+            seg_start = i
+        last_kept_t = times[i]
+    bridged.append(rows[seg_start:])
+    best = max(bridged, key=len)
+    if len(best) >= min_candles and len(best) < len(rows):
+        # Forward-fill bridged single seconds (≤10 s holes) onto a 1 s grid.
+        prev = None
+        filled: list = []
+        t_prev = None
+        for r in best:
+            t = int(r[0])
+            if prev is not None and t_prev is not None and 1 < t - t_prev <= 10:
+                for gt in range(t_prev + 1, t):
+                    filled.append((gt, prev[1], prev[2], prev[3], prev[4],
+                                   0.0, 0.0, 0.0, prev[8]))
+            filled.append(tuple(r))
+            prev = r
+            t_prev = t
+        rows = filled
     arr = np.array([[0.0] + list(r[1:]) for r in rows], dtype=float)
     duration_s = float(rows[-1][0] - rows[0][0] + 1)
 

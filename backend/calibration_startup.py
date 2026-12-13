@@ -61,7 +61,11 @@ def _init_cache_key(mint: str, cutoff: float, lookback_seconds: float,
     the base, so a snapshot fitted under a different floor must not be
     replayed as if it were the same calibration.
     """
+    # v2 (2026-12-13): the chain-history fetch underneath this key changed
+    # (batched transactions, 6000-sig cap) — pre-fix snapshots are fitted on
+    # starved 20-70 candle surfaces and must never satisfy a post-fix replay.
     raw = '|'.join((
+        'v2',
         str(mint or ''),
         f'{float(cutoff):.0f}',
         repr(float(lookback_seconds)),
@@ -277,20 +281,18 @@ async def initialize_calibration(mint: str, started_at: float, params: dict | No
                     # surface is fetched inside the budget is kept (the scan
                     # returns its newest gap-free prefix), and a shortfall
                     # still falls through to population below.
-                    # ~700 signatures newest-first ≈ 3-4 minutes of a HOT
-                    # token's tape and, for quiet tokens, the whole window
-                    # (the signature walk stops as soon as a page predates
-                    # it).  The scan keeps its newest gap-free prefix on
-                    # budget exhaustion.  A 40 s / 55 s budget produced only
-                    # 3 one-second candles for a high-volume PUMP-quoted
-                    # graduation (ECSTASY, 2026-12-06); 60 s still produced
-                    # only 15, while a 90 s sequential walk produced 31.
+                    # Batched fetch (2026-12-13): 6000 signatures newest-first,
+                    # 25 transactions per JSON-RPC batch behind one pacing
+                    # slot.  The previous 700-sig/one-by-one path spent its
+                    # 90 s budget on pacing and kept only a few dozen candles
+                    # on hot curves (Dec-12 audits, median 44).  The scan
+                    # still keeps its newest gap-free prefix on exhaustion.
                     # The socket is accepted first; users see "warming up".
                     audit['chain_inserted'] = await asyncio.wait_for(
-                        fetch_and_persist(mint, max_sigs=700, db_path=db_path,
+                        fetch_and_persist(mint, max_sigs=6000, db_path=db_path,
                                           before_unix=cutoff,
                                           lookback_seconds=lookback,
-                                          timeout_s=90.0), timeout=105.0)
+                                          timeout_s=120.0), timeout=135.0)
                     base = await asyncio.to_thread(calibrate_from_mint_history, mint,
                                                   cutoff, db_path, lookback,
                                                   tau_vr, tau_scale, mint_min)

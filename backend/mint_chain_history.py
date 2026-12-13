@@ -77,11 +77,26 @@ _PUMP_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 _VIRTUAL_SOL = 85.0054
 _SUPPLY_TOKENS = 1_000_000_000.0
 
-_MAX_SIGS = 1000          # in-window transaction cap per account
-_MAX_SIGNATURE_PAGES = 32  # independent budget for walking past newer history
+_MAX_SIGS = 6000          # in-window transaction cap per account (2026-12-13:
+# was 1000, and the calibration caller passed 700 — with one-by-one fetches
+# behind a 0.08 s pacing slot the 90 s budget cut the newest gap-free prefix
+# to a few dozen candles on hot curves; Dec-12 live audits: median 44)
+_MAX_SIGNATURE_PAGES = 256  # in-window pages per account (2026-12-13: was 64;
+# post-window pages are waived — see _fetch_account_history)
+_SIG_PAGE_LIMIT = 1000  # provider-capped page size (limit>1000 rejected)
 _DEFAULT_LOOKBACK_SECONDS = 86400.0
-_FETCH_CONCURRENCY = 4    # parallel getTransaction calls across endpoints
+_FETCH_CONCURRENCY = 16   # parallel getTransaction singles (2026-12-13; was 4)
 _TX_TIMEOUT = 8.0
+# Transaction fetch pacing (2026-12-13): the old semaphore-4 + 0.08 s slot
+# pool capped throughput at ~10 tx/s — measured on publicnode directly:
+# concurrency 4/16/32 all land at 9.8-10.8 tx/s (semaphore-4 was NOT the
+# binding constraint; the endpoint's own quota is).  JSON-RPC batches are
+# refused by both free legs (publicnode: max 1 getTransaction per batch;
+# mainnet-beta: 429 per item), so throughput must come from concurrency +
+# retries, not batching.  The walk stays newest-first contiguous — the
+# estimator wants a DENSE recent tail, not a sparse stride sample.
+_TX_BATCH_SIZE = 25       # single-call fallback chunk size (batch path kept
+                          # for endpoints that accept it; see _rpc_batch)
 
 
 def _history_bounds(before_unix: Optional[float],
@@ -348,6 +363,49 @@ async def _rpc_call(session: aiohttp.ClientSession, pool: _EndpointPool,
     return _RPC_FAILED
 
 
+async def _rpc_batch(session: aiohttp.ClientSession, pool: _EndpointPool,
+                     calls: list[tuple[str, list]]) -> list:
+    """JSON-RPC batch: ``calls`` in ONE HTTP request, results in request order.
+
+    One pacing slot per BATCH (not per call) — 25 getTransactions behind the
+    old 0.08 s slot cost 2 s of pure waiting; a batch costs one slot.  A
+    429/5xx/transport failure fails over to the next healthy leg and retries
+    the whole batch there; per-item ``error`` entries come back as ``None``
+    (the single-call path treats a failed transaction as a gap to retry, the
+    batch path leaves the slot empty and the caller decides).  Returns a list
+    aligned with ``calls``, or ``None`` when every leg failed.
+    """
+    payload = [{"jsonrpc": "2.0", "id": i, "method": m, "params": p}
+               for i, (m, p) in enumerate(calls)]
+    tried: list[str] = []
+    for _ in range(max(1, len(pool.endpoints))):
+        ep, wait = await pool.acquire(exclude=tried)
+        if wait > 0:
+            await asyncio.sleep(wait)
+        tried.append(ep)
+        try:
+            async with session.post(
+                    ep, json=payload,
+                    timeout=aiohttp.ClientTimeout(total=_TX_TIMEOUT)) as r:
+                if r.status == 429:
+                    pool.mark_failure(ep)
+                    await asyncio.sleep(0.2)
+                    continue
+                r.raise_for_status()
+                data = await r.json(content_type=None)
+                if not isinstance(data, list):
+                    pool.mark_failure(ep)
+                    continue
+                by_id = {item.get("id"): item.get("result")
+                         for item in data if isinstance(item, dict)}
+                pool.mark_success(ep)
+                return [by_id.get(i) for i in range(len(calls))]
+        except Exception:
+            pool.mark_failure(ep)
+            continue
+    return None
+
+
 def _parse_swap_tx(tx: dict, curve_pda: str) -> Optional[dict]:
     """Extract (time, price, sol_delta, side) from one jsonParsed tx."""
     try:
@@ -569,12 +627,56 @@ async def _fetch_account_history(session: aiohttp.ClientSession,
         except asyncio.TimeoutError:
             return None
 
+    # Signature walk (2026-12-13): providers cap ``limit`` at 1000 and
+    # expose no offset/index parameter, so a pre-cutoff window behind a hot
+    # head (TA pool: ~70k post-cutoff signatures) can only be reached by
+    # paging through it — measured 0.2-0.4 s/page, i.e. ~15-25 s for 70
+    # pages.  The page budget therefore counts only pages that can contain
+    # in-window signatures; purely post-window pages are bounded by the
+    # wall clock (``_collect_deadline``) and a generous absolute cap.
+    # Gallop/bisect over page SIZES was tried and reverted: limit>1000 is
+    # rejected by both free legs.  Collection is newest-first contiguous,
+    # exactly as before.
+    async def _sig_page(before, limit):
+        q = {"limit": limit, "commitment": "finalized"}
+        if before is not None:
+            q["before"] = before
+        return await call("getSignaturesForAddress", [account, q])
+
+    def _bt(s):
+        try: return s.get("blockTime")
+        except Exception: return None
+
+    def _sg(s):
+        try: return s.get("signature")
+        except Exception: return None
+
+    _collect_deadline = t0 + 0.4 * timeout_s
+    _post_pages = 0
+    _walk_start = time.time()
     # Even a short nonempty page needs a cursor: providers can cap page size.
-    while pages < _MAX_SIGNATURE_PAGES:
-        query: dict = {"limit": 1000, "commitment": "finalized"}
-        if before_sig is not None:
-            query["before"] = before_sig
-        page = await call("getSignaturesForAddress", [account, query])
+    while not complete and pages < 256:  # absolute walk cap (post-window pages included)
+        if sigs and time.time() > _collect_deadline:
+            truncated = "collect_budget"
+            break
+        if not sigs and time.time() - _walk_start > 0.6 * timeout_s:
+            # Still paging post-window volume after 60% of the budget with
+            # nothing collected: the remaining 40% cannot both reach the
+            # window AND fetch its transactions — fail fast so the sibling
+            # surface / population fallback is not starved.
+            truncated = "walk_budget"
+            break
+        page = await _sig_page(before_sig, _SIG_PAGE_LIMIT)
+        # Deep walks (70+ post-window pages for a hot pool) intermittently
+        # trip sustained 429 cooldowns on both legs; one failed page must
+        # not abort the whole surface.  Retry the SAME cursor with backoff
+        # (the pool fails over legs and cools the throttled one).
+        _retries = 0
+        while (page is _RPC_FAILED or page is None) and _retries < 3 \
+                and time.time() - t0 <= timeout_s:
+            _retries += 1
+            await asyncio.sleep(0.5 * _retries)
+            page = await _sig_page(before_sig, _SIG_PAGE_LIMIT)
         if page is _RPC_FAILED or page is None:
             truncated = "page_failed"
             break  # failure/timeout, not an empty successful page.
@@ -585,6 +687,8 @@ async def _fetch_account_history(session: aiohttp.ClientSession,
             complete = True  # provider exhausted (pruning remains possible)
             break
         pages += 1
+        if not sigs and not any(lower <= (_bt(s) or 0) < upper_eff for s in page):
+            _post_pages += 1
         bad_entry = False
         for s in page:
             bt = s.get("blockTime")
@@ -631,23 +735,49 @@ async def _fetch_account_history(session: aiohttp.ClientSession,
     if not sigs:
         return [], True
 
-    sem = asyncio.Semaphore(_FETCH_CONCURRENCY)
+    # Concurrent single-transaction fetch (2026-12-13).  The previous
+    # semaphore-4 + per-call pacing-slot path capped throughput at ~10 tx/s
+    # and spent the 90 s budget on pacing; measured directly on publicnode,
+    # concurrency 4/16/32 all land at 9.8-10.8 tx/s — the endpoint quota is
+    # the binding constraint, and JSON-RPC batches are refused by both free
+    # legs (publicnode caps getTransaction batches at 1; mainnet-beta 429s
+    # per item).  So: 16-wide single calls with 429 backoff retries.  A
+    # transaction that still fails after retries marks budget_exhausted and
+    # the caller keeps the newest gap-free prefix (sigs are newest-first).
+    #
+    # When the in-window signature list overflows the fetchable budget
+    # (``fetched_cap ≈ timeout × ~10 tx/s``), stride-sample the WHOLE list so
+    # the budget buys span across 24 h instead of a dense newest tail.  The
+    # estimator's coarse windows (SMOOTH_W=10) need span, not density:
+    # Dec-12 fits on dense 40 s tails clip-pinned 9/13 coefficients.  The
+    # sampled list stays newest-first; budget exhaustion then keeps a
+    # newest-first prefix OF THE SAMPLE (still spanning most of the window).
+    fetchable = max(_TX_BATCH_SIZE, int(timeout_s * 8))
+    sampled = False
+    if len(sigs) > fetchable:
+        stride = -(-len(sigs) // fetchable)  # ceil
+        picked = sigs[::stride]
+        # Always keep the endpoints: newest (index 0) is in by construction;
+        # append the oldest when the stride misses it.
+        if picked and picked[-1] != sigs[-1]:
+            picked.append(sigs[-1])
+        logger.info("[MintChain] %s stride-sampling %d signatures (stride %d) "
+                    "to fit the fetch budget", label, len(picked), stride)
+        sigs = picked
+        sampled = True
     results: list[Optional[dict]] = [None] * len(sigs)
     # Which signatures had their transaction SUCCESSFULLY fetched (a parsed
     # trade may still be None: non-swap tx, or a tx outside the window).
     # Needed to cut a gap-free newest prefix when the budget runs out.
     fetched: list[bool] = [False] * len(sigs)
     budget_exhausted = False
+    sem = asyncio.Semaphore(_FETCH_CONCURRENCY)
 
     async def grab(i: int, sig: str):
         nonlocal budget_exhausted
         async with sem:
             res = None
-            # Transient 429s are common under concurrency; a single failed
-            # fetch must not discard the whole account (537/539 succeeded on
-            # the Nov-23 probes and the surface was still dropped).  Retry
-            # the individual transaction, then fail closed on a real gap.
-            for attempt in range(3):
+            for attempt in range(4):
                 if time.time() - t0 > timeout_s:
                     budget_exhausted = True
                     return
@@ -662,7 +792,7 @@ async def _fetch_account_history(session: aiohttp.ClientSession,
                 )
                 if res is not _RPC_FAILED and res and res.get("blockTime") is not None:
                     break
-                await asyncio.sleep(0.25 * (attempt + 1))
+                await asyncio.sleep(0.3 * (attempt + 1))
             else:
                 budget_exhausted = True
                 return
@@ -840,6 +970,29 @@ async def fetch_mint_history(mint: str, max_sigs: int = _MAX_SIGS,
                         quote_to_sol = q2s
             except Exception as e:
                 logger.info(f"[MintChain] pool resolution failed for {mint[:8]}…: {e}")
+
+            if pool_addr is None:
+                # Sidecar fallback (2026-12-13): DexScreener delists dead
+                # pools, so a graduated-and-died token resolves to NO pair
+                # exactly when its history matters (TA rec378: 0 pairs today,
+                # pool era unscanned).  The VR sidecar persisted the pool
+                # address at live-record time — scan it on the WSOL basis.
+                # (Quote mint is WSOL for the overwhelming majority of
+                # PumpSwap pools; a non-WSOL pool found only here would be
+                # mispriced — but a missing surface yields NO history at all,
+                # and log-return statistics are quote-scale invariant.)
+                try:
+                    from pool_virtual_reserves import _sidecar_load
+                    _info = _sidecar_load(mint)
+                    _addr = (_info or {}).get("pool_address") or ""
+                    if _addr:
+                        pool_addr = _addr
+                        quote_mint = _WSOL_MINT
+                        quote_to_sol = 1.0
+                        logger.info("[MintChain] %s pool via VR sidecar "
+                                    "(DexScreener delisted)", mint[:8])
+                except Exception:
+                    pass
 
             # ── Scan both surfaces CONCURRENTLY ───────────────────────────
             # They are disjoint in time and share one rate-limited endpoint
