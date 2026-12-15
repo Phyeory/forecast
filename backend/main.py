@@ -1093,7 +1093,12 @@ class _LiveSession:
         # volume while the price jitters, so the no-motion stop never fires
         # and a dead tape is recorded for hours.  An IDLE session that has
         # seen no REAL trade for this many seconds is terminated.  0 disables.
-        self.no_trade_stop_seconds: float = 180.0
+        # DISABLED 2026-12-15 (user directive): a started tape is never
+        # terminated for silence/motion reasons — shared-stream stalls made
+        # idle sessions time out en masse at 180 s (see _no_motion_watch).
+        # Pre-feed tape/motion gates are unaffected; the mcap floor, pool
+        # drain and rug tripwire still terminate started sessions.
+        self.no_trade_stop_seconds: float = 0.0
         self._last_real_trade_ts: float = time.time()
         self.subscribers: set[asyncio.Queue] = set()
         self.task: Optional[asyncio.Task] = None
@@ -2854,11 +2859,12 @@ async def _create_live_session(
         engine_kwargs=primary_kwargs,
         skip_simulation=skip_sim,
         engine_version=engine_version,
-        # User directive 2026-12-09: the no-motion stop is DISABLED (0.0).
-        # Quiet stretches are normal in these tapes, and terminating after
-        # 120 s of unchanged price ended otherwise-live sessions.  The
-        # no_trade_volume stop (180 s without a REAL trade while flat) in
-        # _LiveSession remains the dead-tape terminator.
+        # User directives 2026-12-09 + 2026-12-15: BOTH motion terminators
+        # are DISABLED for started sessions — no-motion here (0.0), and the
+        # no_trade_volume stop in _LiveSession (0.0).  Quiet stretches are
+        # normal in these tapes; motion-based termination ended live tapes
+        # en masse.  Pre-feed gates and the mcap/pool/tape safety stops
+        # (mcap_floor, pool_drain, rug_pull) are unaffected.
         no_motion_stop_seconds=0.0,
         calibration_audit=calibration_audit,
     )
