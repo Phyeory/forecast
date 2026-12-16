@@ -1,0 +1,4 @@
+{"t": 1797413336.3467045, "ts": "2026-12-16T09:28:56Z", "event": "order_status", "symbol": "ADBE", "order_id": "90d0d38f-2563-416c-b37d-0a4e096fd0de", "status": "new", "filled_qty": 0.0, "avg_price": 198.11, "reason": "state_sync"}
+{"t": 1797413336.636835, "ts": "2026-12-16T09:28:56Z", "event": "order_status", "symbol": "IBM", "order_id": "77d18d4a-fcd4-409f-8b7a-d10aaddb28b0", "status": "new", "filled_qty": 0.0, "avg_price": 265.73, "reason": "state_sync"}
+{"t": 1797413336.71104, "ts": "2026-12-16T09:28:56Z", "event": "order_status", "symbol": "LOW", "order_id": "2f669d55-d724-430c-95a3-89a13ce9f3e9", "status": "new", "filled_qty": 0.0, "avg_price": 216.745, "reason": "signal_1797310800"}
+{"t": 1797413336.7750707, "ts": "2026-12-16T09:28:56Z", "event": "order_status", "symbol": "MSTR", "order_id": "2e921f02-60ce-4f28-b660-5848322d8b2e", "status": "new", "filled_qty": 0.0, "avg_price": 56.73, "reason": "state_sync"}
