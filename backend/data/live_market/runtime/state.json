@@ -1,9 +1,9 @@
 {
- "saved_at": 1797403688.1188161,
+ "saved_at": 1797404902.882005,
  "book": {
-  "equity": 92979.79,
+  "equity": 92906.35,
   "cash": 66172.05,
-  "buying_power": 320801.85,
+  "buying_power": 320086.26,
   "positions": [
    {
     "asset_id": "2ac633b5-b3a7-4ba6-975d-f0f1e12dd1e4",
@@ -15,15 +15,15 @@
     "qty_available": "34",
     "avg_entry_price": "241.771471",
     "side": "long",
-    "market_value": "6768.72",
+    "market_value": "6764.3",
     "cost_basis": "8220.230014",
-    "unrealized_pl": "-1451.510014",
-    "unrealized_plpc": "-0.17658",
-    "unrealized_intraday_pl": "32.64",
-    "unrealized_intraday_plpc": "0.00485",
-    "current_price": "199.08",
+    "unrealized_pl": "-1455.930014",
+    "unrealized_plpc": "-0.17712",
+    "unrealized_intraday_pl": "28.22",
+    "unrealized_intraday_plpc": "0.00419",
+    "current_price": "198.95",
     "lastday_price": "198.12",
-    "change_today": "0.00485"
+    "change_today": "0.00419"
    },
    {
     "asset_id": "c00df298-9fb1-49e6-b9d9-92e3749ec5be",
@@ -75,15 +75,15 @@
     "qty_available": "119",
     "avg_entry_price": "92.082605",
     "side": "long",
-    "market_value": "6673.52",
+    "market_value": "6604.5",
     "cost_basis": "10957.829995",
-    "unrealized_pl": "-4284.309995",
-    "unrealized_plpc": "-0.39098",
-    "unrealized_intraday_pl": "-80.92",
-    "unrealized_intraday_plpc": "-0.01198",
-    "current_price": "56.08",
+    "unrealized_pl": "-4353.329995",
+    "unrealized_plpc": "-0.39728",
+    "unrealized_intraday_pl": "-149.94",
+    "unrealized_intraday_plpc": "-0.0222",
+    "current_price": "55.5",
     "lastday_price": "56.76",
-    "change_today": "-0.01198"
+    "change_today": "-0.0222"
    }
   ],
   "paper": true
@@ -193,7 +193,7 @@
   "KO": 0,
   "LLY": 0,
   "LMT": 0,
-  "LOW": 0,
+  "LOW": 1,
   "LRCX": 0,
   "MA": 0,
   "MCD": 0,
@@ -231,19 +231,17 @@
    "desired": 1,
    "reason": "state_sync",
    "submitted": true,
-   "order_id": "675a50e7-ddfd-42f1-b93f-baba79309fe8",
-   "target_qty": 34.11169964935876,
-   "late": false,
-   "booked_qty": 1.0
+   "order_id": "90d0d38f-2563-416c-b37d-0a4e096fd0de",
+   "target_qty": 35.172259098480644,
+   "late": false
   },
   "IBM": {
    "desired": 1,
    "reason": "state_sync",
    "submitted": true,
-   "order_id": "f857d2e0-669e-4f76-bad5-4c821e0fb085",
-   "target_qty": 24.865667860574828,
-   "late": false,
-   "booked_qty": 1.0
+   "order_id": "77d18d4a-fcd4-409f-8b7a-d10aaddb28b0",
+   "target_qty": 26.2220157678847,
+   "late": false
   },
   "LOW": {
    "desired": 1,
@@ -260,10 +258,9 @@
    "desired": 1,
    "reason": "state_sync",
    "submitted": true,
-   "order_id": "f63a5c13-6b57-4349-8058-a092e8ad3ef1",
-   "target_qty": 119.00325368581598,
-   "late": false,
-   "booked_qty": 2.0
+   "order_id": "2e921f02-60ce-4f28-b660-5848322d8b2e",
+   "target_qty": 122.82700951877317,
+   "late": false
   }
  }
 }
