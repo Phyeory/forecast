@@ -1,7 +1,7 @@
 fastapi==0.115.5
 uvicorn[standard]==0.32.1
 websockets==13.1
-aiohttp==3.11.10
+aiohttp==3.14.5
 python-dotenv==1.0.1
 # Numerical stack pinned to the versions that produced the validated
 # iteration results (strategy_engineV2.py imports scipy.signal.find_peaks).
