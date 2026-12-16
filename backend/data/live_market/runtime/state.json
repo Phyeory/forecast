@@ -1,9 +1,9 @@
 {
- "saved_at": 1797458089.3738854,
+ "saved_at": 1797459526.0838685,
  "book": {
-  "equity": 92763.16,
+  "equity": 92750.3,
   "cash": 58652.72,
-  "buying_power": 318203.88,
+  "buying_power": 318168.61,
   "positions": [
    {
     "asset_id": "2ac633b5-b3a7-4ba6-975d-f0f1e12dd1e4",
@@ -15,15 +15,15 @@
     "qty_available": "35",
     "avg_entry_price": "240.477143",
     "side": "long",
-    "market_value": "7045.5",
+    "market_value": "7039.55",
     "cost_basis": "8416.700005",
-    "unrealized_pl": "-1371.200005",
-    "unrealized_plpc": "-0.16291",
-    "unrealized_intraday_pl": "111.3",
-    "unrealized_intraday_plpc": "0.01605",
-    "current_price": "201.3",
+    "unrealized_pl": "-1377.150005",
+    "unrealized_plpc": "-0.16362",
+    "unrealized_intraday_pl": "105.35",
+    "unrealized_intraday_plpc": "0.01519",
+    "current_price": "201.13",
     "lastday_price": "198.12",
-    "change_today": "0.01605"
+    "change_today": "0.01519"
    },
    {
     "asset_id": "c00df298-9fb1-49e6-b9d9-92e3749ec5be",
@@ -55,15 +55,15 @@
     "qty_available": "26",
     "avg_entry_price": "275.660385",
     "side": "long",
-    "market_value": "6951.1",
+    "market_value": "6944.6",
     "cost_basis": "7167.17001",
-    "unrealized_pl": "-216.07001",
-    "unrealized_plpc": "-0.03015",
-    "unrealized_intraday_pl": "44.46",
-    "unrealized_intraday_plpc": "0.00644",
-    "current_price": "267.35",
+    "unrealized_pl": "-222.57001",
+    "unrealized_plpc": "-0.03105",
+    "unrealized_intraday_pl": "37.96",
+    "unrealized_intraday_plpc": "0.0055",
+    "current_price": "267.1",
     "lastday_price": "265.64",
-    "change_today": "0.00644"
+    "change_today": "0.0055"
    },
    {
     "asset_id": "a6ffe329-5ea3-4bb8-b58a-06ed1432dd50",
@@ -95,15 +95,15 @@
     "qty_available": "122",
     "avg_entry_price": "91.177377",
     "side": "long",
-    "market_value": "6620.1348",
+    "market_value": "6619.72",
     "cost_basis": "11123.639994",
-    "unrealized_pl": "-4503.505194",
-    "unrealized_plpc": "-0.40486",
-    "unrealized_intraday_pl": "-304.5852",
-    "unrealized_intraday_plpc": "-0.04399",
-    "current_price": "54.2634",
+    "unrealized_pl": "-4503.919994",
+    "unrealized_plpc": "-0.4049",
+    "unrealized_intraday_pl": "-305",
+    "unrealized_intraday_plpc": "-0.04405",
+    "current_price": "54.26",
     "lastday_price": "56.76",
-    "change_today": "-0.04399"
+    "change_today": "-0.04405"
    }
   ],
   "paper": true
