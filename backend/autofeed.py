@@ -144,19 +144,19 @@ DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate
 # arbitrary bucket edges; `market_quality.probe_market_quality` now verifies
 # the token's own recent swaps directly.  The saved GMGN call funds the
 # completed-trenches source.
-# 2026-12-13 (user directive): the 1h pace floors ($25k / 300 swaps) demanded
-# a HYPERACTIVE tape — a token trading every ~30 s (~120/h, a few $k/h) has
-# continuous motion with ordinary pauses, yet could never clear them, so
-# the feed starved while discovery was healthy (watch≈260, ~1-4 feeds/h).
-# The 1h aggregates now only require that the token EXISTED and traded at
-# all; whether its motion is continuous (vs a burst then ages of silence) is
-# decided by the tape probe's gap metrics over a ~30 min on-chain window
-# (market_quality.evaluate_trades).  The chase caps (+300% 1h / +25% 5m) and
-# the organic screen are unchanged — this loosens pacing, not rug safety.
-DEFAULT_MIN_VOLUME_USD            = 2_500.0
-# Trending activity floor — real motion, not churn: the good cohort was
-# SLOWER than the rug cohort, so 900 swaps/1h merely preferred wash tapes.
-DEFAULT_MIN_SWAPS                 = 60
+# 2026-12-17 (tradeability restore): the 2026-12-13 continuous-motion
+# relaxation replaced the active-flow floors ($25k / 300 swaps) with bare
+# existence floors ($2.5k / 60) and let old trending boards back in.  Across
+# the 183-recording unseen corpus the relaxed feed is dominated by mature,
+# low-momentum tokens (pool age median 10.4 h, 1h change +5.5%) whose tapes
+# the V2 engine rarely trades — 4 traded / 58 recordings after Dec 13 vs
+# 37 traded / 125 before.  Restoring the $25k/300 active-flow floors on the
+# fresh-only pulse retains ALL 24 traded tokens in the fresh (<2 h) cohort
+# while rejecting 2 untraded low-volume names, and matches the gate set that
+# produced the profitable Dec 9-12 feed.  The tape probe's continuity test
+# stays ON as an additional quality check.
+DEFAULT_MIN_VOLUME_USD            = 25_000.0
+DEFAULT_MIN_SWAPS                 = 300
 # Legacy 5m/1h intersection knobs (no longer used by discovery; kept so an
 # older dashboard payload still validates).  `spike_ratio_max` is likewise
 # retained for config compatibility.
@@ -193,8 +193,14 @@ DEFAULT_REQUIRE_HAS_SOCIAL        = False        # too strict on Pump.fun — ma
 DEFAULT_MAX_CREATED_AGE           = ""           # no age cap by default (PumpSwap tokens can be days old)
 # Lifecycle window: feed recently-migrated tokens, not hours-old chases.
 # Setuh's "soon" page is age <= 30 min; we allow a wider recording window.
+# 2026-12-17 (tradeability): 2-hour freshness cap.  The V2 engine trades the
+# volatile post-migration phase: pool age <= 2 h at feed gave 24 traded / 84
+# recordings, 87 trades, +0.533 SOL; older (>2 h) gave 5 / 55, 7 trades,
+# +0.017 SOL.  The Dec 13-16 feed regression drew mostly from old boards
+# (age median 10 h) — those tapes are finished movers and the engine stays
+# silent on them (P_zero ~ 1).  0 would disable the cap (not recommended).
 DEFAULT_MIN_MIGRATED_AGE_MINUTES  = 2.0
-DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 0.0   # 0 = no cap
+DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 120.0
 # Don't chase a token that already pumped this much in the trending interval
 # (the 6-slot feed was selecting exactly these at the top of the volume list).
 #
@@ -504,15 +510,20 @@ class AutofeedConfig:
     # Total Gecko budget stays ~3 calls/30 s (2 new + 1 backfill), inside
     # the burst quota with the existing 429 backoff.
     pulse_new_pool_pages: int = 2
-    # Hot-board backfill (created-at ≤ this age, and still passing CURRENT
-    # 1h gates) — catches a 5-hour-old high-volume migration like 26fF.
+    # Hot-board backfill (created-at <= this age, and still passing CURRENT
+    # 1h gates) — recovers fresh movers created while the backend was down.
+    # 2026-12-17: backfill age cap 168 h -> 2 h to match the freshness gate;
+    # the old 6h/24h/top-volume boards surfaced mature tokens the engine
+    # does not trade.
     pulse_backfill_enabled: bool = True
     pulse_backfill_poll_seconds: float = 30.0
-    pulse_backfill_max_age_hours: float = 168.0
-    # Data-sanity cap (not a strategy gate): a malformed DexScreener
-    # pairCreatedAt once produced a "1970" age.  The feed targets recent
-    # migrations; anything older than this is rejected as bad data.
-    pulse_max_token_age_hours: float = 168.0
+    pulse_backfill_max_age_hours: float = 2.0
+    # Hard freshness cap on the candidate's pool age (pairCreatedAt).  Also
+    # guards against a malformed "1970" pairCreatedAt.  2026-12-17: set to
+    # 2 h — the single strongest pre-feed predictor of whether the V2 engine
+    # will trade the recorded tape.  Not exposed in the dashboard form, so a
+    # stale browser tab cannot turn it back off.
+    pulse_max_token_age_hours: float = 2.0
     # Axiom "Active Viewers ≥ 40" translation: unique traders in the pool's
     # 1 h Gecko snapshot.  0/unknown skips the gate (PumpPortal-only rows).
     # 2026-12-13: lowered 40 → 12 under the continuous-motion policy — a
@@ -721,6 +732,20 @@ class AutoFeed:
                 "autofeed panel, or the feed will look starved.",
                 self.config.min_mcap_usd, self.config.min_liquidity_usd,
                 self.config.min_holders)
+        # 2026-12-17: the opposite drift is just as costly — a cached tab
+        # from the 12-13 continuous-motion build pushes the relaxed $2.5k/60
+        # existence floors, which let mature low-flow tokens dominate the
+        # feed (and the V2 engine traded almost none of them).  Warn but do
+        # not override explicit config (the operator may be A/B testing).
+        if (self.config.min_volume_usd < 20_000.0
+                or self.config.min_swaps < 250):
+            logger.warning(
+                "[AutoFeed] LOOSE/STALE FLOW GATES: vol>=%.0f swaps>=%d "
+                "(backend tradeability defaults are 25000/300). A cached "
+                "dashboard form from the 12-13 continuous-motion build may "
+                "have pushed these — hard-refresh and re-save, or the feed "
+                "will select low-flow tokens the engine rarely trades.",
+                self.config.min_volume_usd, self.config.min_swaps)
         # Config audit (2026-12-08): the dashboard can hot-push gates, so the
         # effective config at start must be recoverable from the feed DB —
         # "no tokens fed" is usually a stale 75k/750 form, not a code bug.
@@ -738,6 +763,7 @@ class AutoFeed:
                             "min_live_swaps_5m": self.config.min_live_swaps_5m,
                             "max_price_change_1h_pct": self.config.max_price_change_1h_pct,
                             "max_price_change_5m_pct": self.config.max_price_change_5m_pct,
+                            "max_migrated_age_minutes": self.config.max_migrated_age_minutes,
                         },
                         "pulse": {
                             "poll_seconds": self.config.pulse_poll_seconds,
@@ -1538,29 +1564,20 @@ class AutoFeed:
 
     # ── Pulse discovery (2026-12-08, GMGN-free) ─────────────────────────────
 
-    # One board per 30 s poll (rotating).  GeckoTerminal's free quota is
-    # bursty (~3-4 calls / 20 s), so never fetch two boards in one poll.
-    # Axiom's migration board surfaces tokens that are NOT in the top-20
-    # trending list (RUMORS $607k/1h sat beyond Gecko's top-volume page 9),
-    # and tokens up to 5 days old (Poppy 1d, Clownflare/LIANG 5d).  Sweep
-    # nine 20-pool top-volume pages + the trending pages; one call per 30 s
-    # poll = a full sweep every ~6.5 min.
-    # Order matters: the hot boards surface NEW/hot migrations first; the
-    # deep top-volume pages are dominated by pools older than the 168 h cap
-    # and wasted the first four minutes after a restart (2026-12-09 04:53).
+    # One board per 30 s poll (rotating) — FRESH boards only.  GeckoTerminal's
+    # free quota is bursty (~3-4 calls / 20 s), so never fetch two boards in
+    # one poll.  2026-12-17: the 6h / 24h / top-h24-volume boards are
+    # dominated by pools older than the 2 h freshness cap (the Dec-13-16
+    # regression fed almost exclusively old-board names the V2 engine stays
+    # silent on).  Rotate the 5m and 1h boards instead: they carry the
+    # newest movers and everything older than 2 h is dropped by the parser's
+    # age cap before it can consume a watch slot.
     _PULSE_BACKFILL_SOURCES = (
+        ("trending", "5m", 1),
         ("trending", "1h", 1),
+        ("trending", "5m", 2),
         ("trending", "1h", 2),
-        ("trending", "24h", 1),
-        ("trending", "24h", 2),
-        ("trending", "6h", 1),
-        ("top", "h24_volume_usd_desc", 1),
-        ("top", "h24_volume_usd_desc", 2),
-        # 2026-12-13: page 3 of the 1h board — a mover that fell off p1/p2
-        # during a burst (and any restart) previously had no path back in;
-        # persistence covers the in-watch window, this covers the rest.
         ("trending", "1h", 3),
-        ("trending", "6h", 2),
     )
 
     # ── Watch persistence (2026-12-13) ────────────────────────────────────

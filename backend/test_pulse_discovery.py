@@ -418,14 +418,42 @@ def test_backfill_rotates_through_multiple_boards(monkeypatch):
 def test_backfill_boards_are_all_geckoterminal_paths():
     srcs = autofeed.AutoFeed._PULSE_BACKFILL_SOURCES
     assert ("trending", "1h", 1) in srcs
-    assert ("trending", "1h", 2) in srcs          # page 2 is where BXBL sat
-    assert ("top", "h24_volume_usd_desc", 1) in srcs
-    assert len(srcs) >= 6
+    assert ("trending", "1h", 2) in srcs
+    assert ("trending", "5m", 1) in srcs          # fresh-mover board
+    assert len(srcs) >= 4
+    # 2026-12-17: fresh boards only — the 6h/24h/top-volume boards carried
+    # mature pools that the 2 h freshness cap rejects anyway.
+    assert not any(kind == "top" for kind, _, _ in srcs)
+    assert not any(arg in ("6h", "24h") for _, arg, _ in srcs)
+
+
+def test_defaults_require_fresh_active_tokens():
+    """2026-12-17 tradeability defaults: fresh pool + active flow."""
+    cfg = AutofeedConfig()
+    assert cfg.min_volume_usd >= 25_000.0
+    assert cfg.min_swaps >= 300
+    assert 0 < cfg.pulse_max_token_age_hours <= 2.0
+    assert 0 < cfg.max_migrated_age_minutes <= 120.0
+    assert 0 < cfg.pulse_backfill_max_age_hours <= 2.0
+
+
+def test_default_config_rejects_old_pool_age():
+    """A 3-hour-old pool is rejected by the default 2 h freshness cap."""
+    feed = AutoFeed(AutofeedConfig())
+    old = _pair(pairCreatedAt=int((time.time() - 3 * 3600) * 1000))
+    tally = {}
+    assert feed._to_candidate(_raw(_pair=old), tally) is None
+    assert "too_old" in tally
+    entry = {"created_at": time.time() - 3 * 3600}
+    reasons = feed._pulse_gate_reasons(old, entry, time.time())
+    assert any(r.startswith("age_old") for r in reasons) or \
+        any(r.startswith("age_cap") for r in reasons)
 
 
 def test_absurd_created_at_is_rejected_as_bad_data():
     """A malformed pairCreatedAt once produced a 1970 age (688k minutes)."""
     feed = _feed()
+    feed.config.max_migrated_age_minutes = 0   # isolate the data-sanity cap
     old = _pair(pairCreatedAt=12345)              # 1970
     entry = {"created_at": 12.3}
     assert feed._pulse_cheap_ok(old, entry, time.time()) is False

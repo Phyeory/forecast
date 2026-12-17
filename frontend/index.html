@@ -469,7 +469,7 @@
             <div class="lt-config-grid">
               <div class="form-group">
                 <label class="form-label">Poll Interval (s)</label>
-                <input id="af-poll-seconds" type="number" class="form-input" value="60" step="5" min="15" />
+                <input id="af-poll-seconds" type="number" class="form-input" value="30" step="5" min="15" />
               </div>
               <div class="form-group">
                 <label class="form-label">Auto-Tune Refresh (s)</label>
@@ -514,13 +514,13 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min Volume ($) — sustained (trending interval)</label>
-                <input id="af-min-volume" type="number" class="form-input" value="2500" step="500" min="0"
-                  title="1h USD volume existence floor (2026-12-13: was $25k — that demanded a hyperactive tape). Continuity (prints recurring, no ages-long silence) is decided by the tape probe, not pace." />
+                <input id="af-min-volume" type="number" class="form-input" value="25000" step="500" min="0"
+                  title="1h USD volume floor (2026-12-17: restored $25k — the 12-13 $2.5k existence floor let mature low-flow tokens dominate and the engine rarely traded them). Fresh pools below this are mostly quiet tapes the V2 strategy cannot enter." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Swaps — sustained (trending interval)</label>
-                <input id="af-min-swaps" type="number" class="form-input" value="60" step="10" min="0"
-                  title="1h swap existence floor (2026-12-13: was 300). A tape trading every ~30s has ~120/h — continuous motion the old floor rejected. The probe verifies the prints recur without long silences." />
+                <input id="af-min-swaps" type="number" class="form-input" value="300" step="10" min="0"
+                  title="1h swap floor (2026-12-17: restored 300 — the 12-13 floor of 60 admitted quiet tokens that produced almost no trades). The tape probe still verifies continuous motion on top of this." />
               </div>
               <div class="form-group">
                 <label class="form-label">Live Min Volume ($) — 5m liveness</label>
@@ -606,7 +606,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Max Migration Age (min)</label>
-                <input id="af-max-age-min" type="number" class="form-input" value="0" step="30" min="0" />
+                <input id="af-max-age-min" type="number" class="form-input" value="120" step="30" min="0"
+                  title="Freshness cap (2026-12-17): 120 min. Tapes recorded from pools <=2h old traded 24/84 vs 5/55 for older pools — the engine trades the volatile post-migration phase, not finished movers. 0 disables." />
               </div>
               <div class="form-group">
                 <label class="form-label">Max 1h Pump (%)</label>
