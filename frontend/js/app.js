@@ -3054,6 +3054,7 @@ const AF_FIELD_MAP = [
   ["af-max-mcap", "max_mcap_usd", "float"],
   ["af-min-liq", "min_liquidity_usd", "float"],
   ["af-min-holders", "min_holders", "int"],
+  ["af-max-holders", "max_holders", "int"],
   ["af-min-smart", "min_smart_degen_count", "int"],
   ["af-min-volume", "min_volume_usd", "float"],
   ["af-min-swaps", "min_swaps", "int"],

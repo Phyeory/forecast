@@ -72,7 +72,7 @@ def _pair(**over) -> dict:
 
 def _rug(**over) -> dict:
     rug = {
-        "total_holders": 1_800,
+        "total_holders": 1_200,
         "creator": "Creator" + "c" * 37,
         "mint_authority": None,
         "freeze_authority": None,
@@ -234,7 +234,7 @@ def test_pulse_candidate_builds_from_dexscreener_and_rugcheck():
     assert isinstance(cand, Candidate)
     assert cand.mint == MINT
     assert cand.market_cap == 60_000.0
-    assert cand.holders == 1_800
+    assert cand.holders == 1_200
     assert cand.creator == "Creator" + "c" * 37
     assert cand.renounced_mint is True
     assert cand.renounced_freeze is True
@@ -254,6 +254,7 @@ def test_pulse_rejects_low_mcap_liq_volume_swaps_and_holders():
                                "m5": {"buys": 400, "sells": 300}})},
          "min_swaps"),
         ({"_rug": _rug(total_holders=100)}, "min_holders"),
+        ({"_rug": _rug(total_holders=1_800)}, "max_holders"),
     ):
         tally = {}
         assert feed._to_candidate(_raw(**over), tally) is None
@@ -299,7 +300,7 @@ def test_refresh_stores_pair_and_rug_then_emits(monkeypatch):
 
     async def fake_rug(mint, **kwargs):
         assert mint == MINT
-        return {"totalHolders": 1_800,
+        return {"totalHolders": 1_200,
                 "creator": "Creator" + "c" * 37,
                 "mintAuthority": None,
                 "freezeAuthority": None}
@@ -309,7 +310,7 @@ def test_refresh_stores_pair_and_rug_then_emits(monkeypatch):
     asyncio.run(feed._pulse_refresh())
     entry = feed._pulse_watch[MINT]
     assert entry["pair"]["dexId"] == "pumpswap"
-    assert entry["rug"]["total_holders"] == 1_800
+    assert entry["rug"]["total_holders"] == 1_200
     rows = feed._pulse_rows()
     assert [r["address"] for r in rows] == [MINT]
     assert rows[0]["_source"] == "pulse"
@@ -433,12 +434,13 @@ def test_defaults_require_fresh_active_tokens():
     assert cfg.min_volume_usd >= 25_000.0
     assert cfg.min_swaps >= 300
     assert 0 < cfg.pulse_max_token_age_hours <= 2.0
-    assert 0 < cfg.max_migrated_age_minutes <= 120.0
-    assert 0 < cfg.pulse_backfill_max_age_hours <= 2.0
+    assert 0 < cfg.max_migrated_age_minutes <= 60.0
+    assert 0 < cfg.pulse_backfill_max_age_hours <= 1.0
+    assert 0 < cfg.max_holders <= 1_500
 
 
 def test_default_config_rejects_old_pool_age():
-    """A 3-hour-old pool is rejected by the default 2 h freshness cap."""
+    """A 3-hour-old pool is rejected by the default 1 h freshness cap."""
     feed = AutoFeed(AutofeedConfig())
     old = _pair(pairCreatedAt=int((time.time() - 3 * 3600) * 1000))
     tally = {}
@@ -508,7 +510,7 @@ def test_slow_continuous_tape_passes_pulse_gates():
     """2026-12-13 motion policy: ~120 swaps/1h, ~$4k/1h, 10 swaps/$400 in
     5m — continuous motion with pauses — clears every pulse gate."""
     feed = _feed()
-    entry = {"created_at": time.time() - 3600}
+    entry = {"created_at": time.time() - 3000}   # 50 min: inside 1 h cap
     pair = _pair(volume={"h1": 4_000.0, "m5": 400.0},
                  txns={"h1": {"buys": 70, "sells": 50},
                        "m5": {"buys": 6, "sells": 4}})

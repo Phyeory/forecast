@@ -326,9 +326,10 @@ def test_age_band_rejects_too_fresh_and_bounds_old_when_configured():
     feed = make_feed()
     assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 60)) is None
     assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 600)) is not None
-    # 2026-12-17: default is a 2-hour freshness cap (the V2 engine trades the
+    # 2026-12-19: default is a 1-hour freshness cap (the V2 engine trades the
     # volatile post-migration phase, not hours-old movers).
     assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 86400)) is None
+    assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 5400)) is None
     # 0 = no upper cap; an explicit cap still binds.
     feed.config.max_migrated_age_minutes = 0
     assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 86400)) is not None
@@ -377,8 +378,9 @@ def test_setuh_migrated_tier_gates():
     They still bind when explicitly enabled.
     """
     feed = make_feed()
-    old = dict(open_timestamp=int(time.time()) - 3600,
-               creation_timestamp=int(time.time()) - 3600)
+    # 45 min: older than the 30 min "soon" tier, inside the 1 h cap.
+    old = dict(open_timestamp=int(time.time()) - 2700,
+               creation_timestamp=int(time.time()) - 2700)
     assert feed._to_candidate(_row(smart_degen_count=99,
                                    market_cap=200_000.0, **old)) is not None
     feed.config.setuh_tiers_enabled = True

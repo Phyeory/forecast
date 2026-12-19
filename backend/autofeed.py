@@ -136,6 +136,13 @@ DEFAULT_MIN_LIQUIDITY_USD         = 5_000.0
 # token trading a few times a minute legitimately has fewer holders.  The
 # continuity decision now belongs to the tape probe's inter-trade gap test.
 DEFAULT_MIN_HOLDERS               = 150
+# Upper bound on holder count (2026-12-19 feed-selection study): on the
+# 203-recording unseen corpus, traded recordings had median 1,028 holders vs
+# 1,539 for untraded; holders <= 1,500 with buyshare >= 0.45 & age <= 1 h
+# kept 9/9 larger winners, 36/53 traded recordings, 138/161 trades and
+# +0.6867 SOL (vs +0.5967 baseline).  Mature holder-heavy pools are finished
+# movers whose tapes the V2 engine rarely trades.  0 disables.
+DEFAULT_MAX_HOLDERS               = 1_500
 DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate retired 2026-11-28)
 # OP: "lots of motion - trending coins" — require minimum USD volume over the
 # trending interval to ensure a token is actively traded (not idle rope).
@@ -199,8 +206,11 @@ DEFAULT_MAX_CREATED_AGE           = ""           # no age cap by default (PumpSw
 # +0.017 SOL.  The Dec 13-16 feed regression drew mostly from old boards
 # (age median 10 h) — those tapes are finished movers and the engine stays
 # silent on them (P_zero ~ 1).  0 would disable the cap (not recommended).
+# 2026-12-19 (feed-selection study): tightened to 1 h — age <= 1 h retained
+# 43/53 traded recordings and 146/161 trades while raising PnL to +0.6108;
+# age > 1 h was overwhelmingly silent or small-loss tapes.
 DEFAULT_MIN_MIGRATED_AGE_MINUTES  = 2.0
-DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 120.0
+DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 60.0
 # Don't chase a token that already pumped this much in the trending interval
 # (the 6-slot feed was selecting exactly these at the top of the volume list).
 #
@@ -371,6 +381,7 @@ class AutofeedConfig:
     max_mcap_usd:           float = DEFAULT_MAX_MCAP_USD
     min_liquidity_usd:      float = DEFAULT_MIN_LIQUIDITY_USD
     min_holders:            int = DEFAULT_MIN_HOLDERS
+    max_holders:            int = DEFAULT_MAX_HOLDERS
     min_smart_degen_count:  int = DEFAULT_MIN_SMART_DEGEN_COUNT
     min_volume_usd:         float = DEFAULT_MIN_VOLUME_USD       # sustained 1h motion gate
     min_swaps:              int = DEFAULT_MIN_SWAPS              # sustained 1h swap gate
@@ -517,13 +528,13 @@ class AutofeedConfig:
     # does not trade.
     pulse_backfill_enabled: bool = True
     pulse_backfill_poll_seconds: float = 30.0
-    pulse_backfill_max_age_hours: float = 2.0
+    pulse_backfill_max_age_hours: float = 1.0
     # Hard freshness cap on the candidate's pool age (pairCreatedAt).  Also
     # guards against a malformed "1970" pairCreatedAt.  2026-12-17: set to
     # 2 h — the single strongest pre-feed predictor of whether the V2 engine
-    # will trade the recorded tape.  Not exposed in the dashboard form, so a
-    # stale browser tab cannot turn it back off.
-    pulse_max_token_age_hours: float = 2.0
+    # will trade the recorded tape.  2026-12-19: tightened to 1 h (age<=1h
+    # retained 43/53 traded recordings, 146/161 trades, +0.6108 SOL).
+    pulse_max_token_age_hours: float = 1.0
     # Axiom "Active Viewers ≥ 40" translation: unique traders in the pool's
     # 1 h Gecko snapshot.  0/unknown skips the gate (PumpPortal-only rows).
     # 2026-12-13: lowered 40 → 12 under the continuous-motion policy — a
@@ -757,6 +768,7 @@ class AutoFeed:
                             "min_mcap_usd": self.config.min_mcap_usd,
                             "min_liquidity_usd": self.config.min_liquidity_usd,
                             "min_holders": self.config.min_holders,
+                            "max_holders": self.config.max_holders,
                             "min_volume_usd": self.config.min_volume_usd,
                             "min_swaps": self.config.min_swaps,
                             "min_live_volume_5m_usd": self.config.min_live_volume_5m_usd,
@@ -1331,6 +1343,8 @@ class AutoFeed:
             reject("min_liquidity_usd"); return None
         if holders < cf.min_holders:
             reject("min_holders"); return None
+        if cf.max_holders > 0 and holders > cf.max_holders:
+            reject("max_holders"); return None
         if smart < cf.min_smart_degen_count:
             reject("min_smart_degen_count"); return None
         # Indicator gates: OFF by default (None/<=0) — the organic screen's
@@ -2189,6 +2203,8 @@ class AutoFeed:
         # candidate queued, so nothing unscreened can be fed.
         if cf.min_holders > 0 and holders > 0 and holders < cf.min_holders:
             reject("min_holders"); return None
+        if cf.max_holders > 0 and holders > cf.max_holders:
+            reject("max_holders"); return None
         # Renounced authorities: RugCheck returns the chain truth (null =
         # revoked).  Missing keys = shape failure, never a silent pass.
         if "mint_authority" not in rug or "freeze_authority" not in rug:
@@ -2802,6 +2818,7 @@ class AutoFeed:
             "max_mcap_usd": self.config.max_mcap_usd,
             "min_liquidity_usd": self.config.min_liquidity_usd,
             "min_holders": self.config.min_holders,
+            "max_holders": self.config.max_holders,
             "min_smart_degen_count": self.config.min_smart_degen_count,
             "min_volume_usd": self.config.min_volume_usd,
             "min_swaps": self.config.min_swaps,
@@ -2863,6 +2880,7 @@ class AutoFeed:
                 "min_span_seconds": 600.0,
                 "min_swaps": 12,
                 "min_unique_traders": 6,
+                "min_buy_volume_share": 0.45,
             },
             "migration_discovery_enabled": self.config.migration_discovery_enabled,
             "total_migration_events": self.total_migration_events,

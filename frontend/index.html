@@ -509,6 +509,11 @@
                   title="Participation floor (2026-12-13): lowered 400 → 150 — a quiet-but-steady tape legitimately has fewer holders; motion continuity is judged by the tape probe." />
               </div>
               <div class="form-group">
+                <label class="form-label">Max Holders (1500)</label>
+                <input id="af-max-holders" type="number" class="form-input" value="1500" step="100" min="0"
+                  title="Upper holder bound (2026-12-19 feed selection): traded recordings had median 1,028 holders vs 1,539 untraded; mature holder-heavy pools are finished movers the V2 engine rarely trades. 0 disables." />
+              </div>
+              <div class="form-group">
                 <label class="form-label">Min Smart Money</label>
                 <input id="af-min-smart" type="number" class="form-input" value="0" step="1" min="0" />
               </div>
@@ -606,8 +611,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Max Migration Age (min)</label>
-                <input id="af-max-age-min" type="number" class="form-input" value="120" step="30" min="0"
-                  title="Freshness cap (2026-12-17): 120 min. Tapes recorded from pools <=2h old traded 24/84 vs 5/55 for older pools — the engine trades the volatile post-migration phase, not finished movers. 0 disables." />
+                <input id="af-max-age-min" type="number" class="form-input" value="60" step="30" min="0"
+                  title="Freshness cap (2026-12-19): 60 min. On the unseen corpus, pool age <=1h retained 43/53 traded recordings and 146/161 trades while raising PnL; older tapes were mostly silent or small losses. 0 disables." />
               </div>
               <div class="form-group">
                 <label class="form-label">Max 1h Pump (%)</label>

@@ -66,6 +66,13 @@ class QualityConfig:
     # skipped and the two-sided/dust/wallet rules decide (the 1h aggregates
     # upstream already proved heavy flow).
     motion_min_span_seconds: float = 600.0
+    # Order-flow admission (2026-12-19): the V2 engine is long-only and trades
+    # oscillatory post-migration tapes; seller-dominated tapes (buy volume
+    # below 45% of probe volume) were the losing cohort (recent losses 528
+    # 0.39, 523 0.49, 522 0.27; buyshare>=0.45 kept 9/9 larger winners and
+    # raised unseen-corpus PnL from +0.5967 to +0.6683).  This is volume
+    # composition, not a price-direction/chase gate; 0 disables.
+    min_buy_volume_share: float = 0.45
 
 
 @dataclass
@@ -89,6 +96,8 @@ def evaluate_trades(trades: list[dict], cfg: Optional[QualityConfig] = None,
       * dust farming (tiny prints dominating the tape);
       * too few independent actors;
       * one wallet supplying most of the volume;
+      * seller-dominated order flow (buy volume share below the configured
+        floor — order-flow composition, not price direction);
       * no CONTINUOUS motion (2026-12-13): motion that happened once then
         stopped for ages — judged by 90 s bucket coverage / longest quiet
         run / recency of the last print, never by pace.  A slow but steady
@@ -162,6 +171,7 @@ def evaluate_trades(trades: list[dict], cfg: Optional[QualityConfig] = None,
         "volume_sol": round(total, 6),
         "buy_volume_sol": round(buy, 6),
         "sell_volume_sol": round(sell, 6),
+        "buy_volume_share": round(buy / total, 6) if total > 0 else None,
         "median_trade_sol": round(median, 8),
         "dust_share": round(dust, 6),
         "unique_traders": unique_traders,
@@ -184,6 +194,10 @@ def evaluate_trades(trades: list[dict], cfg: Optional[QualityConfig] = None,
         v.reasons.append(f"single_actor_tape_{unique_traders}wallets")
     if top_wallet > cfg.max_top_wallet_volume_share:
         v.reasons.append(f"wallet_volume_control_{top_wallet*100:.0f}pct")
+    buy_share = buy / total if total > 0 else 0.0
+    min_buy_share = float(getattr(cfg, "min_buy_volume_share", 0.0) or 0.0)
+    if total > 0 and min_buy_share > 0 and buy_share < min_buy_share:
+        v.reasons.append(f"seller_dominated_tape_{buy_share*100:.0f}pct")
     if motion_judged:
         if coverage < float(cfg.motion_min_bucket_coverage):
             v.reasons.append(

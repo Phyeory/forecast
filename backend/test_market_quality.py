@@ -103,6 +103,18 @@ def test_empty_probe_is_unavailable_not_a_rug_verdict():
     assert v.reasons == ["no_trade_data"]
 
 
+def test_seller_dominated_tape_is_rejected():
+    """Order-flow composition (not price direction): a tape whose traded
+    volume is mostly sells is the losing cohort for the long-only engine."""
+    rows = _trades(n=60, amount=0.05, wallets=40)
+    for i, t in enumerate(rows):
+        t["side"] = "buy" if i % 3 == 0 else "sell"   # buy share = 1/3
+    v = evaluate_trades(rows)
+    assert v.verdict == "reject"
+    assert any(r.startswith("seller_dominated_tape_") for r in v.reasons)
+    assert v.metrics["buy_volume_share"] < 0.45
+
+
 def test_thresholds_are_configurable():
     cfg = QualityConfig(max_dust_share=0.90, min_median_trade_sol=0.0001)
     v = evaluate_trades(_trades(n=60, amount=0.0003), cfg=cfg)
