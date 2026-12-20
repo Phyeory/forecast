@@ -45,8 +45,12 @@ class QualityConfig:
     timeout_seconds: float = 20.0
     min_swaps: int = 12
     min_unique_traders: int = 6
-    min_median_trade_sol: float = 0.005
-    dust_threshold_sol: float = 0.005
+    # 2026-12-19 (coverage directive): 0.005 rejected active high-volume
+    # tapes whose median ticket was 0.002-0.004 SOL (130+ unique traders,
+    # continuous motion) — normal small retail tickets, not the SOL2.0
+    # sub-dust farm (median ~0.0003).  Only true micro-dust is rejected now.
+    min_median_trade_sol: float = 0.001
+    dust_threshold_sol: float = 0.001
     max_dust_share: float = 0.60
     max_top_wallet_volume_share: float = 0.65
     # Continuity gate (2026-12-13).  Trades are bucketed into 90 s buckets

@@ -33,6 +33,15 @@ def test_dust_farm_is_rejected_even_with_many_wallets():
     assert any(r.startswith("dust_farm_") for r in v.reasons)
 
 
+def test_normal_small_retail_tickets_are_not_a_dust_farm():
+    """2026-12-19 coverage: 0.002-0.004 SOL median tickets with 100+ unique
+    wallets and continuous motion are normal small retail flow, not the
+    sub-dust wash fingerprint; only micro-dust (<0.001 SOL) is rejected."""
+    v = evaluate_trades(_trades(n=140, amount=0.0025, wallets=130, step=10))
+    assert v.verdict == "pass", v.reasons
+    assert v.metrics["median_trade_sol"] >= 0.001
+
+
 def test_single_actor_tape_is_rejected():
     v = evaluate_trades(_trades(n=60, wallets=4))
     assert v.verdict == "reject"

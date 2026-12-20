@@ -226,7 +226,7 @@ class GeckoPulseClient:
                 logger.debug(f"[Pulse] geckoterminal {path} failed: {e}")
                 return None
 
-    async def new_pools(self, pages: int = 2) -> list[PulsePool]:
+    async def new_pools(self, pages: int = 2, page: int = 0) -> list[PulsePool]:
         """Newest pools across Solana, PumpSwap rows only.
 
         Page 1 covers ~75 s of chain time (≈20 pools/page and pump.fun
@@ -235,7 +235,10 @@ class GeckoPulseClient:
         """
         out: list[PulsePool] = []
         seen: set[str] = set()
-        for page in range(1, max(1, int(pages)) + 1):
+        _page = int(page or 0)
+        _pages = ([_page] if _page > 0
+                  else list(range(1, max(1, int(pages)) + 1)))
+        for page in _pages:
             payload = await self._get(
                 f"/networks/{NETWORK}/new_pools", {"page": str(page)})
             if not payload:

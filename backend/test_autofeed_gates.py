@@ -326,10 +326,10 @@ def test_age_band_rejects_too_fresh_and_bounds_old_when_configured():
     feed = make_feed()
     assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 60)) is None
     assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 600)) is not None
-    # 2026-12-19: default is a 1-hour freshness cap (the V2 engine trades the
-    # volatile post-migration phase, not hours-old movers).
+    # 2026-12-19 coverage: default is a 2-hour freshness cap (active-flow +
+    # continuity gates exclude stale tapes inside it).
     assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 86400)) is None
-    assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 5400)) is None
+    assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 9000)) is None
     # 0 = no upper cap; an explicit cap still binds.
     feed.config.max_migrated_age_minutes = 0
     assert feed._to_candidate(_row(open_timestamp=int(time.time()) - 86400)) is not None

@@ -142,7 +142,12 @@ DEFAULT_MIN_HOLDERS               = 150
 # kept 9/9 larger winners, 36/53 traded recordings, 138/161 trades and
 # +0.6867 SOL (vs +0.5967 baseline).  Mature holder-heavy pools are finished
 # movers whose tapes the V2 engine rarely trades.  0 disables.
-DEFAULT_MAX_HOLDERS               = 1_500
+# 2026-12-19 coverage directive (at least 12-16 good-volume feeds/night):
+# the holder cap alone had no PnL benefit (+0.5969 vs +0.5967) while cutting
+# 10 traded recordings and rejecting active broad-ownership movers (4k+ holders
+# with $200k+/h volume).  Disabled by default; the active-flow, continuity,
+# buy-share and dust gates carry the quality decision.
+DEFAULT_MAX_HOLDERS               = 0
 DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate retired 2026-11-28)
 # OP: "lots of motion - trending coins" — require minimum USD volume over the
 # trending interval to ensure a token is actively traded (not idle rope).
@@ -206,11 +211,14 @@ DEFAULT_MAX_CREATED_AGE           = ""           # no age cap by default (PumpSw
 # +0.017 SOL.  The Dec 13-16 feed regression drew mostly from old boards
 # (age median 10 h) — those tapes are finished movers and the engine stays
 # silent on them (P_zero ~ 1).  0 would disable the cap (not recommended).
-# 2026-12-19 (feed-selection study): tightened to 1 h — age <= 1 h retained
-# 43/53 traded recordings and 146/161 trades while raising PnL to +0.6108;
-# age > 1 h was overwhelmingly silent or small-loss tapes.
+# 2026-12-19 (coverage directive): keep the 2 h window — 1 h cut the fresh
+# active universe in half (only 4/8 volume-qualified watch rows remained in
+# a 2 h sample) and rejected good movers (e.g. a 68-min-old $455k/1h tape
+# recording 437 min).  Stale/dead tokens are excluded by the 5m current-flow
+# floors, the continuous-motion probe and the buy-volume-share gate, not by
+# an over-tight age cut.
 DEFAULT_MIN_MIGRATED_AGE_MINUTES  = 2.0
-DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 60.0
+DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 120.0
 # Don't chase a token that already pumped this much in the trending interval
 # (the 6-slot feed was selecting exactly these at the top of the volume list).
 #
@@ -518,23 +526,24 @@ class AutofeedConfig:
     pulse_watch_persist_seconds: float = 30.0
     # 2 pages: page 1 covers ~75 s of chain time; a launch burst pushes a
     # PumpSwap creation off page 1 between 30 s polls (2026-12-13 audit).
-    # Total Gecko budget stays ~3 calls/30 s (2 new + 1 backfill), inside
-    # the burst quota with the existing 429 backoff.
+    # An atomic single-page fetch per poll keeps the total Gecko budget at
+    # 2 calls/30 s (1 new_pools page + 1 backfill), inside the burst quota.
     pulse_new_pool_pages: int = 2
     # Hot-board backfill (created-at <= this age, and still passing CURRENT
     # 1h gates) — recovers fresh movers created while the backend was down.
     # 2026-12-17: backfill age cap 168 h -> 2 h to match the freshness gate;
     # the old 6h/24h/top-volume boards surfaced mature tokens the engine
-    # does not trade.
+    # does not trade.  2026-12-19 coverage: kept at 2 h alongside the 2 h
+    # candidate cap so active 1-2 h movers stay discoverable.
     pulse_backfill_enabled: bool = True
     pulse_backfill_poll_seconds: float = 30.0
-    pulse_backfill_max_age_hours: float = 1.0
+    pulse_backfill_max_age_hours: float = 2.0
     # Hard freshness cap on the candidate's pool age (pairCreatedAt).  Also
     # guards against a malformed "1970" pairCreatedAt.  2026-12-17: set to
     # 2 h — the single strongest pre-feed predictor of whether the V2 engine
-    # will trade the recorded tape.  2026-12-19: tightened to 1 h (age<=1h
-    # retained 43/53 traded recordings, 146/161 trades, +0.6108 SOL).
-    pulse_max_token_age_hours: float = 1.0
+    # will trade the recorded tape.  2026-12-19 coverage: kept at 2 h; the
+    # active-flow + continuity gates exclude stale/dead tapes inside it.
+    pulse_max_token_age_hours: float = 2.0
     # Axiom "Active Viewers ≥ 40" translation: unique traders in the pool's
     # 1 h Gecko snapshot.  0/unknown skips the gate (PumpPortal-only rows).
     # 2026-12-13: lowered 40 → 12 under the continuous-motion policy — a
@@ -1580,18 +1589,19 @@ class AutoFeed:
 
     # One board per 30 s poll (rotating) — FRESH boards only.  GeckoTerminal's
     # free quota is bursty (~3-4 calls / 20 s), so never fetch two boards in
-    # one poll.  2026-12-17: the 6h / 24h / top-h24-volume boards are
-    # dominated by pools older than the 2 h freshness cap (the Dec-13-16
-    # regression fed almost exclusively old-board names the V2 engine stays
-    # silent on).  Rotate the 5m and 1h boards instead: they carry the
-    # newest movers and everything older than 2 h is dropped by the parser's
-    # age cap before it can consume a watch slot.
+    # one poll.  Rotate the 5m/1h trending boards AND the h24-volume leaderboard
+    # (the age cap drops mature rows, leaving only genuinely fresh high-volume
+    # movers) to widen the discovery range: on 2026-12-19 the 5-board rotation
+    # yielded only 4 volume-qualified fresh watch rows in a 2 h window.
     _PULSE_BACKFILL_SOURCES = (
         ("trending", "5m", 1),
-        ("trending", "1h", 1),
         ("trending", "5m", 2),
+        ("trending", "5m", 3),
+        ("trending", "1h", 1),
         ("trending", "1h", 2),
         ("trending", "1h", 3),
+        ("top", "h24_volume_usd_desc", 1),
+        ("top", "h24_volume_usd_desc", 2),
     )
 
     # ── Watch persistence (2026-12-13) ────────────────────────────────────
@@ -1679,9 +1689,18 @@ class AutoFeed:
         Token age still feeds the lifecycle band inside the candidate parser.
         """
         watch_h = max(0.1, float(self.config.pulse_watch_hours))
+        max_age_h = float(getattr(
+            self.config, "pulse_max_token_age_hours", 0.0) or 0.0)
         _before = len(self._pulse_watch)
         for mint, entry in list(self._pulse_watch.items()):
             if now - float(entry.get("first_seen") or now) > watch_h * 3600.0:
+                self._pulse_watch.pop(mint, None)
+                continue
+            # A token older than the hard age cap can never pass a gate, so
+            # stop spending watch slots / DexScreener refreshes on it.
+            created = float(entry.get("created_at") or 0.0)
+            if max_age_h > 0 and created > 0 and \
+                    now - created > max_age_h * 3600.0:
                 self._pulse_watch.pop(mint, None)
                 continue
             if mint in self._fed_mints:
@@ -1774,14 +1793,14 @@ class AutoFeed:
         # Alternate the new_pools page poll-to-poll (2026-12-13): fetching
         # pages 1+2 AND a backfill board every 30 s = 3 calls/poll tripped
         # GeckoTerminal's burst quota every poll (logged 429s, silent
-        # backfill starvation).  Alternating keeps 2 calls/30 s — the
+        # backfill starvation).  One page per poll keeps 2 calls/30 s — the
         # pre-existing budget — while still covering page 2 every minute,
         # so a burst still cannot push a PumpSwap creation past us.
         _np_pages = max(1, int(self.config.pulse_new_pool_pages))
         if _np_pages >= 2:
             _page = 1 + (getattr(self, "_pulse_np_idx", 0) % _np_pages)
             self._pulse_np_idx = getattr(self, "_pulse_np_idx", 0) + 1
-            pools = await self._pulse_client.new_pools(pages=_page)
+            pools = await self._pulse_client.new_pools(pages=1, page=_page)
         else:
             pools = await self._pulse_client.new_pools(pages=1)
         if int(getattr(self._pulse_client, "last_status", 0) or 0) == 429:

@@ -24,7 +24,7 @@ import autofeed
 import organic_screen
 import pumpfun_client
 from autofeed import AutoFeed, AutofeedConfig, Candidate
-from pulse import PulsePool, parse_pools_payload
+from pulse import GeckoPulseClient, PulsePool, parse_pools_payload
 
 WSOL = autofeed._WSOL_MINT
 MINT = "Pulse" + "x" * 35 + "pump"
@@ -254,11 +254,19 @@ def test_pulse_rejects_low_mcap_liq_volume_swaps_and_holders():
                                "m5": {"buys": 400, "sells": 300}})},
          "min_swaps"),
         ({"_rug": _rug(total_holders=100)}, "min_holders"),
-        ({"_rug": _rug(total_holders=1_800)}, "max_holders"),
     ):
         tally = {}
         assert feed._to_candidate(_raw(**over), tally) is None
         assert reason in tally, (reason, tally)
+    # Coverage directive 2026-12-19: broad holder bases are active movers, so
+    # the cap is disabled by default but still binds when explicitly set.
+    assert feed._to_candidate(
+        _raw(_rug=_rug(total_holders=1_800))) is not None
+    capped = _feed(max_holders=1_500)
+    tally = {}
+    assert capped._to_candidate(
+        _raw(_rug=_rug(total_holders=1_800)), tally) is None
+    assert "max_holders" in tally
 
 
 def test_pulse_rejects_unrenounced_authorities_and_chase_gates():
@@ -396,7 +404,7 @@ def test_backfill_rotates_through_multiple_boards(monkeypatch):
     class FakeClient:
         last_status = 200
 
-        async def new_pools(self, pages=1):
+        async def new_pools(self, pages=1, page=0):
             return []
 
         async def trending_pools(self, duration="1h", max_age_seconds=0,
@@ -416,31 +424,49 @@ def test_backfill_rotates_through_multiple_boards(monkeypatch):
     assert calls == list(feed._PULSE_BACKFILL_SOURCES)
 
 
+def test_new_pools_page_fetch_is_single_page(monkeypatch):
+    """One explicit page per poll keeps the Gecko budget at 2 calls/30 s."""
+    client = GeckoPulseClient(min_interval_s=0.0)
+    calls = []
+
+    async def fake_get(path, params=None):
+        calls.append(int((params or {}).get("page") or 0))
+        return {"data": []}
+
+    monkeypatch.setattr(client, "_get", fake_get)
+    asyncio.run(client.new_pools(pages=1, page=2))
+    assert calls == [2]
+    calls.clear()
+    asyncio.run(client.new_pools(pages=2))
+    assert calls == [1, 2]
+
+
 def test_backfill_boards_are_all_geckoterminal_paths():
     srcs = autofeed.AutoFeed._PULSE_BACKFILL_SOURCES
     assert ("trending", "1h", 1) in srcs
     assert ("trending", "1h", 2) in srcs
     assert ("trending", "5m", 1) in srcs          # fresh-mover board
-    assert len(srcs) >= 4
-    # 2026-12-17: fresh boards only — the 6h/24h/top-volume boards carried
-    # mature pools that the 2 h freshness cap rejects anyway.
-    assert not any(kind == "top" for kind, _, _ in srcs)
+    assert ("trending", "5m", 3) in srcs          # widened fresh coverage
+    # 2026-12-19 coverage: the h24-volume leaderboard is back — the 2 h age
+    # cap drops mature rows, so only genuinely fresh high-volume movers pass.
+    assert ("top", "h24_volume_usd_desc", 1) in srcs
+    assert len(srcs) >= 8
     assert not any(arg in ("6h", "24h") for _, arg, _ in srcs)
 
 
 def test_defaults_require_fresh_active_tokens():
-    """2026-12-17 tradeability defaults: fresh pool + active flow."""
+    """2026-12-17 tradeability defaults + 2026-12-19 coverage directive."""
     cfg = AutofeedConfig()
     assert cfg.min_volume_usd >= 25_000.0
     assert cfg.min_swaps >= 300
     assert 0 < cfg.pulse_max_token_age_hours <= 2.0
-    assert 0 < cfg.max_migrated_age_minutes <= 60.0
-    assert 0 < cfg.pulse_backfill_max_age_hours <= 1.0
-    assert 0 < cfg.max_holders <= 1_500
+    assert 0 < cfg.max_migrated_age_minutes <= 120.0
+    assert 0 < cfg.pulse_backfill_max_age_hours <= 2.0
+    assert cfg.max_holders == 0          # disabled: active movers have holders
 
 
 def test_default_config_rejects_old_pool_age():
-    """A 3-hour-old pool is rejected by the default 1 h freshness cap."""
+    """A 3-hour-old pool is rejected by the default 2 h freshness cap."""
     feed = AutoFeed(AutofeedConfig())
     old = _pair(pairCreatedAt=int((time.time() - 3 * 3600) * 1000))
     tally = {}
@@ -510,7 +536,7 @@ def test_slow_continuous_tape_passes_pulse_gates():
     """2026-12-13 motion policy: ~120 swaps/1h, ~$4k/1h, 10 swaps/$400 in
     5m — continuous motion with pauses — clears every pulse gate."""
     feed = _feed()
-    entry = {"created_at": time.time() - 3000}   # 50 min: inside 1 h cap
+    entry = {"created_at": time.time() - 3000}   # 50 min: inside 2 h cap
     pair = _pair(volume={"h1": 4_000.0, "m5": 400.0},
                  txns={"h1": {"buys": 70, "sells": 50},
                        "m5": {"buys": 6, "sells": 4}})

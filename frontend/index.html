@@ -509,9 +509,9 @@
                   title="Participation floor (2026-12-13): lowered 400 → 150 — a quiet-but-steady tape legitimately has fewer holders; motion continuity is judged by the tape probe." />
               </div>
               <div class="form-group">
-                <label class="form-label">Max Holders (1500)</label>
-                <input id="af-max-holders" type="number" class="form-input" value="1500" step="100" min="0"
-                  title="Upper holder bound (2026-12-19 feed selection): traded recordings had median 1,028 holders vs 1,539 untraded; mature holder-heavy pools are finished movers the V2 engine rarely trades. 0 disables." />
+                <label class="form-label">Max Holders (0=off)</label>
+                <input id="af-max-holders" type="number" class="form-input" value="0" step="100" min="0"
+                  title="Upper holder bound (coverage directive 2026-12-19): disabled by default — broad holder bases (4k+ holders with $200k+/h volume) are active movers, and the cap alone cut 10 traded recordings with no PnL gain. 0 disables." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Smart Money</label>
@@ -611,8 +611,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Max Migration Age (min)</label>
-                <input id="af-max-age-min" type="number" class="form-input" value="60" step="30" min="0"
-                  title="Freshness cap (2026-12-19): 60 min. On the unseen corpus, pool age <=1h retained 43/53 traded recordings and 146/161 trades while raising PnL; older tapes were mostly silent or small losses. 0 disables." />
+                <input id="af-max-age-min" type="number" class="form-input" value="120" step="30" min="0"
+                  title="Freshness cap (coverage directive 2026-12-19): restored 120 min so active 1-2 h movers stay discoverable; the 1 h cap halved the fresh active universe. Stale/dead tapes are rejected by 5m flow floors, continuity and buy-share gates. 0 disables." />
               </div>
               <div class="form-group">
                 <label class="form-label">Max 1h Pump (%)</label>
