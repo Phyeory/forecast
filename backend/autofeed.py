@@ -65,27 +65,35 @@ _WSOL_MINT = "So11111111111111111111111111111111111111112"
 
 # ── Market-condition auto-tune (2026-09-05) ──────────────────────────────────
 #
-# The USD gates were static while the market floats:
-#   * pump.fun graduation is a FIXED ~85.005 SOL raised on the bonding curve
-#     (notes/pumpfun_internals_2026-09.md §2) — the graduation mcap in USD is
-#     therefore LINEAR in the SOL price (≈ $69k at SOL=$168 ⇒
-#     grad_mcap_usd ≈ 410.7 × sol_usd).  A fixed $20k floor silently targets a
-#     different token class at every SOL level ($20k at SOL=$103 admits deep
-#     post-grad bleeders; the same floor at SOL=$240 would block half the
-#     fresh-graduate population).
-#   * Volume/swaps/liquidity are QUALITY floors, not mere motion levers.  A
-#     cold venue must not lower them: doing so silently admitted a $16k/hour,
-#     255-swap token whose 24h board row looked active (2026-12-06 live).
+# Market conditions drive the activity gates (= thresholds adapt every
+# `auto_tune_refresh_seconds`, default 5 min), not fixed day-specific values:
+#   * graduation mcap is linear in SOL (≈ $69k at SOL=$168 ⇒ grad_mcap_usd
+#     ≈ 410.7 × sol_usd); anchoring is opt-in via `mcap_grad_discount`.
+#   * venue activity: a cold PumpSwap venue carries less hourly volume per
+#     token than a hot one, so the volume/swap floors follow the venue's
+#     latest settled day relative to its prior 7-day median (smoothed, so a
+#     single loud or quiet day cannot pin the gate) plus SOL 24h momentum.
+#     2026-12-20 (user directive: restore good-quality tokens at a good
+#     number without overfitting one day): the scale moves BOTH ways —
+#     it used to clamp at the user floor (only tighten in hot venues, never
+#     ease in cold ones), which left the gates static in a cooled market.
+#     Quality safety comes from the unchanged risk/tape/screen gates, plus
+#     absolute motion guards so no venue can collapse the floors to dust:
+#       AUTO_TUNE_VOL_MIN_USD / AUTO_TUNE_SWAPS_MIN (absolute lower bounds).
+#     If the user's own gate is already below the absolute guard, the user's
+#     value wins (auto-tune never raises a gate the user set lower).
 #
 # Tuned levers (the ONLY values auto-tune may touch):
-#   min_mcap_usd      → max(user floor, grad_mcap_usd × mcap_grad_discount)
-#   min_volume_usd    → max(user floor, user gate × motion_scale)
-#   min_swaps         → max(user floor, user gate × motion_scale)
-#   min_liquidity_usd → user gate (never below it)
+#   min_mcap_usd      → user floor, or grad_mcap_usd × mcap_grad_discount
+#                       when that is higher (discount 0.0 = off)
+#   min_volume_usd    → clamp(user × motion_scale, max guard, cap)
+#   min_swaps         → clamp(user × motion_scale, max guard, cap)
+#   min_liquidity_usd → user gate (quality floor, never moved)
 #
 #   motion_scale = clamp(venue_ratio × momentum_adj, 0.5, 1.5)
 #     venue_ratio  = PumpSwap latest-day DEX volume / median of the prior 7
-#                    settled days (DeFiLlama /overview/dexs/solana breakdown)
+#                    SETTLED days (DeFiLlama /overview/dexs/solana breakdown;
+#                    the latest day is excluded from its own baseline)
 #     momentum_adj = 1 + 0.3 × clamp(sol_24h_chg / 10%, −1, +1)
 #                    — compensates the ≤24h lag of the daily volume series
 #
@@ -99,12 +107,12 @@ AUTO_TUNE_RATIO_MIN          = 0.5
 AUTO_TUNE_RATIO_MAX          = 1.5
 AUTO_TUNE_VOL_CAP_USD        = 200_000.0
 AUTO_TUNE_SWAPS_CAP          = 5_000
+AUTO_TUNE_VOL_MIN_USD        = 5_000.0   # absolute floor guard when scaling down
+AUTO_TUNE_SWAPS_MIN          = 50
 AUTO_TUNE_LIQ_CAP_USD        = 100_000.0
+AUTO_TUNE_BASELINE_DAYS      = 7           # prior settled days in the median
 COINGEKO_SOL_CHART_URL       = "https://api.coingecko.com/api/v3/coins/solana/market_chart"
 LLAMA_DEXS_SOLANA_URL        = "https://api.llama.fi/overview/dexs/solana"
-# DeFiLlama daily rows are UTC-midnight anchored and keep updating intraday;
-# rows at least this old are treated as settled for the median baseline.
-LLAMA_SETTLED_MIN_AGE_S      = 26 * 3600.0
 
 DEFAULT_AUTO_TUNE_ENABLED            = True
 DEFAULT_AUTO_TUNE_REFRESH_SECONDS    = 300.0
@@ -217,8 +225,16 @@ DEFAULT_MAX_CREATED_AGE           = ""           # no age cap by default (PumpSw
 # recording 437 min).  Stale/dead tokens are excluded by the 5m current-flow
 # floors, the continuous-motion probe and the buy-volume-share gate, not by
 # an over-tight age cut.
+# 2026-12-20 (user directive: restore the og / first-100-unseen fed count and
+# quality): the 2 h caps cut 57-61% of gecko feeds — including the >6 h cohort
+# whose unseen tapes had median dd -8.5% and 0% 50%+ drawdowns — and left
+# pumpportal migrations (dd -38%, 25-34% 50%+ drawdowns) as the majority.
+# Fed rate fell to 10-23/day vs 40-56/day on Dec 9-13 (og median 43.5/day).
+# Restore the pre-Dec-17 lifecycle window (no max; 168 h is a data-sanity cap
+# on pulse_max_token_age_hours); the active-flow floors, tape probe and
+# organic screen remain the quality decision.
 DEFAULT_MIN_MIGRATED_AGE_MINUTES  = 2.0
-DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 120.0
+DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 0.0
 # Don't chase a token that already pumped this much in the trending interval
 # (the 6-slot feed was selecting exactly these at the top of the volume list).
 #
@@ -489,6 +505,11 @@ class AutofeedConfig:
     organic_screen_exclude_creator: bool = True
     organic_screen_max_insider_supply_pct: float = 0.10
     organic_screen_max_bundle_holder_share: float = 0.80
+    # Uniform-bag fingerprint (2026-12-20, NCAA): many near-equal small bags
+    # in the top window join the coordination set (union / bundle-holder
+    # share).  0 disables; rel_tol is the "equal bag" spread.
+    organic_screen_uniform_bag_min_holders: int = 6
+    organic_screen_uniform_bag_rel_tol: float = 0.40
     # Durable reject memory (2026-12-10, TOWN): a screen reject blocks
     # re-feeding the mint for this many hours even if the holder snapshot
     # later cleans up (launch cohort sells out of the top-20).  0 disables.
@@ -535,15 +556,18 @@ class AutofeedConfig:
     # the old 6h/24h/top-volume boards surfaced mature tokens the engine
     # does not trade.  2026-12-19 coverage: kept at 2 h alongside the 2 h
     # candidate cap so active 1-2 h movers stay discoverable.
+    # 2026-12-20 restore: 168 h data-sanity cap again — the old-board cohort
+    # is the high-quality gecko feed the og / first-100-unseen baseline had.
     pulse_backfill_enabled: bool = True
     pulse_backfill_poll_seconds: float = 30.0
-    pulse_backfill_max_age_hours: float = 2.0
+    pulse_backfill_max_age_hours: float = 168.0
     # Hard freshness cap on the candidate's pool age (pairCreatedAt).  Also
     # guards against a malformed "1970" pairCreatedAt.  2026-12-17: set to
     # 2 h — the single strongest pre-feed predictor of whether the V2 engine
     # will trade the recorded tape.  2026-12-19 coverage: kept at 2 h; the
     # active-flow + continuity gates exclude stale/dead tapes inside it.
-    pulse_max_token_age_hours: float = 2.0
+    # 2026-12-20 restore: 168 h data-sanity cap only (see lifecycle comment).
+    pulse_max_token_age_hours: float = 168.0
     # Axiom "Active Viewers ≥ 40" translation: unique traders in the pool's
     # 1 h Gecko snapshot.  0/unknown skips the gate (PumpPortal-only rows).
     # 2026-12-13: lowered 40 → 12 under the continuous-motion policy — a
@@ -854,6 +878,8 @@ class AutoFeed:
             exclude_creator_holdings=cf.organic_screen_exclude_creator,
             max_insider_supply_pct=cf.organic_screen_max_insider_supply_pct,
             max_bundle_holder_share=cf.organic_screen_max_bundle_holder_share,
+            uniform_bag_min_holders=cf.organic_screen_uniform_bag_min_holders,
+            uniform_bag_rel_tol=cf.organic_screen_uniform_bag_rel_tol,
             reject_memory_hours=cf.organic_screen_reject_memory_hours,
         )
 
@@ -1012,10 +1038,15 @@ class AutoFeed:
             intraday — it is projected to a full-day estimate by
             24h / elapsed-since-UTC-midnight, clamped to ≥6h elapsed so the
             first minutes after midnight don't overproject.
-          * Baseline = settled rows (≥26h old); a value echoed on a row that
-            is itself settled counts the day exactly once.
+          * Baseline = median of the prior 7 settled days, excluding the
+            latest day itself.  Including the latest day in its own baseline
+            (the 2026-09-05 bug) pinned a ratio near 1.0 after one hot day
+            and let a 4x day read as normal; the fixed 7-day window is what
+            keeps the tune adaptive on an interval without fitting to any
+            single day.  Rows before the latest are completed days; an echoed
+            value repeated on consecutive rows counts the day once.
         """
-        pts = [(ts, v) for ts, v in rows if v > 0]
+        pts = sorted(((ts, v) for ts, v in rows if v > 0), key=lambda p: p[0])
         if not pts:
             return None
         latest_ts, latest = pts[-1]
@@ -1025,26 +1056,52 @@ class AutoFeed:
             day_span = 24 * 3600.0
             elapsed = min(max(now - latest_ts, 0.25 * day_span), day_span)
             latest = latest * day_span / elapsed
-        settled: list[float] = []
-        for ts, v in pts:
-            if now - ts < LLAMA_SETTLED_MIN_AGE_S:
-                continue
-            if settled and settled[-1] == v:
-                continue    # echoed day already counted
-            settled.append(v)
-        if not settled or latest <= 0:
+        if latest <= 0:
             return None
-        settled_sorted = sorted(settled)
-        n = len(settled_sorted)
+        prior: list[float] = []
+        for ts, v in pts:
+            if ts >= latest_ts:
+                continue                  # the latest day never votes on itself
+            if prior and prior[-1] == v:
+                continue                  # echoed day already counted
+            prior.append(v)
+        prior = prior[-AUTO_TUNE_BASELINE_DAYS:]
+        if not prior:
+            # Only the latest row is usable.  A fresh intraday row has no
+            # baseline to normalize against; a completed day is neutral.
+            if latest_ts > now - 24 * 3600.0 and not is_echo:
+                return None
+            return {"venue_vol_usd": latest, "venue_ratio": 1.0}
+        prior_sorted = sorted(prior)
+        n = len(prior_sorted)
         mid = n // 2
         median = (
-            settled_sorted[mid]
+            prior_sorted[mid]
             if n % 2
-            else (settled_sorted[mid - 1] + settled_sorted[mid]) / 2.0
+            else (prior_sorted[mid - 1] + prior_sorted[mid]) / 2.0
         )
         if median <= 0:
             return None
         return {"venue_vol_usd": latest, "venue_ratio": latest / median}
+
+    @staticmethod
+    def _motion_scale(conditions: Optional[dict]) -> float:
+        """Venue activity × SOL momentum → motion multiplier (0.5 … 1.5).
+
+        Clamped both ways: a hot venue (relative to its prior 7 settled days'
+        median) tightens activity gates up to 1.5×; a cold venue eases them
+        down to 0.5×.  SOL 24h momentum tilts the daily-volume reading
+        toward the intraday regime (the daily series lags ≤24h).
+        """
+        if not conditions or "venue_ratio" not in conditions:
+            return 1.0
+        ratio = float(conditions["venue_ratio"])
+        momentum_adj = 1.0
+        if "sol_chg_24h_pct" in conditions:
+            chg = max(-1.0, min(1.0, float(conditions["sol_chg_24h_pct"]) / 10.0))
+            momentum_adj = 1.0 + AUTO_TUNE_MOMENTUM_WEIGHT * chg
+        scale = ratio * momentum_adj
+        return max(AUTO_TUNE_RATIO_MIN, min(AUTO_TUNE_RATIO_MAX, scale))
 
     @staticmethod
     def _compute_tuned_gates(
@@ -1057,8 +1114,8 @@ class AutoFeed:
         Quality gates (risk ratios / booleans / holders / smart money) are
         never touched — only the four market-floating USD/swap levers move,
         and every lever is clamped to an absolute floor/cap so no regime can
-        starve the feed or admit motionless tokens.  Stale or missing
-        conditions degrade to the user's static gates exactly.
+        starve the feed or admit dust.  Missing/empty conditions give the
+        user's static gates exactly.
         """
         now = now if now is not None else time.time()
 
@@ -1079,28 +1136,31 @@ class AutoFeed:
                     grad_mcap * cf.auto_tune_mcap_grad_discount),
                 0.0, 250_000.0)
 
-        # 2) Motion gates scaled by venue volume ratio ± SOL momentum.
-        scale = 1.0
-        if conditions and "venue_ratio" in conditions:
-            ratio = float(conditions["venue_ratio"])
-            momentum_adj = 1.0
-            if "sol_chg_24h_pct" in conditions:
-                momentum_adj = 1.0 + AUTO_TUNE_MOMENTUM_WEIGHT * clampf(
-                    float(conditions["sol_chg_24h_pct"]) / 10.0, -1.0, 1.0
-                )
-            scale = clampf(ratio * momentum_adj, AUTO_TUNE_RATIO_MIN, AUTO_TUNE_RATIO_MAX)
+        # 2) Motion gates: user anchor × market scale, both directions.
+        #    2026-12-20 (user directive): thresholds adapt to the market on
+        #    every refresh interval — a cold venue lowers the activity floors
+        #    (down to 0.5× the user anchor / the absolute guards below) so
+        #    the quality screens keep seeing candidates, and a hot venue
+        #    raises them (up to 1.5× / caps).  Absolute guards prevent a tiny
+        #    user floor from collapsing; a user floor already below a guard is
+        #    never raised by the tune.
+        scale = AutoFeed._motion_scale(conditions)
+        vol_lo = min(float(cf.min_volume_usd), AUTO_TUNE_VOL_MIN_USD)
+        vol_hi = max(float(cf.min_volume_usd), AUTO_TUNE_VOL_CAP_USD)
+        min_volume = clampf(float(cf.min_volume_usd) * scale, vol_lo, vol_hi)
 
-        # 2026-12-06: volume/swaps are QUALITY floors too.  Auto-tune may
-        # tighten them when the venue is hot, but must never halve them in a
-        # cold venue — that silently fed $16k/hour, 255-swap names (Suzy) that
-        # the user's $25k/300 gates were meant to exclude.
+        swaps_lo = min(int(cf.min_swaps), AUTO_TUNE_SWAPS_MIN)
+        swaps_hi = max(int(cf.min_swaps), AUTO_TUNE_SWAPS_CAP)
+        min_swaps = int(clampf(int(round(int(cf.min_swaps) * scale)),
+                               swaps_lo, swaps_hi))
+
         return {
             "min_mcap_usd":      float(min_mcap),
-            "min_volume_usd":    clampf(cf.min_volume_usd * scale, cf.min_volume_usd, AUTO_TUNE_VOL_CAP_USD),
-            "min_swaps":         max(int(cf.min_swaps), int(round(clampf(
-                cf.min_swaps * scale, 0, AUTO_TUNE_SWAPS_CAP)))),
-            # Liquidity is a QUALITY floor, not a motion lever: never scale it down.
-            "min_liquidity_usd": clampf(cf.min_liquidity_usd, cf.min_liquidity_usd, AUTO_TUNE_LIQ_CAP_USD),
+            "min_volume_usd":    min_volume,
+            "min_swaps":         min_swaps,
+            # Liquidity is a QUALITY floor, not a motion lever: never scaled.
+            "min_liquidity_usd": clampf(cf.min_liquidity_usd, cf.min_liquidity_usd,
+                                        AUTO_TUNE_LIQ_CAP_USD),
         }
 
     def effective_gates(self) -> dict:
@@ -1157,17 +1217,20 @@ class AutoFeed:
             return False
         self._market_conditions = cond
         gates = self._compute_tuned_gates(cond, self.config)
+        scale = self._motion_scale(cond)
         self._last_tuned_gates = gates
         self._last_tune_at = time.time()
         # Tune history ring (cap 50 entries) — lets the dashboard and any
         # later research audit how the gates moved with the market.
-        self._tune_history.append({"ts": self._last_tune_at, "conditions": cond, "gates": gates})
+        self._tune_history.append({"ts": self._last_tune_at, "conditions": cond,
+                                   "scale": scale, "gates": gates})
         if len(self._tune_history) > 50:
             self._tune_history = self._tune_history[-50:]
         logger.info(
             f"[AutoFeed] Auto-tune: SOL=${cond.get('sol_usd', 0):.1f} "
             f"24h={cond.get('sol_chg_24h_pct', 0):+.1f}% "
-            f"venue_ratio={cond.get('venue_ratio', 0):.2f} → "
+            f"venue_ratio={cond.get('venue_ratio', 0):.2f} "
+            f"scale={scale:.2f} → "
             f"mcap≥${gates['min_mcap_usd']:.0f} vol≥${gates['min_volume_usd']:.0f} "
             f"swaps≥{gates['min_swaps']} liq≥${gates['min_liquidity_usd']:.0f}"
         )
@@ -1587,12 +1650,13 @@ class AutoFeed:
 
     # ── Pulse discovery (2026-12-08, GMGN-free) ─────────────────────────────
 
-    # One board per 30 s poll (rotating) — FRESH boards only.  GeckoTerminal's
-    # free quota is bursty (~3-4 calls / 20 s), so never fetch two boards in
-    # one poll.  Rotate the 5m/1h trending boards AND the h24-volume leaderboard
-    # (the age cap drops mature rows, leaving only genuinely fresh high-volume
-    # movers) to widen the discovery range: on 2026-12-19 the 5-board rotation
-    # yielded only 4 volume-qualified fresh watch rows in a 2 h window.
+    # One board per 30 s poll (rotating).  GeckoTerminal's free quota is
+    # bursty (~3-4 calls / 20 s), so never fetch two boards in one poll.
+    # Rotate the fresh 5m/1h boards plus the 6h/24h trending and h24-volume
+    # leaderboards.  2026-12-17 restricted this to 5m/1h under the 2 h age
+    # cap; 2026-12-20 restored the old boards with the 168 h data-sanity cap
+    # — the 6h/24h boards carried the high-quality >6 h gecko cohort the
+    # first-100-unseen baseline was fed from (0% 50%+ drawdowns).
     _PULSE_BACKFILL_SOURCES = (
         ("trending", "5m", 1),
         ("trending", "5m", 2),
@@ -1600,6 +1664,10 @@ class AutoFeed:
         ("trending", "1h", 1),
         ("trending", "1h", 2),
         ("trending", "1h", 3),
+        ("trending", "6h", 1),
+        ("trending", "6h", 2),
+        ("trending", "24h", 1),
+        ("trending", "24h", 2),
         ("top", "h24_volume_usd_desc", 1),
         ("top", "h24_volume_usd_desc", 2),
     )
@@ -1672,12 +1740,43 @@ class AutoFeed:
             entry["pair"] = {}
             entry["rug"] = {}
             entry["rug_at"] = 0.0
+            entry["dust_pool"] = ""
             entry["next_refresh"] = 0.0
             entry["attempts"] = 0
             entry["first_seen"] = first_seen
             self._pulse_watch[mint] = entry
             self._pulse_restored += 1
         return self._pulse_restored
+
+    def _pulse_direct_dead(self, entry: dict, now: float) -> bool:
+        """True when an origin-False (direct) pool can never pass the gates.
+
+        A direct pool must age past `pulse_direct_pool_min_age_hours`, but
+        the watch window (and any configured freshness cap) can expire the
+        entry before that age is ever reached (2026-12-20: 152 of 184 watch
+        entries were permanently dead this way and ate refresh slots).
+        """
+        if entry.get("pumpfun_origin") is not False:
+            return False
+        cf = self.config
+        direct_min_h = float(getattr(
+            cf, "pulse_direct_pool_min_age_hours", 0.0) or 0.0)
+        if direct_min_h <= 0:
+            return False
+        created = float(entry.get("created_at") or 0.0)
+        age_now_h = max(0.0, (now - created) / 3600.0) if created > 0 else 0.0
+        first_seen = float(entry.get("first_seen") or now)
+        watch_h = max(0.1, float(cf.pulse_watch_hours))
+        age_at_expiry_h = age_now_h + max(
+            0.0, watch_h - (now - first_seen) / 3600.0)
+        caps = [age_at_expiry_h]
+        if cf.max_migrated_age_minutes > 0:
+            caps.append(float(cf.max_migrated_age_minutes) / 60.0)
+        max_tok_h = float(getattr(
+            cf, "pulse_max_token_age_hours", 0.0) or 0.0)
+        if max_tok_h > 0:
+            caps.append(max_tok_h)
+        return min(caps) < direct_min_h
 
     def _pulse_prune(self, now: float) -> None:
         """Drop expired/fed watch entries and enforce the buffer cap.
@@ -1701,6 +1800,9 @@ class AutoFeed:
             created = float(entry.get("created_at") or 0.0)
             if max_age_h > 0 and created > 0 and \
                     now - created > max_age_h * 3600.0:
+                self._pulse_watch.pop(mint, None)
+                continue
+            if self._pulse_direct_dead(entry, now):
                 self._pulse_watch.pop(mint, None)
                 continue
             if mint in self._fed_mints:
@@ -1923,22 +2025,26 @@ class AutoFeed:
             h1 = (pair.get("txns") or {}).get("h1") or {}
             swaps = int(h1.get("buys") or 0) + int(h1.get("sells") or 0)
             pc = pair.get("priceChange") or {}
-            chg_1h = float(pc.get("h1"))
-            chg_5m = float(pc.get("m5"))
-            # Current-flow window (2026-12-09).  Missing keys are a shape
-            # failure (fail-closed): DexScreener always returns m5 for a
-            # priced pair, and a feed decision must never rest on stale-only
-            # cumulative volume.
-            vol5_raw = (pair.get("volume") or {}).get("m5")
+            chg_1h = float(pc.get("h1") or 0.0)
+            chg_5m = float(pc.get("m5") or 0.0)
+            # Current-flow window (2026-12-09).  DexScreener OMITS windows
+            # with zero activity: a quiet last-5-min pair has no `volume.m5`
+            # (txns.m5 stays {0,0}) and a flat hour has no `priceChange.h1`.
+            # A missing window is therefore ZERO flow, not shape drift — it
+            # fails the positive 5 m floors below.  Only non-numeric garbage
+            # is a shape failure.
+            vol_5m = float((pair.get("volume") or {}).get("m5") or 0.0)
             t5 = (pair.get("txns") or {}).get("m5")
-            if vol5_raw is None or not isinstance(t5, dict):
-                return ["pair_shape"]
-            vol_5m = float(vol5_raw)
-            swaps_5m = int(t5.get("buys") or 0) + int(t5.get("sells") or 0)
+            swaps_5m = 0
+            if isinstance(t5, dict):
+                swaps_5m = int(t5.get("buys") or 0) + int(t5.get("sells") or 0)
         except (TypeError, ValueError):
             return ["pair_shape"]
         cf = self.config
         eff = self.effective_gates()
+        dp = str(entry.get("dust_pool") or "")
+        if dp:
+            reasons.append(dp)
         if mcap < eff["min_mcap_usd"]:
             reasons.append(f"mcap {mcap:.0f}")
         if mcap > cf.max_mcap_usd:
@@ -1999,9 +2105,16 @@ class AutoFeed:
         now = time.time()
         async with self._pulse_lock:
             self._pulse_prune(now)
+            now = time.time()
+            # Parsed candidates that are not waiting in the pending queue are
+            # settled (fed / tape or screen rejected / recorded duplicate):
+            # they stay in the watch + `_seen` negative cache until expiry,
+            # so refreshing them only burns indexer budget.
+            settled = {m for m in self._seen if m not in self._pending_screen}
             due = [e for e in self._pulse_watch.values()
                    if float(e.get("next_refresh") or 0.0) <= now
                    and e["mint"] not in self._fed_mints
+                   and e["mint"] not in settled
                    and self._feed_retry_after.get(e["mint"], 0.0) <= now]
             if not due:
                 return
@@ -2050,6 +2163,8 @@ class AutoFeed:
                     for p in (pairs.get(mint) or [])
                     if (p or {}).get("pairAddress")
                 ]
+                entry["dust_pool"] = self._dust_sibling_reason(
+                    pairs.get(mint) or [], pair)
                 # Origin gate: the feed targets pump.fun MIGRATIONS (the
                 # Axiom "Migrat…" board).  A PumpSwap pool with no pumpfun
                 # curve pair and a non-"pump" mint is a DIRECT pool — a
@@ -2058,6 +2173,10 @@ class AutoFeed:
                     mint.endswith("pump")
                     or any(str((p or {}).get("dexId") or "") == "pumpfun"
                            for p in (pairs.get(mint) or [])))
+                if self._pulse_direct_dead(entry, now):
+                    self._pulse_watch.pop(mint, None)
+                    self._pulse_watch_dirty = True
+                    continue
                 _reasons = self._pulse_gate_reasons(pair, entry, now)
                 if _reasons:
                     _key = _reasons[0].split()[0]
@@ -2105,6 +2224,12 @@ class AutoFeed:
         rows: list[dict] = []
         for mint, entry in list(self._pulse_watch.items()):
             if mint in self._fed_mints:
+                continue
+            # A settled candidate (not waiting in `_pending_screen`) was
+            # already parsed and decided: re-emitting it every tick just
+            # inflated `ready=` while `_process_rows` dropped it in the
+            # `_seen` dedup (`ready=N parsed=N new=0` forever).
+            if mint in self._seen and mint not in self._pending_screen:
                 continue
             if self._feed_retry_after.get(mint, 0.0) > now:
                 continue
@@ -2157,18 +2282,17 @@ class AutoFeed:
             h1 = (pair.get("txns") or {}).get("h1") or {}
             swaps = int(h1.get("buys") or 0) + int(h1.get("sells") or 0)
             pc = pair.get("priceChange") or {}
-            chg_1h = float(pc.get("h1"))
-            chg_5m = float(pc.get("m5"))
+            chg_1h = float(pc.get("h1") or 0.0)
+            chg_5m = float(pc.get("m5") or 0.0)
             created = float(pair.get("pairCreatedAt") or 0.0) / 1000.0
-            # Current-flow window (2026-12-09): same fail-closed shape rule
-            # as `_pulse_gate_reasons`.
-            vol5_raw = (pair.get("volume") or {}).get("m5")
+            # Current-flow window (2026-12-09): DexScreener omits zero-activity
+            # windows (no `volume.m5`), so a missing window is zero flow and
+            # falls through to the positive 5 m floors below.
+            vol_5m = float((pair.get("volume") or {}).get("m5") or 0.0)
             t5 = (pair.get("txns") or {}).get("m5")
-            if vol5_raw is None or not isinstance(t5, dict):
-                reject("shape_missing:volume_5m")
-                return None
-            vol_5m = float(vol5_raw)
-            swaps_5m = int(t5.get("buys") or 0) + int(t5.get("sells") or 0)
+            swaps_5m = 0
+            if isinstance(t5, dict):
+                swaps_5m = int(t5.get("buys") or 0) + int(t5.get("sells") or 0)
         except (TypeError, ValueError):
             reject("shape_missing")
             return None
@@ -2277,6 +2401,40 @@ class AutoFeed:
             except (TypeError, ValueError):
                 continue
         return best
+
+    @staticmethod
+    def _dust_sibling_reason(pairs: list[dict],
+                             primary: Optional[dict]) -> str:
+        """Sibling PumpSwap pool whose 1 h tape is a sub-dollar dust farm.
+
+        2026-12-20 (TENEO): the token carried two PumpSwap pools.  The deep
+        pool (8gVRZz, 281 SOL, $220k/h) had the real flow; the sibling
+        (FduSZzn, 82 SOL, 17.7% of supply) churned 3,658 swaps/h for $846 =
+        $0.23/ticket across thousands of fresh wallets, minting 4,500
+        "holders" in 86 min.  200+ swaps/h at a sub-$0.50 average ticket on
+        a non-primary PumpSwap pool is holder manufacture, not a market.
+        """
+        primary_addr = str((primary or {}).get("pairAddress") or "")
+        for p in pairs or []:
+            if not isinstance(p, dict):
+                continue
+            try:
+                if str(p.get("dexId") or "").lower() != "pumpswap":
+                    continue
+                addr = str(p.get("pairAddress") or "")
+                if not addr or addr == primary_addr:
+                    continue
+                tx = (p.get("txns") or {}).get("h1") or {}
+                swaps = int(tx.get("buys") or 0) + int(tx.get("sells") or 0)
+                if swaps < 200:
+                    continue
+                vol = float((p.get("volume") or {}).get("h1") or 0.0)
+                avg = vol / swaps
+                if avg < 0.50:
+                    return f"dust_pool {addr[:8]} ${avg:.2f}"
+            except (TypeError, ValueError, AttributeError):
+                continue
+        return ""
 
     async def _tick(self):
         self.last_poll_at = time.time()

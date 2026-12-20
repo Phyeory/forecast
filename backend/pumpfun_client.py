@@ -82,6 +82,35 @@ _HDR_DS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
 
 # ---------- DexScreener helpers -----------------------------------------------
 
+def pick_best_pair(pairs: list[dict]) -> Optional[dict]:
+    """Deepest pool among a mint's DexScreener pairs.
+
+    A migrated token can carry several PumpSwap pools and DexScreener's order
+    is not liquidity-sorted (TENEO 2026-12-20: a $10.9k dust pool preceded the
+    $33.8k active pool, so "first pair" sent live recording / calibration /
+    the tape probe to the wrong pool).  Prefer PumpSwap, WSOL quote, then USD
+    liquidity, then 24 h volume.
+    """
+    best, best_key = None, None
+    for p in pairs or []:
+        if not isinstance(p, dict):
+            continue
+        try:
+            dex = str(p.get("dexId") or "").lower()
+            is_pumpswap = 1 if dex == "pumpswap" else 0
+            q = str((p.get("quoteToken") or {}).get("address") or "")
+            liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
+            vol = float((p.get("volume") or {}).get("h24") or 0.0)
+            key = (is_pumpswap,
+                   1 if (is_pumpswap and q == WSOL_MINT) else 0,
+                   liq, vol)
+        except (TypeError, ValueError):
+            continue
+        if best_key is None or key > best_key:
+            best, best_key = p, key
+    return best
+
+
 async def _ds_search(session: aiohttp.ClientSession, query: str) -> Optional[dict]:
     """Return the best Solana pair from a DexScreener search."""
     try:
@@ -99,16 +128,20 @@ async def _ds_search(session: aiohttp.ClientSession, query: str) -> Optional[dic
                 return None
             q_lower = query.lower()
             for p in pairs:
-                if (p.get("pairAddress", "").lower() == q_lower or
-                        p.get("baseToken", {}).get("address", "").lower() == q_lower):
+                if p.get("pairAddress", "").lower() == q_lower:
                     return p
-            return pairs[0]
+            matches = [
+                p for p in pairs
+                if p.get("baseToken", {}).get("address", "").lower() == q_lower
+                or p.get("quoteToken", {}).get("address", "").lower() == q_lower
+            ]
+            return pick_best_pair(matches or pairs) or pairs[0]
     except Exception as e:
         logger.debug(f"_ds_search: {e}")
         return None
 
 async def _ds_token(session: aiohttp.ClientSession, mint: str) -> Optional[dict]:
-    """Return an exact Solana pair by token mint address."""
+    """Return the deepest Solana pair for a token mint address."""
     try:
         async with session.get(
             f"{DEXSCREENER}/latest/dex/tokens/{mint}",
@@ -121,7 +154,7 @@ async def _ds_token(session: aiohttp.ClientSession, mint: str) -> Optional[dict]
             pairs = [p for p in (data.get("pairs") or []) if p.get("chainId") == "solana"]
             if not pairs:
                 return None
-            return pairs[0]
+            return pick_best_pair(pairs) or pairs[0]
     except Exception as e:
         logger.debug(f"_ds_token: {e}")
         return None

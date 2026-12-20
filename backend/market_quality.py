@@ -250,7 +250,8 @@ async def probe_market_quality(mint: str,
 
     import aiohttp
     import mint_chain_history as mch
-    from pumpfun_client import (get_ds_pairs_by_mints, _sol_usd_spot)
+    from pumpfun_client import (get_ds_pairs_by_mints, pick_best_pair,
+                                _sol_usd_spot)
 
     t0 = time.time()
     pool = mch._EndpointPool(mch._SOLANA_RPCS, min_interval=0.08)
@@ -262,10 +263,10 @@ async def probe_market_quality(mint: str,
                      if p.get("dexId") == "pumpswap" and p.get("pairAddress")]
             if not pumps:
                 return QualityVerdict(mint=mint, reasons=["no_pumpswap_pair"])
-            wsol = [p for p in pumps
-                    if (p.get("quoteToken") or {}).get("address") == mch._WSOL_MINT]
-            pair = (wsol[0] if wsol else max(pumps, key=lambda p: float(
-                (p.get("liquidity") or {}).get("usd") or 0.0)))
+            # Deepest WSOL PumpSwap pool (pick_best_pair), not DexScreener's
+            # first pair: a sibling dust pool must not be mistaken for the
+            # token's tape (TENEO 2026-12-20).
+            pair = pick_best_pair(pumps) or pumps[0]
             quote_mint = str((pair.get("quoteToken") or {}).get("address") or "")
             quote_to_sol = 1.0
             if quote_mint != mch._WSOL_MINT:

@@ -611,8 +611,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Max Migration Age (min)</label>
-                <input id="af-max-age-min" type="number" class="form-input" value="120" step="30" min="0"
-                  title="Freshness cap (coverage directive 2026-12-19): restored 120 min so active 1-2 h movers stay discoverable; the 1 h cap halved the fresh active universe. Stale/dead tapes are rejected by 5m flow floors, continuity and buy-share gates. 0 disables." />
+                <input id="af-max-age-min" type="number" class="form-input" value="0" step="30" min="0"
+                  title="Lifecycle cap (2026-12-20 restore): 0 = no cap (matches the og / first-100-unseen feed). The server keeps a 168 h data-sanity cap. The 2 h cap removed the high-quality >6 h gecko cohort and halved fed count; active-flow floors ($25k/300), the tape probe and the organic screen carry quality." />
               </div>
               <div class="form-group">
                 <label class="form-label">Max 1h Pump (%)</label>
@@ -676,6 +676,11 @@
                 <label class="form-label">Max Bundle Holders % of top10 (80)</label>
                 <input id="af-max-bundle-share" type="number" class="form-input" value="80" step="5" min="0"
                   title="Axiom '100% bundle' translation: share of the visible top-10 wallets inside any coordination set." />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Uniform Bags Min Wallets (6, 0=off)</label>
+                <input id="af-uniform-bag-min" type="number" class="form-input" value="6" step="1" min="0"
+                  title="Uniform-bag fingerprint (2026-12-20, NCAA): this many near-equal small holdings (0.2-2% each, within 40%) in the top window join the coordination set (union / bundle-holder share). 0 disables." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Unique Traders 1h (12)</label>

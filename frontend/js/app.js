@@ -3087,6 +3087,7 @@ const AF_FIELD_MAP = [
   ["af-max-dev", "organic_screen_max_dev_hold_pct", "pct"],
   ["af-max-insiders", "organic_screen_max_insider_supply_pct", "pct"],
   ["af-max-bundle-share", "organic_screen_max_bundle_holder_share", "pct"],
+  ["af-uniform-bag-min", "organic_screen_uniform_bag_min_holders", "int"],
   ["af-min-viewers", "pulse_min_unique_traders_1h", "int"],
   ["af-min-vol-5m", "min_live_volume_5m_usd", "float"],
   ["af-min-swaps-5m", "min_live_swaps_5m", "int"],

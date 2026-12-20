@@ -67,17 +67,57 @@ def test_mcap_floor_user_only_by_default_and_grad_anchor_optin():
     assert g4["min_mcap_usd"] == 120_000.0
 
 
-def test_compute_cold_venue_cannot_lower_quality_floors():
+def test_compute_cold_venue_lowers_activity_floors_not_liquidity():
+    # 2026-12-20 (user directive: thresholds adapt to the market environment):
+    # a cold venue eases the activity floors (down to 0.5x the user anchor);
+    # liquidity stays a quality floor.
     cf = AutofeedConfig()
     cf.min_volume_usd = 50_000.0
     cf.min_swaps = 1_000
     cf.min_liquidity_usd = 20_000.0
     cond = {"sol_usd": 168.0, "sol_chg_24h_pct": -20.0, "venue_ratio": 0.3}
     g = AutoFeed._compute_tuned_gates(cond, cf, now=time.time())
-    # scale would be 0.5, but quality floors are user-owned and never lowered
-    assert g["min_volume_usd"] == 50_000.0
-    assert g["min_swaps"] == 1_000
+    # ratio 0.3 x momentum_adj(0.7) = 0.21 -> clamped to 0.5
+    assert g["min_volume_usd"] == 25_000.0
+    assert g["min_swaps"] == 500
     assert g["min_liquidity_usd"] == 20_000.0
+
+
+def test_compute_hot_and_cold_scale_swings_both_ways():
+    cf = AutofeedConfig()
+    cf.min_volume_usd = 25_000.0
+    cf.min_swaps = 300
+    hot = {"sol_usd": 168.0, "sol_chg_24h_pct": 20.0, "venue_ratio": 1.6}
+    cold = {"sol_usd": 168.0, "sol_chg_24h_pct": -20.0, "venue_ratio": 0.6}
+    gh = AutoFeed._compute_tuned_gates(hot, cf, now=time.time())
+    gc = AutoFeed._compute_tuned_gates(cold, cf, now=time.time())
+    # hot: 1.6 x 1.3 = 2.08 -> 1.5 ; cold: 0.6 x 0.7 = 0.42 -> 0.5
+    assert gh["min_volume_usd"] == 37_500.0 and gh["min_swaps"] == 450
+    assert gc["min_volume_usd"] == 12_500.0 and gc["min_swaps"] == 150
+    assert AutoFeed._motion_scale(hot) == 1.5
+    assert AutoFeed._motion_scale(cold) == 0.5
+
+
+def test_compute_absolute_guards_prevent_dust_floors():
+    cf = AutofeedConfig()
+    cf.min_volume_usd = 8_000.0
+    cf.min_swaps = 80
+    cold = {"venue_ratio": 0.5}
+    g = AutoFeed._compute_tuned_gates(cold, cf, now=time.time())
+    # raw 4k/40 would be dust -> absolute guards 5k/50 bind
+    assert g["min_volume_usd"] == autofeed.AUTO_TUNE_VOL_MIN_USD
+    assert g["min_swaps"] == autofeed.AUTO_TUNE_SWAPS_MIN
+
+
+def test_compute_user_below_guard_is_not_raised():
+    cf = AutofeedConfig()
+    cf.min_volume_usd = 4_000.0
+    cf.min_swaps = 30
+    cold = {"venue_ratio": 0.5}
+    g = AutoFeed._compute_tuned_gates(cold, cf, now=time.time())
+    # the user explicitly set gates below the guards: respect them
+    assert g["min_volume_usd"] == 4_000.0
+    assert g["min_swaps"] == 30
 
 
 def test_compute_hot_venue_tightens_motion_but_caps():
@@ -279,8 +319,9 @@ def test_llama_parser_ignores_settled_echo():
     out = AutoFeed._parse_llama_breakdown(list(zip(days, vols)), now)
     assert out is not None
     assert out["venue_vol_usd"] == 310.7e6                   # NOT projected
-    # baseline = 08-27…09-03 median (echo counted once, deduped)
-    assert abs(out["venue_ratio"] - 310.7e6 / 833.05e6) < 0.005
+    # baseline = median of the prior 7 settled days (08-28…09-03) = 827.4M;
+    # the latest (echo) day is excluded from its own baseline
+    assert abs(out["venue_ratio"] - 310.7e6 / 827.4e6) < 0.005
 
 
 def test_llama_parser_projects_fresh_partial_day():
@@ -294,7 +335,7 @@ def test_llama_parser_projects_fresh_partial_day():
     assert out is not None
     exp = 180.0e6 * (24 * 3600) / (10 * 3600)               # 180M → 432M
     assert abs(out["venue_vol_usd"] - exp) < 1e6
-    assert abs(out["venue_ratio"] - exp / 833.05e6) < 0.01
+    assert abs(out["venue_ratio"] - exp / 827.4e6) < 0.01
 
 
 def test_llama_parser_full_settled_day_no_projection():
@@ -306,7 +347,40 @@ def test_llama_parser_full_settled_day_no_projection():
     now = days[-1] + 25 * 3600
     out = AutoFeed._parse_llama_breakdown(list(zip(days, vols)), now)
     assert out["venue_vol_usd"] == 700.0e6                  # no projection
-    assert abs(out["venue_ratio"] - 700.0e6 / 833.05e6) < 0.005
+    assert abs(out["venue_ratio"] - 700.0e6 / 827.4e6) < 0.005
+
+
+def test_llama_parser_latest_day_excluded_from_own_baseline():
+    # A settled-but-recent latest day must not drag the median toward itself:
+    # prior two days 100M / 900M -> median 500M, latest 700M -> ratio 1.4.
+    base = 1788307200
+    days = [base, base + 86400, base + 2 * 86400]
+    vols = [100.0e6, 900.0e6, 700.0e6]
+    now = days[-1] + 30 * 3600         # latest is 30 h old = settled
+    out = AutoFeed._parse_llama_breakdown(list(zip(days, vols)), now)
+    assert abs(out["venue_ratio"] - 1.4) < 1e-6
+
+
+def test_llama_parser_baseline_uses_prior_7_days_only():
+    # 20 ancient days at 1000M + 6 recent days at 100M + latest 200M:
+    # a 7-day baseline median is 100M (ratio 2.0); an all-history median
+    # would be 1000M (ratio 0.2) and keep the tune blind to the new regime.
+    base = 1788307200
+    rows = []
+    # distinct values: the parser dedupes byte-identical consecutive rows
+    # (copy-forward echoes), so give each day a unique volume.
+    for i in range(20):
+        rows.append((base + i * 86400, (1000.0 + i) * 1e6))
+    for j, i in enumerate(range(20, 26)):
+        rows.append((base + i * 86400, (100.0 + j) * 1e6))
+    latest_ts = base + 26 * 86400
+    rows.append((latest_ts, 210.0e6))
+    now = latest_ts + 25 * 3600        # 25 h old -> no intraday projection
+    out = AutoFeed._parse_llama_breakdown(rows, now)
+    assert out["venue_vol_usd"] == 210.0e6
+    # prior 7 = one ancient day (1019M) + six recent days (100..105M)
+    # -> median 103M -> ratio 2.04 (all-history median would be ~500M)
+    assert abs(out["venue_ratio"] - 210.0 / 103.0) < 1e-6
 
 
 def test_llama_parser_midnight_clamp():
@@ -318,6 +392,7 @@ def test_llama_parser_midnight_clamp():
     out = AutoFeed._parse_llama_breakdown(list(zip(days, vols)), now)
     # 50M raw / (0.5h/24h) would be 2400M; clamped to 50M×4=200M
     assert out["venue_vol_usd"] == 50.0e6 * 4.0
+    assert abs(out["venue_ratio"] - 200.0e6 / 827.4e6) < 0.01
 
 
 def test_llama_parser_empty_and_garbage():

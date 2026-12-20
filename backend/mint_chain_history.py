@@ -934,7 +934,7 @@ async def fetch_mint_history(mint: str, max_sigs: int = _MAX_SIGS,
             try:
                 from pumpfun_client import (get_ds_pair_by_mint,
                                             get_ds_pairs_by_mints,
-                                            _sol_usd_spot)
+                                            _sol_usd_spot, pick_best_pair)
                 remaining = timeout_s - (time.time() - t0)
                 if remaining <= 0:
                     raise asyncio.TimeoutError
@@ -951,10 +951,8 @@ async def fetch_mint_history(mint: str, max_sigs: int = _MAX_SIGS,
                     except Exception:
                         pairs = [pair] if _pump(pair) else []
                     pumps = [p for p in pairs if _pump(p)]
-                    pair = next((p for p in pumps if _pump_wsol(p)), None)
-                    if pair is None and pumps:
-                        pair = max(pumps, key=lambda p: float(
-                            (p.get("liquidity") or {}).get("usd") or 0.0))
+                    # Deepest WSOL PumpSwap pool (not the first listed).
+                    pair = pick_best_pair(pumps) if pumps else None
                 if _pump(pair):
                     qm = str((pair.get("quoteToken") or {}).get("address") or "")
                     q2s = 1.0

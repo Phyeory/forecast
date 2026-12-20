@@ -145,6 +145,61 @@ def test_similar_balances_are_evidence_only():
     assert metrics["similar_balance_cluster"] >= 3
 
 
+def _teneo_rows():
+    """TENEO top-20 snapshot 2026-12-20 (RugCheck payload): a coordinated
+    launch bundle at 7.2-10.5 SOL with near-equal small bags (two wallets at
+    exactly 10.48074735 SOL; six more entered within 5 min of launch)."""
+    launch = 1_797_770_970.0
+    data = [
+        (0.008488975, 8.404229734, 11, False),
+        (0.007902481, 7.216456813, 106, False),
+        (0.007596490, 7.222135324, 321, False),
+        (0.006366896, 7.264643292, 240, False),
+        (0.006145106, 7.729658993, 152, False),
+        (0.005780946, 7.642629580, 174, False),
+        (0.004584923, 10.480747350, 1546, False),
+        (0.004578587, 10.500757350, 1393, True),
+        (0.004370840, 10.480747350, 1472, False),
+        (0.004263584, 6.888982816, 311, False),
+        (0.003488003, 7.556458200, 0, False),
+        (0.003252217, 7.366776268, 0, False),
+        (0.003185346, 7.825678745, 0, False),
+        (0.002963988, 7.808471236, 0, False),
+        (0.002905648, 7.648832388, 0, False),
+        (0.002768521, 8.496885847, 0, False),
+        (0.002715541, 7.683860256, 0, False),
+        (0.002610384, 8.336808294, 0, False),
+    ]
+    return [
+        _h(f"TENEO{i}", pct, sol=sol,
+           start=(launch + t if t else 0.0), is_new=is_new)
+        for i, (pct, sol, t, is_new) in enumerate(data)
+    ]
+
+
+def test_funded_balance_cluster_rejects_teneo_bundle():
+    """2026-12-20: the 1% / 5 SOL fingerprint missed funded bot wallets at
+    7-10.5 SOL; 2% / 25 SOL catches the TENEO bundle (9/10 top wallets)."""
+    verdict, reasons, metrics, _ = evaluate_holders(
+        _teneo_rows(), creator="", cfg=ScreenConfig())
+    assert verdict == "reject", reasons
+    assert reasons[0] == "bundle_holders_9/10", reasons
+    assert metrics["similar_balance_cluster"] >= 3
+    assert metrics["bundle_holder_share"] == 0.9
+
+
+def test_wide_unrelated_balances_do_not_cluster():
+    """The wider SOL window only flags wallets whose balances actually
+    collide; a spread of distinct balances stays clean."""
+    sols = [0.4, 1.3, 2.7, 5.9, 9.8, 16.5, 27.0, 44.0, 73.0, 120.0]
+    hs = [_h(f"W{i}", 0.02 - i * 0.001, sol=s, start=1000.0 + i * 900)
+          for i, s in enumerate(sols)]
+    verdict, reasons, metrics, _ = evaluate_holders(
+        hs, creator="", cfg=ScreenConfig())
+    assert verdict == "pass", reasons
+    assert metrics["similar_balance_cluster"] == 0
+
+
 def test_launch_window_cobuy_small_passes():
     hs = [
         _h("A", 0.020, sol=1.0, start=1000.0),
@@ -517,6 +572,73 @@ def test_union_below_cap_with_two_small_clusters_passes():
         launch + fresh, cfg=ScreenConfig(max_bundle_holder_share=0.0))
     assert verdict == "pass", reasons
     assert metrics["union_cluster_supply"] < 0.35
+
+
+# ── uniform-bag fingerprint (2026-12-20, NCAA) ─────────────────────────────
+# A bundled launch distributes near-equal small bags across many wallets:
+# NCAA had 18 of 19 top holders at 0.78-1.07% (entry times spread over 18
+# min, SOL balances 0.58-15.6) next to a 9.6% whale.
+
+def _ncaa_rows():
+    hs = [_h("WHALE", 0.096, sol=463.0, start=2000.0)]
+    pcts = [0.01066, 0.01029, 0.00986, 0.00984, 0.00942, 0.00911,
+            0.00888, 0.00884, 0.00863, 0.00839, 0.00837, 0.00834,
+            0.00812, 0.00811, 0.00808, 0.00782, 0.00779]
+    for i, p in enumerate(pcts):
+        hs.append(_h(f"B{i}", p, sol=1.0 + i * 0.13, is_new=True,
+                     funder=f"F{i}", funded_at=1000.0 + i * 5000,
+                     start=3000.0 + i * 120))
+    return hs
+
+
+def test_uniform_bag_distribution_rejects():
+    verdict, reasons, metrics, _ = evaluate_holders(_ncaa_rows(), creator="")
+    assert verdict == "reject", reasons
+    assert any(r.startswith("bundle_holders_") for r in reasons), reasons
+    assert metrics["uniform_bag_cluster"] >= 6
+    assert metrics["uniform_bag_supply"] > 0.08
+
+
+def test_uniform_bag_detector_can_be_disabled():
+    verdict, reasons, metrics, _ = evaluate_holders(
+        _ncaa_rows(), creator="",
+        cfg=ScreenConfig(uniform_bag_min_holders=0))
+    assert verdict == "pass", reasons
+    assert metrics["uniform_bag_cluster"] == 0
+
+
+def test_uniform_bag_below_min_holders_passes():
+    hs = _ncaa_rows()[:5]              # whale + 4 bags: below the 6-wallet min
+    verdict, reasons, metrics, _ = evaluate_holders(hs, creator="")
+    assert verdict == "pass", reasons
+    assert metrics["uniform_bag_cluster"] == 0
+
+
+def test_uniform_bags_below_top10_do_not_join_union():
+    """Graded tails under the visible top-10 are not the '100% bundle' table
+    (2026-12-20 scoping): only top-10 uniform bags enter the coordination set."""
+    top = [_h(f"W{i}", 0.030 - i * 0.001, sol=40.0 + i * 7,
+              start=5000.0 + i * 900) for i in range(10)]
+    tail = [_h(f"T{i}", 0.009 + i * 0.0001, sol=1.0 + i * 0.25,
+               start=9000.0 + i * 300) for i in range(8)]
+    verdict, reasons, metrics, _ = evaluate_holders(
+        top + tail, creator="", cfg=ScreenConfig(max_bundle_holder_share=0.0))
+    assert verdict == "pass", reasons
+    assert metrics["uniform_bag_cluster"] == 0
+    assert metrics["union_cluster_members"] == 0
+
+
+def test_uniform_bag_partial_top10_falls_below_bundle_share():
+    """6 equal bags are a fingerprint, but only 6/10 top wallets -> pass
+    (the union/share test is the gate, not a raw count reject)."""
+    bags = [_h(f"B{i}", 0.009 + i * 0.0002, sol=1.0 + i * 0.25,
+               start=3000.0 + i * 300) for i in range(6)]
+    whales = [_h(f"W{i}", p, sol=40.0 + i * 7, start=5000.0 + i * 900)
+              for i, p in enumerate([0.030, 0.025, 0.020, 0.018])]
+    verdict, reasons, metrics, _ = evaluate_holders(bags + whales, creator="")
+    assert verdict == "pass", reasons
+    assert metrics["uniform_bag_cluster"] == 6
+    assert metrics["bundle_holder_share"] == 0.6
 
 
 # ── durable reject memory (2026-12-10, TOWN) ─────────────────────────────────

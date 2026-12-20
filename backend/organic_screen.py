@@ -113,6 +113,19 @@ class ScreenConfig:
     identical_min_holders: int = 3        # 2.5/2.5/2.5 = "stay away immediately"
     identical_rel_tol: float = 0.02
 
+    # ── Uniform-bag fingerprint (2026-12-20, NCAA) ─────────────────────────
+    # A bundled launch distributes near-equal SMALL bags across many wallets.
+    # NCAA: 18 of 19 top holders at 0.78-1.07% while entry times spanned 18
+    # min and SOL balances 0.6-15.6 — organic buying cannot produce equal
+    # TOKEN amounts from unequal SOL at different prices.  The old 2%
+    # identical tolerance only chained triples; this widens the "equal bag"
+    # notion to a band and feeds the union / top-10 share test (Axiom "100%
+    # bundle"), not a new supply cap.  0 disables.
+    uniform_bag_min_holders: int = 6
+    uniform_bag_rel_tol: float = 0.40
+    uniform_bag_min_pct: float = 0.002    # ignore dust below 0.2%
+    uniform_bag_max_pct: float = 0.02     # bags are small; whales are not bags
+
     # ── Setuh check 2: funding source ─────────────────────────────────────
     funder_cluster_min: int = 3           # >=3 holders from one funder ...
     # 2026-12-06 consistency: same 22% single-fingerprint bound as
@@ -123,9 +136,14 @@ class ScreenConfig:
     funding_burst_window_s: float = 600.0
     funding_burst_min: int = 3            # >=3 funded inside 10 min
     # ── Setuh check 3: SOL-balance similarity ─────────────────────────────
+    # 2026-12-20 (TENEO): 1% / 5 SOL was blind to funded bot wallets at
+    # 7-10.5 SOL (top-10 balances 6.89-10.50; two exactly 10.48074735 →
+    # bundle_holders_9/10).  Historical audit: 3 of 592 fed profiles flip
+    # (TENEO, CSM, QOGE) and all three are rugs (-95% / dead).  2% / 25 SOL
+    # keeps the fingerprint tight while seeing funded clusters.
     balance_cluster_min: int = 3
-    balance_rel_tol: float = 0.01
-    balance_max_sol: float = 5.0
+    balance_rel_tol: float = 0.02
+    balance_max_sol: float = 25.0
     # ── Setuh check 4 / launch bundle ─────────────────────────────────────
     launch_window_s: float = 60.0
     launch_bundle_min: int = 4
@@ -367,6 +385,26 @@ def evaluate_holders(
     # cluster is allowed; the dominant-cluster supply cap rejects control.
     # (was: reasons.append, which rejected any 3 identical holdings)
 
+    # uniform small bags (2026-12-20, NCAA): many near-equal small holdings
+    # spread across the top window.  Organic buying produces a spread; equal
+    # TOKEN amounts despite different entry times/SOL balances is a
+    # distribution (bundle) fingerprint and joins the coordination sets.
+    bag_pool = [h for h in top
+                if cfg.uniform_bag_min_pct <= h["pct"] <= cfg.uniform_bag_max_pct]
+    bag_max, bag_supply = 0, 0.0
+    bag_owners: set[str] = set()
+    if cfg.uniform_bag_min_holders > 0 \
+            and len(bag_pool) >= cfg.uniform_bag_min_holders:
+        bag_pcts = [h["pct"] for h in bag_pool]
+        for c in _cluster_by(bag_pcts, cfg.uniform_bag_rel_tol):
+            if len(c) >= cfg.uniform_bag_min_holders:
+                bag_max = max(bag_max, len(c))
+                bag_supply = max(bag_supply,
+                                 sum(bag_pool[i]["pct"] for i in c))
+                bag_owners.update(bag_pool[i]["owner"] for i in c)
+    metrics["uniform_bag_cluster"] = bag_max
+    metrics["uniform_bag_supply"] = round(bag_supply, 6)
+
     # SOL-balance similarity (Setuh: 1 SOL / 1 SOL / 1 SOL)
     with_sol = [h for h in top if h["sol"] > 0]
     bal_max, bal_supply = 0, 0.0
@@ -464,6 +502,9 @@ def evaluate_holders(
     clusters: list[tuple[str, float]] = []
     if identical_max >= cfg.identical_min_holders:
         clusters.append(("identical", identical_supply))
+    if cfg.uniform_bag_min_holders > 0 \
+            and bag_max >= cfg.uniform_bag_min_holders:
+        clusters.append(("uniform", bag_supply))
     if bal_max >= cfg.balance_cluster_min:
         clusters.append(("balances", bal_supply))
     if funder_max >= cfg.funder_cluster_min:
@@ -492,6 +533,10 @@ def evaluate_holders(
         for c in _cluster_by(w_pcts, cfg.identical_rel_tol):
             if len(c) >= cfg.identical_min_holders:
                 union_owners.update(win[i]["owner"] for i in c)
+        # uniform small bags (2026-12-20, NCAA): scoped to the visible top-10
+        # the bundle-share test reads; graded tails below it are not bags.
+        if bag_owners:
+            union_owners.update(bag_owners)
         # similar SOL balances
         w_sol = [h for h in win if h["sol"] > 0]
         if len(w_sol) >= cfg.balance_cluster_min:
@@ -1200,6 +1245,10 @@ class OrganicScreen:
             "young_bundle_min_holders": c.young_bundle_min_holders,
             "identical_min_holders": c.identical_min_holders,
             "identical_rel_tol": c.identical_rel_tol,
+            "uniform_bag_min_holders": c.uniform_bag_min_holders,
+            "uniform_bag_rel_tol": c.uniform_bag_rel_tol,
+            "uniform_bag_min_pct": c.uniform_bag_min_pct,
+            "uniform_bag_max_pct": c.uniform_bag_max_pct,
             "funder_cluster_min": c.funder_cluster_min,
             "funder_cluster_max_supply": c.funder_cluster_max_supply,
             "funding_burst_window_s": c.funding_burst_window_s,
@@ -1296,6 +1345,8 @@ class OrganicScreen:
             # 2026-12-06 price-control policy: single fingerprints ≤22%,
             # union of the top-20 coordination sets ≤35% (aged: 25%/40%).
             "dominant_cluster_supply": self.cfg.dominant_cluster_supply,
+            "uniform_bag_min_holders": self.cfg.uniform_bag_min_holders,
+            "uniform_bag_rel_tol": self.cfg.uniform_bag_rel_tol,
             "fresh_max_supply": self.cfg.fresh_max_supply,
             "launch_bundle_max_supply": self.cfg.launch_bundle_max_supply,
             "funder_cluster_max_supply": self.cfg.funder_cluster_max_supply,

@@ -177,6 +177,40 @@ def test_prune_drops_expired_and_fed_entries():
     assert MINT not in feed._pulse_watch
 
 
+def test_prune_drops_direct_pools_that_can_never_reach_age_floor():
+    """Non-pump.fun pools need 6 h but caps/watch expire at 2 h."""
+    feed = _feed(pulse_direct_pool_min_age_hours=6.0,
+                 max_migrated_age_minutes=120.0,
+                 pulse_max_token_age_hours=2.0,
+                 pulse_watch_hours=2.0)
+    now = time.time()
+    direct = "Direct" + "d" * 35
+    pump = "Pump" + "d" * 35 + "pump"
+    feed._pulse_add(PulsePool(mint=direct, created_at=now - 600,
+                              source="gecko_new_pool"))
+    feed._pulse_watch[direct]["pumpfun_origin"] = False
+    feed._pulse_add(PulsePool(mint=pump, created_at=now - 600,
+                              source="gecko_new_pool"))
+    feed._pulse_watch[pump]["pumpfun_origin"] = True
+    feed._pulse_prune(now)
+    assert direct not in feed._pulse_watch
+    assert pump in feed._pulse_watch
+
+
+def test_prune_keeps_direct_pool_when_age_floor_is_reachable():
+    feed = _feed(pulse_direct_pool_min_age_hours=0.5,
+                 max_migrated_age_minutes=120.0,
+                 pulse_max_token_age_hours=2.0,
+                 pulse_watch_hours=2.0)
+    now = time.time()
+    direct = "Direct" + "e" * 35
+    feed._pulse_add(PulsePool(mint=direct, created_at=now - 600,
+                              source="gecko_new_pool"))
+    feed._pulse_watch[direct]["pumpfun_origin"] = False
+    feed._pulse_prune(now)
+    assert direct in feed._pulse_watch
+
+
 # ── Watch persistence across restarts (2026-12-13) ────────────────────────
 
 def test_watch_persists_and_restores_after_restart(tmp_path):
@@ -294,6 +328,32 @@ def test_pulse_missing_pair_created_at_is_fail_closed():
     assert "shape_missing:pairCreatedAt" in tally
 
 
+def test_pulse_zero_activity_omitted_m5_is_floor_reject_not_shape():
+    # DexScreener omits `volume.m5` / `priceChange.m5` entirely when the
+    # window has zero activity (live MUSK1000 2026-12-20: volume only h6/h24,
+    # txns.m5 {0,0}).  That is zero current flow, not shape drift: the
+    # positive 5 m floors must do the rejecting so the gate tally names the
+    # real reason.
+    feed = _feed()
+    pair = _pair(volume={"h1": 90_000.0},
+                 priceChange={"h1": 10.0},
+                 txns={"h1": {"buys": 800, "sells": 600},
+                       "m5": {"buys": 0, "sells": 0}})
+    now = time.time()
+    reasons = feed._pulse_gate_reasons(
+        pair, {"created_at": now - 3000, "gecko": {}}, now)
+    assert "pair_shape" not in reasons
+    assert any(r.startswith("vol5m") for r in reasons), reasons
+    assert any(r.startswith("swaps5m") for r in reasons), reasons
+    tally = {}
+    assert feed._to_candidate(_raw(_pair=pair), tally) is None
+    assert "min_volume_5m" in tally and "shape_missing" not in str(tally)
+    # Non-numeric garbage is still a fail-closed shape failure.
+    bad = _pair(volume={"h1": 90_000.0, "m5": "not-a-number"})
+    assert feed._pulse_gate_reasons(
+        bad, {"created_at": now - 3000, "gecko": {}}, now) == ["pair_shape"]
+
+
 # ── refresh + emission end to end (no network) ─────────────────────────────
 
 def test_refresh_stores_pair_and_rug_then_emits(monkeypatch):
@@ -322,6 +382,39 @@ def test_refresh_stores_pair_and_rug_then_emits(monkeypatch):
     rows = feed._pulse_rows()
     assert [r["address"] for r in rows] == [MINT]
     assert rows[0]["_source"] == "pulse"
+
+
+def test_decided_watch_mint_is_not_reemitted():
+    """A settled candidate (tape/screen reject, recorded duplicate) stays in
+    the watch + `_seen` negative cache but must not be re-emitted every tick:
+    the `_seen` dedup swallowed the row (`ready=N parsed=N new=0` forever)."""
+    feed = _feed()
+    feed._pulse_add(PulsePool(mint=MINT, created_at=time.time() - 300,
+                              source="gecko_new_pool"))
+    feed._pulse_watch[MINT]["pair"] = _pair()
+    feed._pulse_watch[MINT]["rug"] = _rug()
+    assert feed._pulse_rows()
+    feed._seen[MINT] = Candidate(mint=MINT, verdict="rejected:tape")
+    assert feed._pulse_rows() == []
+    # Still emitted while waiting in the pending queue (metrics refresh).
+    feed._pending_screen[MINT] = feed._seen[MINT]
+    assert feed._pulse_rows()
+
+
+def test_refresh_skips_settled_watch_entries(monkeypatch):
+    feed = _feed()
+    feed._pulse_add(PulsePool(mint=MINT, created_at=time.time() - 300,
+                              source="gecko_new_pool"))
+    feed._seen[MINT] = Candidate(mint=MINT, verdict="rejected:tape")
+    calls = []
+
+    async def fake_pairs(mints):
+        calls.append(list(mints))
+        return {MINT: [_pair()]}
+
+    monkeypatch.setattr(pumpfun_client, "get_ds_pairs_by_mints", fake_pairs)
+    asyncio.run(feed._pulse_refresh())
+    assert calls == []
 
 
 def test_refresh_keeps_unindexed_pool_watched(monkeypatch):
@@ -447,35 +540,46 @@ def test_backfill_boards_are_all_geckoterminal_paths():
     assert ("trending", "1h", 2) in srcs
     assert ("trending", "5m", 1) in srcs          # fresh-mover board
     assert ("trending", "5m", 3) in srcs          # widened fresh coverage
-    # 2026-12-19 coverage: the h24-volume leaderboard is back — the 2 h age
-    # cap drops mature rows, so only genuinely fresh high-volume movers pass.
+    # 2026-12-20 restore: the old 6h/24h boards carry the high-quality >6 h
+    # gecko cohort from the og / first-100-unseen baseline.
+    assert ("trending", "6h", 1) in srcs
+    assert ("trending", "6h", 2) in srcs
+    assert ("trending", "24h", 1) in srcs
+    assert ("trending", "24h", 2) in srcs
     assert ("top", "h24_volume_usd_desc", 1) in srcs
-    assert len(srcs) >= 8
-    assert not any(arg in ("6h", "24h") for _, arg, _ in srcs)
+    assert ("top", "h24_volume_usd_desc", 2) in srcs
+    assert len(srcs) >= 12
+    assert len(set(srcs)) == len(srcs)
 
 
-def test_defaults_require_fresh_active_tokens():
-    """2026-12-17 tradeability defaults + 2026-12-19 coverage directive."""
+def test_defaults_active_flow_and_legacy_window():
+    """2026-12-20 restore: active-flow floors stay; no lifecycle age cap."""
     cfg = AutofeedConfig()
     assert cfg.min_volume_usd >= 25_000.0
     assert cfg.min_swaps >= 300
-    assert 0 < cfg.pulse_max_token_age_hours <= 2.0
-    assert 0 < cfg.max_migrated_age_minutes <= 120.0
-    assert 0 < cfg.pulse_backfill_max_age_hours <= 2.0
+    assert cfg.max_migrated_age_minutes == 0.0
+    assert cfg.pulse_max_token_age_hours == 168.0
+    assert cfg.pulse_backfill_max_age_hours == 168.0
     assert cfg.max_holders == 0          # disabled: active movers have holders
 
 
-def test_default_config_rejects_old_pool_age():
-    """A 3-hour-old pool is rejected by the default 2 h freshness cap."""
-    feed = AutoFeed(AutofeedConfig())
-    old = _pair(pairCreatedAt=int((time.time() - 3 * 3600) * 1000))
-    tally = {}
-    assert feed._to_candidate(_raw(_pair=old), tally) is None
-    assert "too_old" in tally
-    entry = {"created_at": time.time() - 3 * 3600}
-    reasons = feed._pulse_gate_reasons(old, entry, time.time())
-    assert any(r.startswith("age_old") for r in reasons) or \
-        any(r.startswith("age_cap") for r in reasons)
+def test_default_config_accepts_old_active_pool_but_rejects_absurd_age():
+    """2026-12-20: the 2 h cap is gone; 168 h is the data-sanity cap only."""
+    feed = _feed()
+    now = time.time()
+    old = _pair(pairCreatedAt=int((now - 3 * 3600) * 1000))
+    entry = {"created_at": now - 3 * 3600}
+    reasons = feed._pulse_gate_reasons(old, entry, now)
+    assert not any(r.startswith(("age_old", "age_cap")) for r in reasons)
+    assert feed._pulse_cheap_ok(old, entry, now) is True
+    absurd = _pair(pairCreatedAt=int((now - 200 * 3600) * 1000))
+    entry2 = {"created_at": now - 200 * 3600}
+    reasons2 = feed._pulse_gate_reasons(absurd, entry2, now)
+    assert any(r.startswith("age_cap") for r in reasons2)
+    # an explicit lifecycle cap still binds
+    feed.config.max_migrated_age_minutes = 60.0
+    reasons3 = feed._pulse_gate_reasons(old, entry, now)
+    assert any(r.startswith("age_old") for r in reasons3)
 
 
 def test_absurd_created_at_is_rejected_as_bad_data():
@@ -562,3 +666,75 @@ def test_missing_5m_metrics_fail_closed():
     pair["volume"] = {"h1": 90_000.0}
     assert feed._pulse_cheap_ok(pair, entry, time.time()) is False
 
+
+
+# ── dust-sibling pool gate (2026-12-20, TENEO) ─────────────────────────────
+
+def test_dust_sibling_pool_rejects_pulse_candidate(monkeypatch):
+    """TENEO carried a deep pool plus a dust pool whose 3.6k swaps/h made
+    4,500 'holders' for $0.23/ticket; the sibling must reject the candidate."""
+    feed = _feed()
+    main = _pair()
+    dust = _pair(
+        pairAddress="Dust" + "d" * 40,
+        liquidity={"usd": 10_842.57},
+        volume={"h1": 846.3, "h24": 1_000.0, "m5": 53.62},
+        txns={"h1": {"buys": 2_791, "sells": 882},
+              "m5": {"buys": 155, "sells": 146}},
+    )
+    feed._pulse_add(PulsePool(mint=MINT, pool=main["pairAddress"],
+                              created_at=time.time() - 300,
+                              source="gecko_new_pool"))
+
+    async def fake_pairs(mints):
+        # Dust listed first: the deepest pool must still be chosen.
+        return {MINT: [dust, main]}
+
+    async def fake_rug(mint, **kwargs):
+        return {"totalHolders": 1_200,
+                "creator": "Creator" + "c" * 37,
+                "mintAuthority": None, "freezeAuthority": None}
+
+    monkeypatch.setattr(pumpfun_client, "get_ds_pairs_by_mints", fake_pairs)
+    monkeypatch.setattr(organic_screen, "rugcheck_report", fake_rug)
+    asyncio.run(feed._pulse_refresh())
+    entry = feed._pulse_watch[MINT]
+    assert entry["pair"]["pairAddress"] == main["pairAddress"]
+    assert entry["dust_pool"].startswith("dust_pool ")
+    assert feed._pulse_rows() == []
+
+
+def test_dust_sibling_gate_ignores_normal_sibling_pool():
+    feed = _feed()
+    main = _pair()
+    sibling = _pair(
+        pairAddress="Sib" + "s" * 40,
+        liquidity={"usd": 9_000.0},
+        volume={"h1": 40_000.0, "h24": 90_000.0, "m5": 9_000.0},
+        txns={"h1": {"buys": 400, "sells": 350},
+              "m5": {"buys": 80, "sells": 70}},
+    )
+    assert feed._dust_sibling_reason([main, sibling], main) == ""
+
+
+def test_pick_best_pair_prefers_deepest_pumpswap_pool():
+    main = _pair(pairAddress="Deep" + "d" * 40,
+                 liquidity={"usd": 34_105.0},
+                 volume={"h1": 219_913.0, "h24": 374_921.0,
+                         "m5": 22_683.0})
+    dust = _pair(pairAddress="Dust" + "d" * 40,
+                 liquidity={"usd": 10_842.0},
+                 volume={"h1": 846.0, "h24": 5_000.0, "m5": 53.0})
+    curve = {"dexId": "pumpfun", "pairAddress": "Curve" + "c" * 40,
+             "liquidity": {"usd": None}, "quoteToken": {"address": WSOL}}
+    assert pumpfun_client.pick_best_pair([dust, curve, main]) is main
+    assert pumpfun_client.pick_best_pair([dust]) is dust
+    assert pumpfun_client.pick_best_pair([]) is None
+
+
+def test_pick_best_pair_uses_volume_tiebreak():
+    a = _pair(pairAddress="A" + "a" * 40, liquidity={"usd": 10_000.0},
+              volume={"h1": 10_000.0, "h24": 20_000.0, "m5": 1_000.0})
+    b = _pair(pairAddress="B" + "b" * 40, liquidity={"usd": 10_000.0},
+              volume={"h1": 10_000.0, "h24": 90_000.0, "m5": 1_000.0})
+    assert pumpfun_client.pick_best_pair([a, b]) is b
