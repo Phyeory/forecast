@@ -689,13 +689,13 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min 5m Volume $</label>
-                <input id="af-min-vol-5m" type="number" class="form-input" value="150" step="50" min="0"
-                  title="CURRENT-activity floor (DexScreener 5m volume). 2026-12-13: absolute $150 (was 0=auto ÷12 pace, which rejected tapes trading every ~30s). Burst-then-silence is rejected by the tape probe's gap test." />
+                <input id="af-min-vol-5m" type="number" class="form-input" value="0" step="50" min="0"
+                  title="CURRENT-activity floor (DexScreener 5m volume). 0 = auto: derive from the effective 1h floors as a 5-minute pace (÷12, ~$1.9k). 2026-12-20: the absolute $150 floor let near-dead tapes (flat price, $1.1k/5m) through; the 5m window now enforces the same policy as the 1h floors. Burst-then-silence is still the tape probe's gap test." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min 5m Swaps</label>
-                <input id="af-min-swaps-5m" type="number" class="form-input" value="8" step="1" min="0"
-                  title="CURRENT-activity floor (DexScreener 5m txns). 2026-12-13: absolute 8 (was 0=auto ÷12 pace = 25). Any recent prints pass; continuity is the probe's gap test." />
+                <input id="af-min-swaps-5m" type="number" class="form-input" value="0" step="1" min="0"
+                  title="CURRENT-activity floor (DexScreener 5m txns). 0 = auto: effective 1h swaps floor ÷12 (~22 at 270). 2026-12-20 restored after the absolute 8 admitted flat, sparse tapes." />
               </div>
             </div>
 

@@ -40,8 +40,6 @@ def _feed(**over) -> AutoFeed:
     cfg.min_holders = 150
     cfg.min_volume_usd = 2_500.0
     cfg.min_swaps = 60
-    cfg.min_live_volume_5m_usd = 150.0
-    cfg.min_live_swaps_5m = 8
     cfg.pulse_min_unique_traders_1h = 12
     cfg.cooldown_after_feed_minutes = 0.0
     cfg.dedupe_recent_hours = 0.0
@@ -595,10 +593,11 @@ def test_absurd_created_at_is_rejected_as_bad_data():
 
 
 # ── Current-flow (5 m) gate: dead-after-pump tokens (2026-12-09) ───────────
-# 2026-12-13: the 5m floors are ABSOLUTE motion floors (any recent prints),
-# not a ÷12 pace of the 1h floors — the pace derivation rejected tapes
-# trading every ~30 s.  Burst-then-silence continuity is the tape probe's
-# gap test; the 5m gate only proves the token printed at all recently.
+# 2026-12-20: the 5m floors are again the effective 1h floors as a 5-minute
+# pace (÷12).  The intermediate absolute 150/8 floor (2026-12-13) admitted
+# flat, near-dead tapes once the OG 25k/300 floors returned (DRKT/Achi:
+# $931-1129 and 26-36 swaps in the last 5m, price flat, engine idle).  Burst-
+# then-silence continuity is still the tape probe's gap test.
 
 def test_dead_current_flow_is_rejected_despite_1h_volume():
     """1 h volume is cumulative: a token that pumped 30-40 min ago and has
@@ -615,16 +614,18 @@ def test_dead_current_flow_is_rejected_despite_1h_volume():
 
 
 def test_5m_flow_floor_tracks_effective_1h_floors():
-    """Explicit 5m floors win; 0 = derive from effective 1h floors ÷12."""
+    """Default 0 = derive from effective 1h floors ÷12; explicit >0 wins."""
     feed = _feed(auto_tune_enabled=False)
-    vol5, sw5 = feed.live_flow_floor_5m()
-    assert vol5 == 150.0 and sw5 == 8
-    # 0 keeps the legacy derivation (dashboard can still re-tighten).
-    feed.config.min_live_volume_5m_usd = 0.0
-    feed.config.min_live_swaps_5m = 0
     vol5, sw5 = feed.live_flow_floor_5m()
     assert vol5 == 2_500.0 / 12.0
     assert sw5 == 60 // 12
+    # Explicit dashboard overrides still win.
+    feed.config.min_live_volume_5m_usd = 150.0
+    feed.config.min_live_swaps_5m = 8
+    vol5, sw5 = feed.live_flow_floor_5m()
+    assert vol5 == 150.0 and sw5 == 8
+    feed.config.min_live_volume_5m_usd = 0.0
+    feed.config.min_live_swaps_5m = 0
     # A hot venue scales the 1 h floors up; the derived floor must follow.
     feed.config.auto_tune_enabled = True
     feed._market_conditions = {
@@ -636,9 +637,28 @@ def test_5m_flow_floor_tracks_effective_1h_floors():
     assert sw5 == 90 // 12
 
 
+def test_near_dead_5m_tape_fails_restored_pace_floor():
+    """2026-12-20: 25k/300 1h floors imply ~$2.1k/25 swaps in the current
+    5m.  A once-active token now printing $1.1k/36 swaps (DRKT) must fail;
+    a genuinely active one (>$2.1k, >25 swaps) passes."""
+    feed = _feed(auto_tune_enabled=False, min_volume_usd=25_000.0,
+                 min_swaps=300)
+    entry = {"created_at": time.time() - 600}
+    dead = _pair(volume={"h1": 89_000.0, "m5": 1_129.0},
+                 txns={"h1": {"buys": 1_100, "sells": 927},
+                       "m5": {"buys": 20, "sells": 16}})
+    assert feed._pulse_cheap_ok(dead, entry, time.time()) is False
+    reasons = feed._pulse_gate_reasons(dead, entry, time.time())
+    assert any(r.startswith("vol5m") for r in reasons)
+    active = _pair(volume={"h1": 89_000.0, "m5": 9_000.0},
+                   txns={"h1": {"buys": 1_100, "sells": 927},
+                         "m5": {"buys": 80, "sells": 60}})
+    assert feed._pulse_cheap_ok(active, entry, time.time()) is True
+
+
 def test_slow_continuous_tape_passes_pulse_gates():
-    """2026-12-13 motion policy: ~120 swaps/1h, ~$4k/1h, 10 swaps/$400 in
-    5m — continuous motion with pauses — clears every pulse gate."""
+    """A continuous tape that also keeps pace with the (test) 1h floors —
+    120 swaps/1h, ~$4k/1h, 10 swaps/$400 in 5m — clears every pulse gate."""
     feed = _feed()
     entry = {"created_at": time.time() - 3000}   # 50 min: inside 2 h cap
     pair = _pair(volume={"h1": 4_000.0, "m5": 400.0},

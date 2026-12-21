@@ -421,13 +421,20 @@ class AutofeedConfig:
     # frozen policy; >0 = explicit override.
     # 2026-12-13 (continuous-motion directive): the derived ÷12 pace is the
     # SAME hyperactivity mistake one window down — it rejects a tape trading
-    # every ~30 s.  The defaults are now ABSOLUTE motion floors (any recent
+    # every ~30 s.  The defaults were made ABSOLUTE motion floors (any recent
     # prints at all): the burst-then-silence pattern the 5m gate exists to
     # kill is rejected by the tape probe's gap test, which sees actual
-    # inter-trade times instead of a 5m aggregate.  Set explicitly on the
-    # dashboard to re-tighten.
-    min_live_volume_5m_usd: float = 150.0
-    min_live_swaps_5m:      int = 8
+    # inter-trade times instead of a 5m aggregate.
+    # 2026-12-20 (motion restored): the absolute 150/8 floor had drifted into
+    # a dead-zone once the OG 25k/300 1h floors returned (12-17) — a token
+    # with $25k/1h could print $1k/30 swaps in the last 5 min (DRKT $1,129/36,
+    # Achi $931/26; flat price, engine stayed idle) and still pass.  The
+    # 12-13 "tape every ~30 s" case cannot clear 25k/300/1h anyway, so the
+    # 5m window now again enforces the same policy as a 5-minute pace (÷12:
+    # ~$1.9k/22 swaps) and can never drift from the effective 1h floors.
+    # >0 = explicit dashboard override.
+    min_live_volume_5m_usd: float = 0.0
+    min_live_swaps_5m:      int = 0
     spike_ratio_max:        float = DEFAULT_SPIKE_RATIO_MAX
     order_by:               str = DEFAULT_ORDER_BY               # server-side ranking key
     require_migration_exchange: bool = DEFAULT_REQUIRE_MIGRATION_EXCHANGE
@@ -790,6 +797,21 @@ class AutoFeed:
                 "have pushed these — hard-refresh and re-save, or the feed "
                 "will select low-flow tokens the engine rarely trades.",
                 self.config.min_volume_usd, self.config.min_swaps)
+        # 2026-12-20: same stale-tab failure one window down — the 12-13 form
+        # pushes absolute 150/8 5m floors, admitting near-dead tapes.  Explicit
+        # values below the ÷12 pace of the effective 1h floors are suspect.
+        _eff = self.effective_gates()
+        _v5 = float(self.config.min_live_volume_5m_usd or 0.0)
+        _s5 = int(self.config.min_live_swaps_5m or 0)
+        if ((_v5 > 0 and _v5 < float(_eff["min_volume_usd"]) / 12.0)
+                or (_s5 > 0 and _s5 < int(_eff["min_swaps"]) // 12)):
+            logger.warning(
+                "[AutoFeed] STALE 5m FLOW FLOORS: vol5m>=%.0f swaps5m>=%d "
+                "(effective 1h pace is %.0f/%d). A cached dashboard form "
+                "from the 12-13 build pushes 150/8 — hard-refresh and "
+                "re-save, or the feed will admit near-dead tapes.",
+                _v5, _s5, float(_eff["min_volume_usd"]) / 12.0,
+                int(_eff["min_swaps"]) // 12)
         # Config audit (2026-12-08): the dashboard can hot-push gates, so the
         # effective config at start must be recoverable from the feed DB —
         # "no tokens fed" is usually a stale 75k/750 form, not a code bug.
