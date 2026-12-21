@@ -65,8 +65,13 @@ def _init_cache_key(mint: str, cutoff: float, lookback_seconds: float,
     # (batched transactions, 6000-sig cap) — pre-fix snapshots are fitted on
     # starved 20-70 candle surfaces and must never satisfy a post-fix replay.
     # v3 (2026-12-13): screen-phase watch tails join the calibration union.
+    # v4 (2026-12-21): guards for thin-evidence fits (lambda_0/tau_max omitted)
+    # and damped per-coin blending; v3-live snapshots were fitted by the
+    # withdrawn gap-segmented estimator and must not be replayed.  Replay
+    # still falls back to legacy (v2 / unversioned) keys for pre-v3
+    # recordings so their live snapshots replay byte-exactly (live ≡ BT).
     raw = '|'.join((
-        'v3',
+        'v4',
         str(mint or ''),
         f'{float(cutoff):.0f}',
         repr(float(lookback_seconds)),
@@ -77,6 +82,24 @@ def _init_cache_key(mint: str, cutoff: float, lookback_seconds: float,
         str(int(min_mint_candles)),
     ))
     return hashlib.sha1(raw.encode('utf-8')).hexdigest()
+
+
+def _legacy_init_cache_keys(mint: str, cutoff: float, lookback_seconds: float,
+                            tau_vr: bool, tau_scale: float, popcal_source: str,
+                            mint_enabled: bool, min_mint_candles: int = 20) -> list[str]:
+    """Pre-2026-12-13 snapshot key variants (v2 prefix + unversioned)."""
+    parts = (
+        str(mint or ''),
+        f'{float(cutoff):.0f}',
+        repr(float(lookback_seconds)),
+        '1' if tau_vr else '0',
+        repr(float(tau_scale)),
+        str(popcal_source or ''),
+        '1' if mint_enabled else '0',
+        str(int(min_mint_candles)),
+    )
+    return [hashlib.sha1('|'.join(p + parts).encode('utf-8')).hexdigest()
+            for p in (('v2',), ())]
 
 
 def _strip_default_sde(explicit: dict, DEFAULT_CONFIG: dict) -> None:
@@ -176,6 +199,16 @@ def _finalize_base(base: dict, explicit: dict, audit: dict,
         base.pop('_geometry_sourced', None)
         explicit.setdefault('v2_percoin_geo_enable', 0.0)
 
+    # 2026-12-21: a fresh mint-history fit whose evidence was too thin to
+    # identify lambda_0 (guard omitted it) also gets a gentler online layer.
+    # Full blend=1.0 on thin-evidence recent tapes was measured -0.099 SOL vs
+    # +0.153 at blend=0.25 (recent-120 A/B).  Legacy cached snapshots keep
+    # their stored vector and full blend so old-corpus replays stay intact.
+    if (source == 'mint_history' and 'lambda_0' not in base
+            and 'v2_percoin_cal_blend' not in explicit):
+        explicit['v2_percoin_cal_blend'] = 0.25
+        explicit.setdefault('v2_percoin_cal_evidence_limited', 1.0)
+
     audit['initial_coefficients'] = {k: v for k, v in base.items() if k in _CLIP}
     audit['initial_geometry'] = {k: v for k, v in base.items() if k in GEOMETRY_KEYS}
     audit['geometry_sourced'] = bool(base.get('_geometry_sourced', 0))
@@ -253,6 +286,16 @@ async def initialize_calibration(mint: str, started_at: float, params: dict | No
     base: dict = {}
     if not persist_result:
         cached = load_calibration_init_cache(db_path, cache_key)
+        # 2026-12-21: a pre-v3 recording has only a legacy-keyed snapshot;
+        # fall back so replay stays live ≡ BT identical for old sessions.
+        if cached is None:
+            for legacy_key in _legacy_init_cache_keys(
+                    mint, cutoff, lookback, tau_vr, tau_scale, popcal_source,
+                    mint_on, mint_min):
+                cached = load_calibration_init_cache(db_path, legacy_key)
+                if cached is not None:
+                    audit['cache_key_legacy'] = legacy_key
+                    break
         if cached is not None:
             base = dict(cached.get('overrides') or {})
             audit['source'] = cached.get('source') or 'defaults'

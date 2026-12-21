@@ -505,8 +505,8 @@
               </div>
               <div class="form-group">
                 <label class="form-label">Min Holders</label>
-                <input id="af-min-holders" type="number" class="form-input" value="150" step="50" min="0"
-                  title="Participation floor (2026-12-13): lowered 400 → 150 — a quiet-but-steady tape legitimately has fewer holders; motion continuity is judged by the tape probe." />
+                <input id="af-min-holders" type="number" class="form-input" value="400" step="50" min="0"
+                  title="Participation floor (2026-12-21): restored 400 — the first-100-unseen / OG-era default; the 150 relaxation admitted thin, low-breadth tapes." />
               </div>
               <div class="form-group">
                 <label class="form-label">Max Holders (0=off)</label>
@@ -683,9 +683,9 @@
                   title="Uniform-bag fingerprint (2026-12-20, NCAA): this many near-equal small holdings (0.2-2% each, within 40%) in the top window join the coordination set (union / bundle-holder share). 0 disables." />
               </div>
               <div class="form-group">
-                <label class="form-label">Min Unique Traders 1h (12)</label>
-                <input id="af-min-viewers" type="number" class="form-input" value="12" step="5" min="0"
-                  title="Axiom 'Active Viewers' translation: unique traders in the pool's 1h Gecko snapshot. 2026-12-13: 40 → 12 — steady quiet tapes have few distinct traders/hour; the probe checks actor diversity directly." />
+                <label class="form-label">Min Unique Traders 1h (40)</label>
+                <input id="af-min-viewers" type="number" class="form-input" value="40" step="5" min="0"
+                  title="Axiom 'Active Viewers' translation: unique traders in the pool's 1h Gecko snapshot. 2026-12-21: restored 40 — the first-100-unseen / OG-era default; the 12 relaxation let thin single-actor-ish tapes through." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min 5m Volume $</label>

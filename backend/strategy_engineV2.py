@@ -318,6 +318,11 @@ DEFAULT_CONFIG = {
     "v2_percoin_cal_every":       100,  # legacy count diagnostic; scheduling uses seconds
     "v2_percoin_cal_interval_seconds": 100.0,  # elapsed candle-clock time between attempts
     "v2_percoin_cal_blend":       1.0,  # [0,1]: current cfg → estimated coefficients
+    # 2026-12-21: when a session's tick-0 fit came from a thin watch-tail
+    # surface (lambda_0 omitted by the evidence guard), its rolling online
+    # estimates get the same evidence-limited mapping (no short-span lambda_0,
+    # no unsupported 10 s tau floor).  Legacy snapshot sessions keep 0.0.
+    "v2_percoin_cal_evidence_limited": 0.0,
     "v2_percoin_cal_window":      600,  # completed candles, plus one in-progress row
 
     # ── iter90: per-coin harvest-geometry calibration ──────────────────────
@@ -3028,6 +3033,10 @@ class StrategyEngineV2Adapter:
             self._v2_percoin_min_candles,
             int(engine_kwargs.get("v2_percoin_cal_window",
                                   DEFAULT_CONFIG["v2_percoin_cal_window"])))
+        self._v2_percoin_evidence_limited = float(
+            engine_kwargs.get("v2_percoin_cal_evidence_limited",
+                              DEFAULT_CONFIG["v2_percoin_cal_evidence_limited"])
+        ) > 0.0
         self._percoin_tape: list[dict] = []       # [{t, o, h, l, c, v, bv, sv, pool}]
         self._percoin_last_t: int = -1            # candle timestamp currently being filled
         self._percoin_completed: int = 0          # completed candles in the session so far
@@ -3424,9 +3433,11 @@ class StrategyEngineV2Adapter:
         if self._v2_percoin_enable and n >= max(20, self._v2_percoin_min_candles):
             arrays = [np.array([row[key] for row in rows], dtype=float)
                       for key in ("c", "v", "bv", "sv", "pool")]
-            raw = estimate_from_session_arrays(*arrays, duration_s,
-                                               tau_vr=self._v2_tau_vr_enable,
-                                               tau_scale=self._v2_tau_vr_scale)
+            raw = estimate_from_session_arrays(
+                *arrays, duration_s,
+                tau_vr=self._v2_tau_vr_enable,
+                tau_scale=self._v2_tau_vr_scale,
+                evidence_limited=self._v2_percoin_evidence_limited)
 
         blend = self._v2_percoin_blend
         overrides = {}

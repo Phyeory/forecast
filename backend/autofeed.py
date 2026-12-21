@@ -139,11 +139,11 @@ DEFAULT_MIN_LIQUIDITY_USD         = 5_000.0
 # Soft participation floor from RugCheck's totalHolders.  The old 750 floor
 # was a shape gate from the GMGN era; the migration-board names carry
 # 435-1,990 holders at discovery.  0 disables the gate entirely.
-# 2026-12-13 (user directive: feed anything with CONTINUOUS motion, not only
-# hyperactive tapes): the holder floor only counts mints that EXIST — a
-# token trading a few times a minute legitimately has fewer holders.  The
-# continuity decision now belongs to the tape probe's inter-trade gap test.
-DEFAULT_MIN_HOLDERS               = 150
+# 2026-12-21 restore: 400 (the Dec 8-13 / first-100-unseen feed default).
+# The 12-13 150 relaxation admitted thin, low-breadth tapes; recent-120
+# analysis showed the fed cohort drifted to earlier-peaking, weaker-momentum
+# tokens than the profitable baselines.
+DEFAULT_MIN_HOLDERS               = 400
 # Upper bound on holder count (2026-12-19 feed-selection study): on the
 # 203-recording unseen corpus, traded recordings had median 1,028 holders vs
 # 1,539 for untraded; holders <= 1,500 with buyshare >= 0.45 & age <= 1 h
@@ -577,10 +577,9 @@ class AutofeedConfig:
     pulse_max_token_age_hours: float = 168.0
     # Axiom "Active Viewers ≥ 40" translation: unique traders in the pool's
     # 1 h Gecko snapshot.  0/unknown skips the gate (PumpPortal-only rows).
-    # 2026-12-13: lowered 40 → 12 under the continuous-motion policy — a
-    # quiet-but-steady tape has few distinct traders per hour, and the probe
-    # now checks actor diversity (≥6 wallets in the probe window) directly.
-    pulse_min_unique_traders_1h: int = 12
+    # 2026-12-21 restore: 40 (the first-100-unseen / OG-era setting).  The
+    # 12-13 relaxation to 12 let thin single-actor-ish tapes through.
+    pulse_min_unique_traders_1h: int = 40
     # Direct PumpSwap pools (no pump.fun curve pair, mint not ending "pump")
     # are a scam-heavy class at launch (UBF/BXBL, 2026-12-08).  They must
     # prove a longer organic track record; pump.fun migrations may feed early.
@@ -778,7 +777,7 @@ class AutoFeed:
                 or self.config.min_liquidity_usd > 15_000.0):
             logger.warning(
                 "[AutoFeed] STALE GATES from dashboard: mcap>=%.0f liq>=%.0f "
-                "holders>=%d (backend pulse defaults are 20000/5000/150). "
+                "holders>=%d (backend pulse defaults are 20000/5000/400). "
                 "Hard-refresh the dashboard (app.js?v=150) and re-save the "
                 "autofeed panel, or the feed will look starved.",
                 self.config.min_mcap_usd, self.config.min_liquidity_usd,

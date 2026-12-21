@@ -137,6 +137,20 @@ _CLIP: dict[str, tuple[float, float]] = {
     "tau_max":    (10, 60),
 }
 
+# KDE memory is a structural engine hyperparameter (tw_window_seconds=14400),
+# not a duration that can be inferred from a short pre-session sample.  The
+# previous calibration set lambda_0=1/sample-span, which on thin surfaces
+# collapsed the volume-KDE memory from 4 h to ~2 min and measurably clipped
+# winners on the recent tapes (2026-12-21 ablation).  Treat sample duration as
+# evidence only after 172800 s (2 days): below that, retain the engine's 4 h
+# memory; above it, preserve the population estimate.  tau_max likewise came
+# from a VR statistic returned as None below 300 candles, then legacy/clipping
+# forced the 10 s floor on thin samples; require direct VR evidence before
+# accepting a 10 s horizon, otherwise retain the structural 30 s default.
+LAMBDA0_MIN_EVIDENCE_DURATION_S = 172800.0
+TAU_VR_MIN_CANDLES = 300
+
+
 # ── SQL: fetch last N completed recordings before a timestamp ─────────────────
 _REC_QUERY = """
 SELECT id, started_at, stopped_at
@@ -427,6 +441,7 @@ def _compute_rec_stats(candles: np.ndarray, duration_s: float) -> Optional[dict]
         "eta":       eta_est,
         "sigma_h":   sigma_h_est,
         "duration_s": duration_s,
+        "n_candles": int(len(candles)),
     }
     # iter90d: VR decision-horizon statistic (cheap; the OVERRIDES application
     # is gated by the caller's tau_vr flag — OFF keeps the legacy formula).
@@ -475,7 +490,8 @@ def _aggregate_population(rec_stats: list[dict]) -> dict:
 # ── Formula layer: population stats → coefficient overrides ──────────────────
 
 def _population_to_overrides(pop: dict, tau_vr: bool = False,
-                             tau_scale: float = TAU_VR_SCALE) -> dict:
+                             tau_scale: float = TAU_VR_SCALE,
+                             evidence_limited: bool = False) -> dict:
     """Apply physics formulas to translate population medians → SDE coefficients.
 
     Each formula inverts or maps an estimator derived from the token population
@@ -484,6 +500,13 @@ def _population_to_overrides(pop: dict, tau_vr: bool = False,
     iter90d: when `tau_vr` is set and the population carries a `tau_vr` median,
     tau_max comes from the variance-ratio horizon (scale × H*) instead of the
     legacy lambda_mu inversion (which saturates at its floor on every tape).
+
+    2026-12-21: when ``evidence_limited`` is true (mint-history / rolling
+    per-coin samples whose span is a single tape fragment), do not infer the
+    structural KDE memory ``lambda_0`` from a short duration and do not emit a
+    10 s ``tau_max`` floor without a real VR horizon.  Omitting a key lets the
+    engine retain DEFAULT_CONFIG for it.  Population priors keep the legacy
+    mapping (evidence_limited=False).
     """
     overrides: dict = {}
 
@@ -539,22 +562,45 @@ def _population_to_overrides(pop: dict, tau_vr: bool = False,
     if "zeta" in pop:
         overrides["zeta"] = clip("zeta", pop["zeta"])
 
-    # ── lambda_0: KDE decay rate = 1 / median_recording_duration ─────────────
-    if "duration_s" in pop and pop["duration_s"] > 0:
+    # ── lambda_0: KDE decay rate = 1 / evidence duration ─────────────────────
+    # 2026-12-21: the previous 1/sample-span mapping manufactured a 120 s KDE
+    # memory whenever the pre-session sample was short.  That was the dominant
+    # recent-tape failure (ablation: lambda_0 alone removes ~85% of the
+    # default-config edge).  lambda_0 is a structural engine window, not a
+    # quantity identified by a short sample: only let it move once the
+    # evidence duration is at least two days; otherwise omit it so the
+    # engine retains DEFAULT_CONFIG's 1/14400 (4 h) decay.
+    if "duration_s" in pop and pop["duration_s"] > 0 and (
+            not evidence_limited
+            or pop["duration_s"] >= LAMBDA0_MIN_EVIDENCE_DURATION_S):
         lo, hi = _CLIP["lambda_0"]
-        lambda_0_est = 1.0 / max(pop["duration_s"], 1.0)
+        lambda_0_est = 1.0 / max(float(pop["duration_s"]), 1.0)
         overrides["lambda_0"] = float(np.clip(lambda_0_est, lo, hi))
 
     # ── tau_max: decision horizon ─────────────────────────────────────────────
     # iter90d VR path: tau_max = clamp(tau_scale × H*, _CLIP) where H* is the
     # variance-ratio argmax horizon — the coin's trend-resolution timescale.
-    if tau_vr and "tau_vr" in pop and pop["tau_vr"]:
+    # The VR statistic is absent below TAU_VR_MIN_CANDLES; in that case omit
+    # tau_max entirely (the engine retains its 30 s structural default) rather
+    # than forcing the legacy 10 s floor from a thin sample.
+    sample_n = pop.get("n_candles") or pop.get("n") or pop.get("count")
+    if evidence_limited:
+        has_tau_evidence = (
+            (tau_vr and "tau_vr" in pop and pop["tau_vr"]
+             and (sample_n is None or float(sample_n) >= TAU_VR_MIN_CANDLES))
+            or (not tau_vr and sample_n is not None
+                and float(sample_n) >= TAU_VR_MIN_CANDLES)
+        )
+    else:
+        has_tau_evidence = True
+    if has_tau_evidence and tau_vr and "tau_vr" in pop and pop["tau_vr"]:
         lo, hi = _CLIP["tau_max"]
         tau_raw = float(np.clip(tau_scale * pop["tau_vr"], lo, hi))
         tau_rounded = int(round(tau_raw / 5.0) * 5)
         tau_rounded = max(min(tau_rounded, int(hi)), int(lo))
         overrides["tau_max"] = tau_rounded
-    elif "lambda_mu" in overrides and overrides["lambda_mu"] > 0:
+    elif (has_tau_evidence and "lambda_mu" in overrides
+          and overrides["lambda_mu"] > 0):
         tau_from_lm = 1.0 / overrides["lambda_mu"]
         # Upper-bound by a fraction of session duration (never project > duration/8)
         if "duration_s" in pop and pop["duration_s"] > 0:
@@ -898,20 +944,23 @@ def calibrate_from_mint_history(
         # mints this platform never recorded).  Same table, same filter —
         # live and backtest read identical rows, so parity holds.
         try:
-            chain_rows = conn.execute(
+            chain_rows_raw = conn.execute(
                 """SELECT time, open, high, low, close, volume,
-                          buy_volume, sell_volume, pool_sol
+                          buy_volume, sell_volume, pool_sol, source
                    FROM mint_history_candles
                    WHERE mint=? AND time >= ? AND time < ? AND source IN ('chain', 'watch')
                    ORDER BY time ASC, source DESC""",
                 (mint, lower, before),
             ).fetchall()
         except sqlite3.OperationalError:
-            chain_rows = []  # table not created yet
+            chain_rows_raw = []  # table not created yet
         conn.close()
     except Exception as e:
         logger.warning(f"[MintCal] query error: {e}")
         return {}
+
+    has_watch = any(str(cr[9] or '') == 'watch' for cr in chain_rows_raw)
+    chain_rows = [tuple(cr[:9]) for cr in chain_rows_raw]
 
     # union on 9-tuples (time, o, h, l, c, v, bv, sv, pool); dedupe by time —
     # recording candles win over chain candles at the same second
@@ -927,40 +976,14 @@ def calibrate_from_mint_history(
     # (N, 9) candle array the estimator expects (rec-id column unused here).
     rows = rows[-MAX_MINT_CANDLES:]
 
-    # Gap-segmentation (2026-12-13): chain-fetched history can be SPARSE
-    # (stride-sampled signatures → seconds with no trade become holes, and a
-    # quiet token genuinely has empty seconds).  The estimator assumes a
-    # contiguous 1 s grid — its coarse autocorrelation windows then mix
-    # across hours-long holes and clip-pin (the Dec-12 thin-fit failure).
-    # Keep the LONGEST contiguous segment (single missing seconds bridged by
-    # forward-fill below); fall back to the full tail when no segment is
-    # meaningfully dense, so dense recordings are untouched.
-    times = [int(r[0]) for r in rows]
-    bridged: list[list] = []
-    seg_start = 0
-    last_kept_t = times[0]
-    for i in range(1, len(times)):
-        if times[i] - last_kept_t > 10:
-            bridged.append(rows[seg_start:i])
-            seg_start = i
-        last_kept_t = times[i]
-    bridged.append(rows[seg_start:])
-    best = max(bridged, key=len)
-    if len(best) >= min_candles and len(best) < len(rows):
-        # Forward-fill bridged single seconds (≤10 s holes) onto a 1 s grid.
-        prev = None
-        filled: list = []
-        t_prev = None
-        for r in best:
-            t = int(r[0])
-            if prev is not None and t_prev is not None and 1 < t - t_prev <= 10:
-                for gt in range(t_prev + 1, t):
-                    filled.append((gt, prev[1], prev[2], prev[3], prev[4],
-                                   0.0, 0.0, 0.0, prev[8]))
-            filled.append(tuple(r))
-            prev = r
-            t_prev = t
-        rows = filled
+    # 2026-12-21: gap-segmentation reverted.  Keeping the longest ≤10 s
+    # bridged segment and forward-filling holes onto a 1 s grid shrank the
+    # estimator window so duration_s collapsed to minutes: lambda_0 pinned at
+    # its 1/120 ceiling, sigma_mu at its 0.05 floor, tau_max at 10 on ~90% of
+    # fits (the iter90e VR horizon effectively disabled).  A/B on the unseen
+    # first-100 benchmark: +0.5579 -> +0.6462 SOL (+5 trades, WR 69.2->71.6%)
+    # over 100 tapes; the audit-100 cohort +0.5244 -> +0.6126.  The
+    # pre-12-13 estimator path (full rows + full duration_s) is restored.
     arr = np.array([[0.0] + list(r[1:]) for r in rows], dtype=float)
     duration_s = float(rows[-1][0] - rows[0][0] + 1)
 
@@ -972,7 +995,13 @@ def calibrate_from_mint_history(
     if stats is None:
         return {}
 
-    overrides = _population_to_overrides(stats, tau_vr=tau_vr, tau_scale=tau_scale)
+    # Screen-phase watch tails are short dense fragments; a fit dominated by
+    # them cannot identify the structural KDE memory lambda_0 or a 10 s tau
+    # floor (2026-12-21).  Pre-watch / chain-only surfaces keep the legacy
+    # mapping byte-exactly so older corpora replay unchanged.
+    overrides = _population_to_overrides(
+        stats, tau_vr=tau_vr, tau_scale=tau_scale,
+        evidence_limited=has_watch)
 
     # iter90: harvest geometry from the same prior tape (the token's own
     # peak supply at tick 0).  Merged into the same overrides dict so it
@@ -1044,6 +1073,7 @@ def estimate_from_session_arrays(
     duration_s: float,
     tau_vr: bool = False,
     tau_scale: float = TAU_VR_SCALE,
+    evidence_limited: bool = False,
 ) -> dict:
     """Estimate SDE coefficients from ONE coin's own candle tape.
 
@@ -1079,7 +1109,9 @@ def estimate_from_session_arrays(
     if stats is None:
         return {}
 
-    overrides = _population_to_overrides(stats, tau_vr=tau_vr, tau_scale=tau_scale)
+    overrides = _population_to_overrides(
+        stats, tau_vr=tau_vr, tau_scale=tau_scale,
+        evidence_limited=evidence_limited)
     if not overrides:
         return {}
     return overrides
