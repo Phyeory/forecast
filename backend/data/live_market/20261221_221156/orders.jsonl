@@ -1,0 +1,5 @@
+{"t": 1797891147.5839303, "ts": "2026-12-21T22:12:27Z", "event": "order_status", "symbol": "ADBE", "order_id": "90d0d38f-2563-416c-b37d-0a4e096fd0de", "status": "filled", "filled_qty": 1.0, "avg_price": 196.47, "reason": "state_sync"}
+{"t": 1797891147.7889972, "ts": "2026-12-21T22:12:27Z", "event": "order_status", "symbol": "FCX", "order_id": "e7add923-5aa4-45ee-9e8b-a2fa5d2c2d5b", "status": "filled", "filled_qty": 1.0, "avg_price": 50.86, "reason": "state_sync"}
+{"t": 1797891147.9930875, "ts": "2026-12-21T22:12:27Z", "event": "order_status", "symbol": "IBM", "order_id": "77d18d4a-fcd4-409f-8b7a-d10aaddb28b0", "status": "filled", "filled_qty": 1.0, "avg_price": 266.92, "reason": "state_sync"}
+{"t": 1797891148.1971605, "ts": "2026-12-21T22:12:28Z", "event": "order_status", "symbol": "MSTR", "order_id": "d39ff4f9-9bfc-462e-9a17-16beca8d04ac", "status": "accepted", "filled_qty": 0.0, "avg_price": 59.12, "reason": "state_sync"}
+{"t": 1797891148.5996764, "ts": "2026-12-21T22:12:28Z", "event": "order_status", "symbol": "NVDA", "order_id": "d818cc9f-3980-425f-aeee-1924a158d9cf", "status": "filled", "filled_qty": 1.0, "avg_price": 139.27, "reason": "state_sync"}
