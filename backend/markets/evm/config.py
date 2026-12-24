@@ -60,6 +60,13 @@ class EvmMarketConfig:
     # Some public endpoints 403/limit wide ranges (BSC publicnode ~<=5k).
     max_log_range_blocks: int = 0
     native_symbol: str = "ETH"
+    # Optional condition-fetch overrides (empty = derive from native_symbol /
+    # chain): CoinGecko coin id for the native asset and DeFiLlama chain slug.
+    coingecko_id: str = ""
+    llama_chain: str = ""
+    # Optional regime seeds (e.g. tokens_per_second baseline); no outcome
+    # anchors live here — neutral thresholds remain the AutoFeed config values.
+    regime_reference: dict = field(default_factory=dict, hash=False)
     default_timeframe: str = "1s"
     # Pre-feed tape probe thresholds (mirrors market_quality.py semantics).
     min_probe_swaps: int = 12
@@ -94,6 +101,8 @@ class EvmMarketConfig:
                            tuple(self.quote_symbols or ()))
         object.__setattr__(self, "quote_token_addresses",
                            dict(self.quote_token_addresses or {}))
+        object.__setattr__(self, "regime_reference",
+                           dict(self.regime_reference or {}))
 
     def canonical_quote_symbol(self) -> str:
         """Canonical quote asset used by ``buy_size`` / volume units."""

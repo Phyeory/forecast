@@ -189,6 +189,53 @@ def _vol_ratio(c: dict, ratio_keys, vol_keys, baseline_keys,
     return default
 
 
+def parse_llama_series(rows: list, now: float,
+                       baseline_days: int = 7) -> Optional[dict]:
+    """(ts, volume) daily series → latest projected volume + prior-Nd ratio.
+
+    Shared by the Solana and EVM condition fetchers.  DeFiLlama quirks
+    compensated (measured 2026-09-05): the newest row can be an exact echo of
+    the previous settled day (copy-forward placeholder) — used as-is, never
+    projected; a genuinely fresh partial day is projected to a full day with
+    a ≥6 h elapsed clamp; the baseline is the median of the prior settled
+    days excluding the latest day itself; consecutive echoed values count
+    once.
+    """
+    pts = sorted(((ts, v) for ts, v in rows if v > 0), key=lambda p: p[0])
+    if not pts:
+        return None
+    latest_ts, latest = pts[-1]
+    prev_val = pts[-2][1] if len(pts) >= 2 else None
+    is_echo = prev_val is not None and prev_val == latest
+    if latest_ts > now - 24 * 3600.0 and not is_echo:
+        day_span = 24 * 3600.0
+        elapsed = min(max(now - latest_ts, 0.25 * day_span), day_span)
+        latest = latest * day_span / elapsed
+    if latest <= 0:
+        return None
+    prior: list[float] = []
+    for ts, v in pts:
+        if ts >= latest_ts:
+            continue                  # the latest day never votes on itself
+        if prior and prior[-1] == v:
+            continue                  # echoed day already counted
+        prior.append(v)
+    prior = prior[-max(1, int(baseline_days)):]
+    if not prior:
+        if latest_ts > now - 24 * 3600.0 and not is_echo:
+            return None
+        return {"vol_usd": latest, "baseline_usd": None, "ratio": 1.0}
+    prior_sorted = sorted(prior)
+    n = len(prior_sorted)
+    mid = n // 2
+    median = (prior_sorted[mid] if n % 2
+              else (prior_sorted[mid - 1] + prior_sorted[mid]) / 2.0)
+    if median <= 0:
+        return None
+    return {"vol_usd": latest, "baseline_usd": median,
+            "ratio": latest / median}
+
+
 def compute_regime(conditions: Optional[dict], *,
                    now: Optional[float] = None) -> dict:
     """Normalize raw market conditions into continuous regime scales.
@@ -211,8 +258,12 @@ def compute_regime(conditions: Optional[dict], *,
     # elasticity: the reference cohorts' USD p10 mcap/volume are nearly flat
     # across SOL $57-$105, so linear scaling would over-tighten high-SOL
     # regimes.  sqrt keeps the SOL-flow class comparable without a cliff.
+    # Neutral reference price: Solana uses the fixed reference; EVM adapters
+    # pass a rolling 30-day baseline for their own native asset so the same
+    # math adapts per-chain without hard-coding a single market environment.
+    _ref_usd = _num(c, ("reference_native_usd", "reference_usd")) or REFERENCE_SOL_USD
     sol_price_scale = _clamp(
-        math.sqrt((sol_usd / REFERENCE_SOL_USD)
+        math.sqrt((sol_usd / _ref_usd)
                   if sol_usd and sol_usd > 0 else 1.0),
         0.60, 1.80)
 
@@ -399,6 +450,8 @@ def user_discovery_gates(cf: Any) -> dict:
         "spike_ratio_max": float(cf.spike_ratio_max),
         "max_price_change_1h_pct": float(cf.max_price_change_1h_pct or 0.0),
         "max_price_change_5m_pct": float(cf.max_price_change_5m_pct or 0.0),
+        "min_price_change_1h_pct": getattr(cf, "min_price_change_1h_pct", None),
+        "min_price_change_5m_pct": getattr(cf, "min_price_change_5m_pct", None),
         "min_migrated_age_minutes": float(cf.min_migrated_age_minutes),
         "max_migrated_age_minutes": float(cf.max_migrated_age_minutes),
         "pulse_max_token_age_hours": float(
@@ -418,60 +471,151 @@ def user_discovery_gates(cf: Any) -> dict:
     }
 
 
+DEFAULT_DISCOVERY_GUARDS = {
+    "min_mcap_usd": (10_000.0, 400_000.0),
+    "min_liquidity_usd": (2_500.0, 200_000.0),
+    "min_volume_usd": (5_000.0, 1_000_000.0),
+    "min_swaps": (50.0, 20_000.0),
+    "min_holders": (150.0, 10_000.0),
+    "live_min_volume_usd": (100.0, 100_000.0),
+    "live_min_swaps": (5.0, 5_000.0),
+    "min_live_volume_5m_usd": (50.0, 200_000.0),
+    "min_live_swaps_5m": (1.0, 2_000.0),
+    "max_price_change_1h_pct": (60.0, 1_500.0),
+    "max_price_change_5m_pct": (8.0, 100.0),
+    "spike_ratio_max": (1.5, 8.0),
+    "min_migrated_age_minutes": (0.5, 30.0),
+    "max_migrated_age_minutes": (15.0, 1440.0),
+    "pulse_max_token_age_hours": (24.0, 336.0),
+    "pulse_backfill_max_age_hours": (24.0, 336.0),
+    "pulse_direct_pool_min_age_hours": (1.0, 24.0),
+    "pulse_min_unique_traders_1h": (10.0, 500.0),
+    "pulse_watch_hours": (0.5, 12.0),
+    "pulse_max_watch": (100.0, 1_000.0),
+    "feed_candidate_ttl_seconds": (300.0, 1_800.0),
+    "cooldown_after_feed_minutes": (0.0, 10.0),
+    "max_holders": (1.0, 50_000.0),
+    "max_feeds_per_tick": (1.0, 12.0),
+}
+
+# EVM venues have thinner absolute flow than graduated PumpSwap pools and
+# trade in ETH/BNB rather than SOL; the guard rails are wider on the lower
+# side so cold EVM regimes can ease below the neutral anchor, while hot
+# regimes tighten on the same formulas.  Anchors remain the user's configured
+# gates (market-neutral); nothing here is fitted to one chain or one day.
+EVM_DISCOVERY_GUARDS = {
+    "min_mcap_usd": (2_500.0, 300_000.0),
+    "min_liquidity_usd": (750.0, 200_000.0),
+    "min_volume_usd": (1_500.0, 1_000_000.0),
+    "min_swaps": (10.0, 20_000.0),
+    "min_holders": (10.0, 5_000.0),
+    "live_min_volume_usd": (50.0, 100_000.0),
+    "live_min_swaps": (2.0, 5_000.0),
+    "min_live_volume_5m_usd": (25.0, 200_000.0),
+    "min_live_swaps_5m": (1.0, 2_000.0),
+    "max_price_change_1h_pct": (60.0, 2_000.0),
+    "max_price_change_5m_pct": (20.0, 800.0),
+    "spike_ratio_max": (1.5, 8.0),
+    "min_migrated_age_minutes": (0.5, 30.0),
+    "max_migrated_age_minutes": (15.0, 1_440.0),
+    "pulse_max_token_age_hours": (24.0, 8_760.0),
+    "pulse_backfill_max_age_hours": (24.0, 8_760.0),
+    "pulse_direct_pool_min_age_hours": (1.0, 24.0),
+    "pulse_min_unique_traders_1h": (5.0, 500.0),
+    "pulse_watch_hours": (0.5, 12.0),
+    "pulse_max_watch": (100.0, 2_000.0),
+    "feed_candidate_ttl_seconds": (300.0, 1_800.0),
+    "cooldown_after_feed_minutes": (0.0, 10.0),
+    "max_holders": (1.0, 50_000.0),
+    "max_feeds_per_tick": (1.0, 12.0),
+}
+
+
+def _scale_momentum_floor(val, heat: float):
+    """Scale optional min price-change floors (None / <= -99 = disabled)."""
+    if val is None:
+        return None
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return None
+    if v <= -99.0:
+        return v
+    if v > 0:
+        return _floor(v, heat ** 0.15, guard_lo=0.0, guard_hi=500.0)
+    if v < 0:
+        # Negative values allow a small pullback; hot regimes tighten the
+        # allowed dip toward zero, cold regimes allow a deeper dip.
+        return _clamp(v * (heat ** -0.15), -95.0, 0.0)
+    return 0.0
+
+
 def compute_discovery_gates(conditions: Optional[dict], cf: Any,
-                            *, now: Optional[float] = None) -> dict:
+                            *, now: Optional[float] = None,
+                            guards: Optional[dict] = None) -> dict:
     """Scale every discovery threshold from live market conditions.
 
     Pure: missing/empty conditions return the user's static gates exactly
     (the auto-tune-off / offline fallback contract).  USD-denominated levers
-    follow the square-root SOL-price scale (the reference cohorts' USD p10
+    follow the square-root native-price scale (the reference cohorts' USD p10
     levels are near-flat across SOL $57-$105); count levers follow ``heat``;
-    chase caps tighten in hot regimes.
+    chase caps tighten in hot/frothy regimes.
+
+    ``guards`` selects the absolute clamp ranges for a market profile
+    (``DEFAULT_DISCOVERY_GUARDS`` for Pump.fun/Solana; EVM adapters pass
+    ``EVM_DISCOVERY_GUARDS``).  The scaling exponents are shared so every
+    venue adapts with the same market-regime physics.
     """
     gates = user_discovery_gates(cf)
     if not conditions:
         return gates
+    g = guards or DEFAULT_DISCOVERY_GUARDS
+
+    def _g(name: str, idx: int) -> float:
+        return float(g[name][idx])
+
     r = compute_regime(conditions, now=now)
     heat = float(r["heat"])
     sol_s = float(r["sol_price_scale"])
     launch = float(r["launch_rate_ratio"])
     activity = float(r["activity_scale"])
 
-    # ── USD floors: SOL price translation × market activity ──────────────
+    # ── USD floors: native price translation × market activity ──────────
     gates["min_mcap_usd"] = _floor(
         gates["min_mcap_usd"], sol_s * (heat ** 0.15),
-        guard_lo=10_000.0, guard_hi=400_000.0)
-    if getattr(cf, "auto_tune_mcap_grad_discount", 0.0) and \
-            conditions.get("sol_usd"):
+        guard_lo=_g("min_mcap_usd", 0), guard_hi=_g("min_mcap_usd", 1))
+    if getattr(cf, "auto_tune_mcap_grad_discount", 0.0) and             conditions.get("sol_usd"):
         grad = 410.7 * float(conditions["sol_usd"]) * float(
             cf.auto_tune_mcap_grad_discount)
         gates["min_mcap_usd"] = max(gates["min_mcap_usd"], grad)
-    # The upper cap is a user safety bound: let it rise with SOL price in a
-    # high-SOL regime but never tighten below the user's configured ceiling
-    # just because SOL is cheap (that silently drops established high-volume
-    # movers).
+    # The upper cap is a user safety bound: let it rise with native price in
+    # a high-price regime but never tighten below the user's configured
+    # ceiling just because the native price is cheap.
     gates["max_mcap_usd"] = _cap(
         gates["max_mcap_usd"], sol_s,
         guard_lo=float(gates["max_mcap_usd"])) if cf.max_mcap_usd else 0.0
 
     gates["min_liquidity_usd"] = _floor(
         gates["min_liquidity_usd"], sol_s * (heat ** 0.30),
-        guard_lo=2_500.0, guard_hi=200_000.0)
+        guard_lo=_g("min_liquidity_usd", 0), guard_hi=_g("min_liquidity_usd", 1))
     gates["min_volume_usd"] = _floor(
         gates["min_volume_usd"], sol_s * (heat ** 0.55),
-        guard_lo=5_000.0, guard_hi=1_000_000.0)
+        guard_lo=_g("min_volume_usd", 0), guard_hi=_g("min_volume_usd", 1))
 
     # ── Counts: activity + launch pressure (not USD) ─────────────────────
     gates["min_swaps"] = _int(_floor(
-        gates["min_swaps"], heat ** 0.50, guard_lo=50.0, guard_hi=20_000.0))
+        gates["min_swaps"], heat ** 0.50,
+        guard_lo=_g("min_swaps", 0), guard_hi=_g("min_swaps", 1)))
     gates["min_holders"] = _int(_floor(
         gates["min_holders"], (heat ** 0.35) * (launch ** 0.08),
-        guard_lo=150.0, guard_hi=10_000.0))
+        guard_lo=_g("min_holders", 0), guard_hi=_g("min_holders", 1)))
     gates["live_min_volume_usd"] = _floor(
         gates["live_min_volume_usd"], sol_s * (heat ** 0.60),
-        guard_lo=100.0, guard_hi=100_000.0)
+        guard_lo=_g("live_min_volume_usd", 0),
+        guard_hi=_g("live_min_volume_usd", 1))
     gates["live_min_swaps"] = _int(_floor(
-        gates["live_min_swaps"], heat ** 0.60, guard_lo=5.0, guard_hi=5_000.0))
+        gates["live_min_swaps"], heat ** 0.60,
+        guard_lo=_g("live_min_swaps", 0), guard_hi=_g("live_min_swaps", 1)))
     if gates["min_smart_degen_count"] > 0:
         gates["min_smart_degen_count"] = _int(_floor(
             gates["min_smart_degen_count"], heat ** 0.5,
@@ -483,12 +627,15 @@ def compute_discovery_gates(conditions: Optional[dict], cf: Any,
     if gates["min_live_volume_5m_usd"] > 0:
         gates["min_live_volume_5m_usd"] = _floor(
             gates["min_live_volume_5m_usd"], sol_s * heat,
-            guard_lo=50.0, guard_hi=200_000.0)
+            guard_lo=_g("min_live_volume_5m_usd", 0),
+            guard_hi=_g("min_live_volume_5m_usd", 1))
     else:
         gates["min_live_volume_5m_usd"] = gates["min_volume_usd"] / 12.0
     if gates["min_live_swaps_5m"] > 0:
         gates["min_live_swaps_5m"] = _int(_floor(
-            gates["min_live_swaps_5m"], heat, guard_lo=1.0, guard_hi=2_000.0))
+            gates["min_live_swaps_5m"], heat,
+            guard_lo=_g("min_live_swaps_5m", 0),
+            guard_hi=_g("min_live_swaps_5m", 1)))
     else:
         gates["min_live_swaps_5m"] = max(1, gates["min_swaps"] // 12)
 
@@ -496,69 +643,92 @@ def compute_discovery_gates(conditions: Optional[dict], cf: Any,
     if gates["max_price_change_1h_pct"] > 0:
         gates["max_price_change_1h_pct"] = _cap(
             gates["max_price_change_1h_pct"], heat ** -0.12,
-            guard_lo=60.0, guard_hi=1_500.0)
+            guard_lo=_g("max_price_change_1h_pct", 0),
+            guard_hi=_g("max_price_change_1h_pct", 1))
     if gates["max_price_change_5m_pct"] > 0:
         gates["max_price_change_5m_pct"] = _cap(
             gates["max_price_change_5m_pct"], heat ** -0.12,
-            guard_lo=8.0, guard_hi=100.0)
+            guard_lo=_g("max_price_change_5m_pct", 0),
+            guard_hi=_g("max_price_change_5m_pct", 1))
     if gates["spike_ratio_max"] > 0:
         gates["spike_ratio_max"] = _cap(
             gates["spike_ratio_max"], heat ** -0.08,
-            guard_lo=1.5, guard_hi=8.0)
+            guard_lo=_g("spike_ratio_max", 0), guard_hi=_g("spike_ratio_max", 1))
+    # Optional minimum momentum floors (plugin/EVM markets).
+    gates["min_price_change_1h_pct"] = _scale_momentum_floor(
+        gates.get("min_price_change_1h_pct"), heat)
+    gates["min_price_change_5m_pct"] = _scale_momentum_floor(
+        gates.get("min_price_change_5m_pct"), heat)
 
     # ── Lifecycle / discovery windows ────────────────────────────────────
     if gates["min_migrated_age_minutes"] > 0:
         gates["min_migrated_age_minutes"] = _cap(
             gates["min_migrated_age_minutes"], heat ** -0.15,
-            guard_lo=0.5, guard_hi=30.0)
+            guard_lo=_g("min_migrated_age_minutes", 0),
+            guard_hi=_g("min_migrated_age_minutes", 1))
     if gates["max_migrated_age_minutes"] > 0:
         gates["max_migrated_age_minutes"] = _cap(
             gates["max_migrated_age_minutes"], heat ** -0.15,
-            guard_lo=15.0, guard_hi=1440.0)
+            guard_lo=_g("max_migrated_age_minutes", 0),
+            guard_hi=_g("max_migrated_age_minutes", 1))
     if gates["pulse_max_token_age_hours"] > 0:
         gates["pulse_max_token_age_hours"] = _cap(
             gates["pulse_max_token_age_hours"], heat ** -0.15,
-            guard_lo=24.0, guard_hi=336.0)
+            guard_lo=_g("pulse_max_token_age_hours", 0),
+            guard_hi=_g("pulse_max_token_age_hours", 1))
     if gates["pulse_backfill_max_age_hours"] > 0:
         gates["pulse_backfill_max_age_hours"] = _cap(
             gates["pulse_backfill_max_age_hours"], heat ** -0.15,
-            guard_lo=24.0, guard_hi=336.0)
+            guard_lo=_g("pulse_backfill_max_age_hours", 0),
+            guard_hi=_g("pulse_backfill_max_age_hours", 1))
     if gates["pulse_direct_pool_min_age_hours"] > 0:
         gates["pulse_direct_pool_min_age_hours"] = _cap(
             gates["pulse_direct_pool_min_age_hours"], heat ** 0.20,
-            guard_lo=1.0, guard_hi=24.0)
+            guard_lo=_g("pulse_direct_pool_min_age_hours", 0),
+            guard_hi=_g("pulse_direct_pool_min_age_hours", 1))
     if gates["pulse_min_unique_traders_1h"] > 0:
         gates["pulse_min_unique_traders_1h"] = _int(_floor(
             gates["pulse_min_unique_traders_1h"], heat ** 0.25,
-            guard_lo=10.0, guard_hi=500.0))
+            guard_lo=_g("pulse_min_unique_traders_1h", 0),
+            guard_hi=_g("pulse_min_unique_traders_1h", 1)))
     if gates["pulse_watch_hours"] > 0:
         gates["pulse_watch_hours"] = _cap(
             gates["pulse_watch_hours"], heat ** -0.10,
-            guard_lo=0.5, guard_hi=12.0)
+            guard_lo=_g("pulse_watch_hours", 0),
+            guard_hi=_g("pulse_watch_hours", 1))
     gates["pulse_max_watch"] = _int(_floor(
         gates["pulse_max_watch"], activity ** 0.30,
-        guard_lo=100.0, guard_hi=1_000.0))
+        guard_lo=_g("pulse_max_watch", 0), guard_hi=_g("pulse_max_watch", 1)))
     if gates["feed_candidate_ttl_seconds"] > 0:
         gates["feed_candidate_ttl_seconds"] = _cap(
             gates["feed_candidate_ttl_seconds"], heat ** -0.15,
-            guard_lo=300.0, guard_hi=1_800.0)
+            guard_lo=_g("feed_candidate_ttl_seconds", 0),
+            guard_hi=_g("feed_candidate_ttl_seconds", 1))
     if gates["cooldown_after_feed_minutes"] > 0:
         gates["cooldown_after_feed_minutes"] = _cap(
             gates["cooldown_after_feed_minutes"], heat ** -0.10,
-            guard_lo=0.0, guard_hi=10.0)
+            guard_lo=_g("cooldown_after_feed_minutes", 0),
+            guard_hi=_g("cooldown_after_feed_minutes", 1))
     if gates["max_holders"] > 0:
         gates["max_holders"] = _int(_cap(
             gates["max_holders"], heat ** 0.20,
-            guard_lo=1.0, guard_hi=50_000.0))
+            guard_lo=_g("max_holders", 0), guard_hi=_g("max_holders", 1)))
     # Throughput scales with activity (more live movers in hot regimes);
     # max_concurrent_feed stays a hard WS/resource safety cap (never raised
     # above the user ceiling).
     gates["max_feeds_per_tick"] = _int(_floor(
         gates["max_feeds_per_tick"], activity ** 0.25,
-        guard_lo=1.0, guard_hi=12.0))
+        guard_lo=_g("max_feeds_per_tick", 0),
+        guard_hi=_g("max_feeds_per_tick", 1)))
 
     return gates
 
+
+def compute_evm_discovery_gates(conditions: Optional[dict], cf: Any,
+                                *, now: Optional[float] = None) -> dict:
+    """EVM wrapper: same regime physics, EVM guard rails."""
+    return compute_discovery_gates(conditions, cf, now=now,
+                                   guards=EVM_DISCOVERY_GUARDS)
 
 def reference_screen_config():
     """ScreenConfig anchored to the reference cohorts (neutral regime)."""
@@ -781,3 +951,129 @@ def describe_conditions(conditions: Optional[dict], *,
     if out.get("pumpswap_vol_ratio") is not None:
         out.setdefault("venue_ratio", r["pumpswap_vol_ratio"])
     return out
+
+# ── EVM venue adaptive thresholds ───────────────────────────────────────────
+# EVM DEX probes/screens read their own venue-neutral thresholds from
+# EvmMarketConfig / AutofeedConfig.  These helpers scale every one of them
+# from the same live market-regime inputs (native price/momentum, chain DEX
+# volume ratio, launch rate) using shared exponents and EVM guard rails.
+# Neutral anchors are the caller's configured values (no single-chain fit).
+EVM_PROBE_GUARDS = {
+    "min_probe_swaps": (6.0, 120.0),
+    "min_probe_unique_traders": (4.0, 100.0),
+    "max_probe_top_wallet_share": (0.35, 0.85),
+    "dust_usd": (0.25, 10.0),
+    "max_dust_frac": (0.25, 0.85),
+    "min_median_trade_usd": (1.0, 250.0),
+    "max_probe_staleness_seconds": (60.0, 900.0),
+    "min_lp_burn_pct": (0.20, 0.95),
+}
+EVM_SCREEN_GUARDS = {
+    "max_top10_holder_rate": (0.05, 0.90),
+    "organic_screen_max_dev_hold_pct": (0.03, 0.30),
+    "max_buy_sell_tax_pct": (0.50, 20.0),
+}
+
+
+def compute_evm_market_configs(conditions: Optional[dict], evm_cfg: Any,
+                               adapter_cfg: Any = None, *,
+                               now: Optional[float] = None):
+    """Return ``(effective_evm_cfg, effective_adapter_cfg)`` for an EVM market.
+
+    ``evm_cfg`` is a frozen :class:`EvmMarketConfig`; ``adapter_cfg`` is the
+    AutoFeed config whose screen knobs (min_holders / holder caps / dev cap /
+    tax cap) are consumed by ``screen_evm_token``.  Both are copies with only
+    the admission thresholds replaced.  Empty/stale conditions are handled by
+    the caller (it should return the originals).
+    """
+    import copy
+    if not conditions:
+        return evm_cfg, adapter_cfg
+    r = compute_regime(conditions, now=now)
+    heat = float(r["heat"])
+    pressure = float(r["bundle_pressure"])
+    sol_s = float(r["sol_price_scale"])
+    g = EVM_PROBE_GUARDS
+
+    def _floor_v(name: str, exp: float, integer: bool = False):
+        base = float(getattr(evm_cfg, name, 0.0) or 0.0)
+        if base <= 0:
+            return base
+        lo, hi = g[name]
+        val = _clamp(_floor(base, heat ** exp, guard_lo=lo, guard_hi=hi),
+                     lo, hi)
+        return int(round(val)) if integer else float(val)
+
+    def _cap_v(name: str, exp: float):
+        base = float(getattr(evm_cfg, name, 0.0) or 0.0)
+        if base <= 0:
+            return base
+        lo, hi = g[name]
+        val = _clamp(_cap(base, heat ** exp, guard_lo=lo, guard_hi=hi),
+                     lo, hi)
+        return float(val)
+
+    ev_updates = {
+        "min_probe_swaps": _floor_v("min_probe_swaps", 0.45, True),
+        "min_probe_unique_traders": _floor_v("min_probe_unique_traders", 0.45, True),
+        "max_probe_top_wallet_share": _cap_v("max_probe_top_wallet_share", -0.20),
+        "max_dust_frac": _cap_v("max_dust_frac", -0.12),
+        "min_median_trade_usd": _clamp(
+            float(getattr(evm_cfg, "min_median_trade_usd", 0.0) or 0.0)
+            * (heat ** 0.15), 1.0, 250.0)
+        if float(getattr(evm_cfg, "min_median_trade_usd", 0.0) or 0.0) > 0
+        else float(getattr(evm_cfg, "min_median_trade_usd", 0.0) or 0.0),
+        "dust_usd": _floor_v("dust_usd", 0.10) * _clamp(sol_s ** 0.5, 0.5, 1.6),
+        "max_probe_staleness_seconds": _clamp(
+            _cap(float(getattr(evm_cfg, "max_probe_staleness_seconds", 0.0) or 0.0),
+                 heat ** -0.20,
+                 guard_lo=g["max_probe_staleness_seconds"][0],
+                 guard_hi=g["max_probe_staleness_seconds"][1]),
+            g["max_probe_staleness_seconds"][0],
+            g["max_probe_staleness_seconds"][1])
+        if float(getattr(evm_cfg, "max_probe_staleness_seconds", 0.0) or 0.0) > 0
+        else float(getattr(evm_cfg, "max_probe_staleness_seconds", 0.0) or 0.0),
+        "min_lp_burn_pct": _clamp(
+            float(getattr(evm_cfg, "min_lp_burn_pct", 0.0) or 0.0)
+            * (pressure ** 0.15),
+            g["min_lp_burn_pct"][0], g["min_lp_burn_pct"][1])
+        if float(getattr(evm_cfg, "min_lp_burn_pct", 0.0) or 0.0) > 0
+        else 0.0,
+    }
+    try:
+        eff_evm = replace(evm_cfg, **ev_updates)
+    except Exception:
+        eff_evm = evm_cfg
+
+    eff_adapter = adapter_cfg
+    if adapter_cfg is not None:
+        try:
+            eff_adapter = copy.copy(adapter_cfg)
+            # Discovery-derived holder floors are already regime-scaled.
+            try:
+                gates = compute_evm_discovery_gates(conditions, adapter_cfg,
+                                                    now=now)
+                eff_adapter.min_holders = int(gates["min_holders"])
+                eff_adapter.max_holders = int(gates["max_holders"])
+            except Exception:
+                pass
+            top10 = getattr(adapter_cfg, "max_top10_holder_rate", None)
+            if top10 is not None and float(top10) > 0:
+                lo, hi = EVM_SCREEN_GUARDS["max_top10_holder_rate"]
+                eff_adapter.max_top10_holder_rate = _clamp(
+                    float(top10) / (pressure ** 0.30), lo, hi)
+            dev = getattr(adapter_cfg, "organic_screen_max_dev_hold_pct", None)
+            if dev is not None and float(dev) > 0:
+                lo, hi = EVM_SCREEN_GUARDS["organic_screen_max_dev_hold_pct"]
+                eff_adapter.organic_screen_max_dev_hold_pct = _clamp(
+                    float(dev) / (pressure ** 0.20), lo, hi)
+            tax = getattr(adapter_cfg, "max_buy_sell_tax_pct", None)
+            base_tax = 5.0 if tax is None else float(tax)
+            if base_tax > 0:
+                lo, hi = EVM_SCREEN_GUARDS["max_buy_sell_tax_pct"]
+                eff_adapter.max_buy_sell_tax_pct = _clamp(
+                    base_tax / (pressure ** 0.10), lo, hi)
+        except Exception:
+            eff_adapter = adapter_cfg
+    return eff_evm, eff_adapter
+

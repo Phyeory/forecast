@@ -1,0 +1,202 @@
+"""Live market-condition feed for an EVM DEX market.
+
+The AutoFeed adaptive layer scales every admission threshold from live market
+conditions (same market-regime math as the Pump.fun/Solana pipeline).  For an
+EVM chain the relevant conditions are that chain's own:
+
+  * native asset USD price + 24h/7d/30d momentum (CoinGecko),
+  * total chain DEX volume vs its prior-7-day median (DeFiLlama),
+  * live token-creation rate vs its own rolling baseline (Gecko new_pools /
+    on-chain v4 Initialize watch; supplied by the adapter).
+
+The 30-day median native price is the price-scale reference, so no single
+day's SOL/ETH/BNB level is baked into the thresholds.  A failed condition
+fetch returns ``None`` so AutoFeed keeps the previous snapshot (or falls back
+to the user's static gates when no snapshot exists).
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Optional
+
+import aiohttp
+
+logger = logging.getLogger("markets.evm.regime")
+
+COINGECKO_CHART_URL = "https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart"
+LLAMA_CHAIN_DEX_URL = "https://api.llama.fi/overview/dexs/{chain}"
+
+NATIVE_COINGECKO_IDS = {
+    "ETH": "ethereum",
+    "WETH": "ethereum",
+    "BNB": "binancecoin",
+    "WBNB": "binancecoin",
+    "MATIC": "matic-network",
+    "POL": "polygon-ecosystem-token",
+    "AVAX": "avalanche-2",
+    "ARB": "arbitrum",
+    "OP": "optimism",
+}
+
+
+def _float(v, default: float = 0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _median(vals) -> float:
+    xs = sorted(float(x) for x in (vals or []) if _float(x) > 0)
+    if not xs:
+        return 0.0
+    n = len(xs)
+    mid = n // 2
+    return xs[mid] if n % 2 else (xs[mid - 1] + xs[mid]) / 2.0
+
+
+async def fetch_market_conditions(cfg, *, launch_rate: Optional[float] = None,
+                                  launch_baseline: Optional[float] = None,
+                                  timeout_s: float = 10.0,
+                                  now: Optional[float] = None) -> Optional[dict]:
+    """Fetch native-price/momentum + chain DEX volume conditions for ``cfg``.
+
+    Never raises; returns None when neither price nor volume data is usable.
+    Launch-rate inputs are supplied by the adapter (it owns the Gecko client
+    and on-chain v4 watcher state).
+    """
+    now = float(now if now is not None else time.time())
+    out: dict = {
+        "fetched_at": now,
+        "source": "evm_market_conditions",
+        "market_id": str(getattr(cfg, "market_id", "") or ""),
+        "chain": str(getattr(cfg, "chain", "") or ""),
+        "network": str(getattr(cfg, "network", "") or ""),
+        "native_symbol": str(getattr(cfg, "native_symbol", "") or ""),
+    }
+    have_price = False
+    have_volume = False
+    try:
+        async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=float(timeout_s))) as s:
+            # -- native asset spot + momentum + 30 d reference ------------
+            native_sym = str(getattr(cfg, "native_symbol", "") or "").upper()
+            coin_id = (str(getattr(cfg, "coingecko_id", "") or "").strip()
+                       or NATIVE_COINGECKO_IDS.get(native_sym, ""))
+            if coin_id:
+                try:
+                    async with s.get(
+                            COINGECKO_CHART_URL.format(coin_id=coin_id),
+                            params={"vs_currency": "usd", "days": "31"}) as r:
+                        if r.status == 200:
+                            payload = await r.json(content_type=None)
+                            prices = payload.get("prices") or []
+                            vals = []
+                            for pt in prices:
+                                try:
+                                    ts = float(pt[0]) / 1000.0
+                                    px = float(pt[1])
+                                except (TypeError, ValueError, IndexError):
+                                    continue
+                                if px > 0 and ts > 0:
+                                    vals.append((ts, px))
+                            if vals:
+                                vals.sort(key=lambda x: x[0])
+                                px_now = vals[-1][1]
+                                out["native_usd"] = px_now
+                                out["sol_usd"] = px_now     # shared math key
+                                ref = _median([p for t, p in vals
+                                               if t >= now - 30 * 86400.0]
+                                              or [p for _, p in vals])
+                                if ref > 0:
+                                    out["reference_native_usd"] = ref
+
+                                def _before(secs: float) -> Optional[float]:
+                                    cutoff = now - secs
+                                    prior = [p for t, p in vals if t <= cutoff]
+                                    return prior[-1] if prior else None
+
+                                for label, secs in (("24h", 86_400),
+                                                    ("7d", 7 * 86_400),
+                                                    ("30d", 30 * 86_400)):
+                                    p0 = _before(secs)
+                                    if p0 and p0 > 0:
+                                        chg = (px_now / p0 - 1.0) * 100.0
+                                        out[f"sol_chg_{label}_pct"] = chg
+                                        out[f"native_chg_{label}_pct"] = chg
+                                have_price = True
+                except Exception as e:
+                    logger.debug("[EvmRegime] native price fetch failed: %s", e)
+
+            # -- chain DEX volume vs prior-7-day median (DeFiLlama) --------
+            llama_chain = (str(getattr(cfg, "llama_chain", "") or "").strip()
+                           or str(getattr(cfg, "chain", "") or "").strip())
+            if llama_chain:
+                try:
+                    url = LLAMA_CHAIN_DEX_URL.format(chain=llama_chain)
+                    async with s.get(
+                            url,
+                            params={"excludeTotalDataChart": "false",
+                                    "excludeTotalDataChartBreakdown": "true"}) as r:
+                        if r.status == 200:
+                            data = await r.json(content_type=None)
+                            import market_regime
+                            rows = data.get("totalDataChart") or []
+                            parsed = market_regime.parse_llama_series(rows, now)
+                            if parsed is None and _float(data.get("total24h")) > 0:
+                                vol = _float(data.get("total24h"))
+                                base = _float(data.get("total7d")) / 7.0
+                                ratio = (vol / base) if base > 0 else 1.0
+                                parsed = {"vol_usd": vol,
+                                          "baseline_usd": base or None,
+                                          "ratio": ratio}
+                            if parsed:
+                                vol = _float(parsed.get("vol_usd"))
+                                base = parsed.get("baseline_usd")
+                                ratio = _float(parsed.get("ratio"), 1.0)
+                                if vol > 0:
+                                    have_volume = True
+                                    out.update({
+                                        "chain_dex_vol_24h_usd": vol,
+                                        "chain_dex_vol_baseline_usd": base,
+                                        "chain_vol_ratio": ratio,
+                                        # generic regime slots (shared math)
+                                        "solana_dex_vol_24h_usd": vol,
+                                        "solana_dex_vol_baseline_usd": base,
+                                        "solana_vol_ratio": ratio,
+                                        "pumpfun_vol_24h_usd": vol,
+                                        "pumpfun_vol_baseline_usd": base,
+                                        "pumpfun_vol_ratio": ratio,
+                                        "pumpfun_vol_usd": vol,
+                                        "pumpswap_vol_24h_usd": vol,
+                                        "pumpswap_vol_baseline_usd": base,
+                                        "pumpswap_vol_ratio": ratio,
+                                        "venue_vol_usd": vol,
+                                        "venue_ratio": ratio,
+                                    })
+                except Exception as e:
+                    logger.debug("[EvmRegime] chain volume fetch failed: %s", e)
+    except Exception as e:
+        logger.debug("[EvmRegime] condition fetch error: %s", e)
+
+    try:
+        lr = float(launch_rate) if launch_rate is not None else 0.0
+    except (TypeError, ValueError):
+        lr = 0.0
+    if lr > 0:
+        out["tokens_per_second"] = lr
+        out["tokens_created_per_second"] = lr
+        out["launch_rate_ratio"] = (
+            lr / float(launch_baseline)
+            if launch_baseline and float(launch_baseline) > 0 else 1.0)
+    if launch_baseline and float(launch_baseline) > 0:
+        out["tokens_per_second_baseline"] = float(launch_baseline)
+
+    if not (have_price or have_volume or lr > 0):
+        return None
+    return out
+
+
+__all__ = ["fetch_market_conditions", "NATIVE_COINGECKO_IDS"]

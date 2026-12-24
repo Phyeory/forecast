@@ -704,7 +704,17 @@ async def probe_evm_pool(cfg, pool: MarketPool, adapter_cfg=None,
     pool_addr = str(pool.pool or pool.mint or "")
     if not pool_addr:
         return {"ok": False, "reason": "probe_unavailable", "features": {}}
-    cache_key = f"{cfg.network}:{pool_addr.lower()}"
+    # Include the adaptive thresholds in the pass-cache key: a regime change
+    # that tightens/eases the probe must re-evaluate a cached verdict.
+    cache_key = (
+        f"{cfg.network}:{pool_addr.lower()}:"
+        f"{int(getattr(cfg, 'min_probe_swaps', 0))}:"
+        f"{int(getattr(cfg, 'min_probe_unique_traders', 0))}:"
+        f"{float(getattr(cfg, 'max_probe_top_wallet_share', 0.0)):.3f}:"
+        f"{float(getattr(cfg, 'max_dust_frac', 0.0)):.3f}:"
+        f"{float(getattr(cfg, 'min_median_trade_usd', 0.0)):.2f}:"
+        f"{float(getattr(cfg, 'dust_usd', 0.0)):.3f}:"
+        f"{float(getattr(cfg, 'max_probe_staleness_seconds', 0.0)):.0f}")
     now = time.time()
     cached = _PROBE_CACHE.get(cache_key)
     if cached and now - cached[0] < PROBE_CACHE_TTL_S:

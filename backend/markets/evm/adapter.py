@@ -32,6 +32,7 @@ from .discovery import (
 )
 from .execution import EvmExecutionAdapter, EvmSigner
 from .rpc import EvmRpc
+from .regime import fetch_market_conditions
 from .screen import screen_evm_token
 from .tape import EvmTapeClient, pool_history_candles, pool_history_candles_onchain
 from .v4_watch import (
@@ -139,6 +140,17 @@ class EvmMarketAdapter(MarketAdapter):
         self._rpc_inst: Optional[EvmRpc] = None
         self._discovery_client = None
         self._onchain_watcher: Optional[OnchainV4Watcher] = None
+        # AutoFeed market-regime state (native price/momentum + chain DEX
+        # volume + launch rate) and the rolling launch-rate baseline.
+        self._market_conditions: Optional[dict] = None
+        self._market_conditions_at: float = 0.0
+        _ref = getattr(cfg, "regime_reference", None) or {}
+        try:
+            self._launch_rate_baseline: Optional[float] = (
+                float(_ref.get("tokens_per_second"))
+                if _ref.get("tokens_per_second") else None)
+        except (TypeError, ValueError):
+            self._launch_rate_baseline = None
 
     # ── lazy clients ────────────────────────────────────────────────────
     def _rpc(self) -> EvmRpc:
@@ -294,16 +306,157 @@ class EvmMarketAdapter(MarketAdapter):
             return None
 
     async def probe(self, pool: MarketPool, cfg=None) -> dict:
+        eff_cfg, eff_adapter = self._effective_probe_screen_configs(cfg)
         return await probe_evm_pool(
-            self.config, pool, adapter_cfg=cfg, rpc=self._rpc(),
+            eff_cfg, pool, adapter_cfg=eff_adapter, rpc=self._rpc(),
             gecko_client=getattr(self, "_discovery_client", None))
 
     async def screen(self, pool: MarketPool, cfg=None):
+        eff_cfg, eff_adapter = self._effective_probe_screen_configs(cfg)
         return await screen_evm_token(
-            self.config, pool, adapter_cfg=cfg, rpc=self._rpc())
+            eff_cfg, pool, adapter_cfg=eff_adapter, rpc=self._rpc())
 
-    async def market_conditions(self) -> Optional[dict]:
-        return None
+    # ── adaptive market conditions / regime thresholds ──────────────────
+    def _launch_rate_now(self) -> Optional[float]:
+        """Current launches-per-second for this chain (best effort)."""
+        tps: Optional[float] = None
+        client = getattr(self, "_discovery_client", None)
+        stats = getattr(client, "last_new_pool_stats", None) \
+            if client is not None else None
+        if isinstance(stats, dict):
+            try:
+                v = stats.get("tokens_per_second")
+                if v is None:
+                    v = stats.get("pumpfun_tokens_per_second")
+                if v is not None and float(v) > 0:
+                    tps = float(v)
+            except (TypeError, ValueError):
+                tps = None
+        if tps is None:
+            watcher = getattr(self, "_onchain_watcher", None)
+            pools = getattr(watcher, "pools", None) if watcher is not None else None
+            if pools:
+                now = time.time()
+                recent = 0
+                for e in pools.values():
+                    try:
+                        created = float(e.get("created_at") or 0.0)
+                    except (TypeError, ValueError):
+                        continue
+                    if created > 0 and now - 900.0 <= created <= now + 60.0:
+                        recent += 1
+                if recent > 0:
+                    tps = recent / 900.0
+        return tps
+
+    def _update_launch_baseline(self, tps: Optional[float]) -> Optional[float]:
+        if tps is None or tps <= 0:
+            return self._launch_rate_baseline
+        if self._launch_rate_baseline is None or self._launch_rate_baseline <= 0:
+            self._launch_rate_baseline = float(tps)
+        else:
+            self._launch_rate_baseline = max(
+                0.001, min(1000.0,
+                           self._launch_rate_baseline * 0.98 + float(tps) * 0.02))
+        return self._launch_rate_baseline
+
+    async def market_conditions(self, refresh: bool = False) -> Optional[dict]:
+        """Fetch/cache live conditions for this chain's adaptive regime."""
+        now = time.time()
+        cached = self._market_conditions
+        if (not refresh and cached
+                and now - float(cached.get("fetched_at") or 0.0) < 120.0):
+            return dict(cached)
+        tps = self._launch_rate_now()
+        baseline = self._update_launch_baseline(tps)
+        cond = await fetch_market_conditions(
+            self.config, launch_rate=tps, launch_baseline=baseline, now=now)
+        if not cond:
+            return dict(cached) if cached else None
+        if tps is not None and tps > 0:
+            cond["tokens_per_second"] = float(tps)
+            cond["tokens_created_per_second"] = float(tps)
+            if baseline and baseline > 0:
+                cond["tokens_per_second_baseline"] = float(baseline)
+                cond["launch_rate_ratio"] = float(tps) / float(baseline)
+        self._market_conditions = cond
+        self._market_conditions_at = now
+        return dict(cond)
+
+    def _active_conditions(self) -> Optional[dict]:
+        cond = getattr(self, "_market_conditions", None)
+        if not cond:
+            return None
+        try:
+            age = time.time() - float(cond.get("fetched_at") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        return cond if age <= 6 * 3600.0 else None
+
+    @staticmethod
+    def _resolve_5m(gates: dict) -> dict:
+        out = dict(gates or {})
+        if float(out.get("min_live_volume_5m_usd") or 0.0) <= 0:
+            out["min_live_volume_5m_usd"] = float(out.get("min_volume_usd", 0.0)) / 12.0
+        if int(out.get("min_live_swaps_5m") or 0) <= 0:
+            out["min_live_swaps_5m"] = max(1, int(out.get("min_swaps", 0)) // 12)
+        return out
+
+    def effective_discovery_gates(self, cf=None) -> dict:
+        """Regime-scaled discovery gates for this EVM market.
+
+        When auto-tune is off or no fresh conditions exist, returns the
+        user's static gates (5 m floors resolved exactly like AutoFeed).
+        """
+        import market_regime
+        if cf is None:
+            return {}
+        cond = self._active_conditions()
+        if (not getattr(cf, "auto_tune_enabled", False) or not cond):
+            return self._resolve_5m(market_regime.user_discovery_gates(cf))
+        gates = market_regime.compute_evm_discovery_gates(cond, cf)
+        return self._resolve_5m(gates)
+
+    def _effective_probe_screen_configs(self, adapter_cfg):
+        """(effective EvmMarketConfig, effective AutoFeed config) for probe/screen."""
+        if not adapter_cfg or not getattr(adapter_cfg, "auto_tune_enabled", False):
+            return self.config, adapter_cfg
+        cond = self._active_conditions()
+        if not cond:
+            return self.config, adapter_cfg
+        import market_regime
+        try:
+            return market_regime.compute_evm_market_configs(
+                cond, self.config, adapter_cfg)
+        except Exception as e:
+            logger.debug("[EvmAdapter] regime scaling failed: %s", e)
+            return self.config, adapter_cfg
+
+    def regime_snapshot(self, cf=None) -> dict:
+        """Telemetry payload for the autofeed snapshot (per market)."""
+        cond = self._active_conditions()
+        import market_regime
+        regime = market_regime.compute_regime(cond) if cond else {}
+        eff_evm, eff_adapter = self._effective_probe_screen_configs(cf)
+        probe = {k: getattr(eff_evm, k, None) for k in (
+            "min_probe_swaps", "min_probe_unique_traders",
+            "max_probe_top_wallet_share", "dust_usd", "max_dust_frac",
+            "min_median_trade_usd", "max_probe_staleness_seconds",
+            "min_lp_burn_pct")}
+        screen = {}
+        if eff_adapter is not None:
+            for k in ("min_holders", "max_holders",
+                      "max_top10_holder_rate",
+                      "organic_screen_max_dev_hold_pct",
+                      "max_buy_sell_tax_pct"):
+                screen[k] = getattr(eff_adapter, k, None)
+        return {
+            "conditions": cond,
+            "regime": regime,
+            "effective_gates": self.effective_discovery_gates(cf),
+            "effective_probe": probe,
+            "effective_screen": screen,
+        }
 
     # ── token resolution ────────────────────────────────────────────────
     async def _decimals_for(self, token: str, symbol: str = "") -> int:

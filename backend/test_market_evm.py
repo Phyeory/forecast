@@ -2269,3 +2269,192 @@ def test_evm_adapter_exposes_shared_engine_defaults_with_config_override():
     assert d["v2_tau_override"] == 30.0
     assert d["v2_min_warmup_intakes"] == 40
     assert d["s_0"] == 0.009
+
+
+# ── EVM adaptive market-regime thresholds ──────────────────────────────────
+
+def _regime_cond(kind: str):
+    now = time.time()
+    if kind == "hot":
+        return {
+            "sol_usd": 1600.0, "reference_native_usd": 1000.0,
+            "sol_chg_24h_pct": 20.0,
+            "solana_vol_ratio": 2.0, "pumpfun_vol_ratio": 2.0,
+            "pumpswap_vol_ratio": 2.0, "launch_rate_ratio": 2.0,
+            "tokens_per_second": 2.0, "tokens_per_second_baseline": 1.0,
+            "fetched_at": now,
+        }
+    if kind == "cold":
+        return {
+            "sol_usd": 700.0, "reference_native_usd": 1000.0,
+            "sol_chg_24h_pct": -20.0,
+            "solana_vol_ratio": 0.5, "pumpfun_vol_ratio": 0.5,
+            "pumpswap_vol_ratio": 0.5, "launch_rate_ratio": 0.5,
+            "tokens_per_second": 0.25, "tokens_per_second_baseline": 0.5,
+            "fetched_at": now,
+        }
+    return {
+        "sol_usd": 1000.0, "reference_native_usd": 1000.0,
+        "sol_chg_24h_pct": 0.0,
+        "solana_vol_ratio": 1.0, "pumpfun_vol_ratio": 1.0,
+        "pumpswap_vol_ratio": 1.0, "launch_rate_ratio": 1.0,
+        "tokens_per_second": 0.5, "tokens_per_second_baseline": 0.5,
+        "fetched_at": now,
+    }
+
+
+def test_evm_discovery_gates_adapt_every_threshold_to_conditions():
+    import market_regime
+    from autofeed import AutofeedConfig
+    cf = AutofeedConfig()
+    # neutral cross-market EVM anchors (caller-configured, not chain fitted)
+    cf.min_mcap_usd = 10_000.0
+    cf.max_mcap_usd = 10_000_000.0
+    cf.min_liquidity_usd = 3_000.0
+    cf.min_holders = 25
+    cf.max_holders = 1_000
+    cf.min_volume_usd = 5_000.0
+    cf.min_swaps = 30
+    cf.min_live_volume_5m_usd = 300.0
+    cf.min_live_swaps_5m = 5
+    cf.live_min_volume_usd = 1_000.0
+    cf.live_min_swaps = 75
+    cf.max_price_change_1h_pct = 1_000.0
+    cf.max_price_change_5m_pct = 350.0
+    cf.spike_ratio_max = 3.0
+    cf.min_price_change_1h_pct = 2.0
+    cf.min_price_change_5m_pct = -5.0
+    cf.pulse_max_token_age_hours = 720.0
+    cf.pulse_min_unique_traders_1h = 15
+    cf.pulse_watch_hours = 2.0
+    cf.pulse_max_watch = 300
+    cf.feed_candidate_ttl_seconds = 900.0
+    cf.cooldown_after_feed_minutes = 2.0
+    cf.max_feeds_per_tick = 6
+    cf.auto_tune_enabled = True
+    gh = market_regime.compute_evm_discovery_gates(_regime_cond("hot"), cf)
+    gn = market_regime.compute_evm_discovery_gates(_regime_cond("neutral"), cf)
+    gc = market_regime.compute_evm_discovery_gates(_regime_cond("cold"), cf)
+    assert gn["min_mcap_usd"] == pytest.approx(10_000.0)
+    assert gn["min_swaps"] == 30
+    for k in ("min_mcap_usd", "min_liquidity_usd", "min_volume_usd",
+              "min_holders", "min_swaps", "min_live_volume_5m_usd",
+              "min_live_swaps_5m", "live_min_volume_usd", "live_min_swaps",
+              "pulse_min_unique_traders_1h", "max_holders"):
+        assert gh[k] > gn[k] > gc[k], (k, gh[k], gn[k], gc[k])
+    assert gh["max_price_change_1h_pct"] < gn["max_price_change_1h_pct"] < gc["max_price_change_1h_pct"]
+    assert gh["max_price_change_5m_pct"] < gn["max_price_change_5m_pct"] < gc["max_price_change_5m_pct"]
+    assert gh["spike_ratio_max"] < gn["spike_ratio_max"] < gc["spike_ratio_max"]
+    assert gh["min_price_change_1h_pct"] > gn["min_price_change_1h_pct"] > gc["min_price_change_1h_pct"]
+    assert gh["min_price_change_5m_pct"] > gn["min_price_change_5m_pct"] > gc["min_price_change_5m_pct"]
+    assert gh["pulse_max_token_age_hours"] < gn["pulse_max_token_age_hours"] < gc["pulse_max_token_age_hours"]
+    assert gh["feed_candidate_ttl_seconds"] < gn["feed_candidate_ttl_seconds"] < gc["feed_candidate_ttl_seconds"]
+    assert gh["cooldown_after_feed_minutes"] < gn["cooldown_after_feed_minutes"] < gc["cooldown_after_feed_minutes"]
+    assert gh["max_feeds_per_tick"] > gn["max_feeds_per_tick"] > gc["max_feeds_per_tick"]
+    assert gh["max_mcap_usd"] > gn["max_mcap_usd"]
+
+
+def test_evm_probe_screen_thresholds_adapt_to_conditions():
+    import market_regime
+    from autofeed import AutofeedConfig
+    cfg = make_cfg()
+    cf = AutofeedConfig()
+    cf.min_mcap_usd = 10_000.0
+    cf.min_liquidity_usd = 3_000.0
+    cf.min_holders = 25
+    cf.max_holders = 1_000
+    cf.min_volume_usd = 5_000.0
+    cf.min_swaps = 30
+    cf.max_price_change_1h_pct = 1_000.0
+    cf.max_price_change_5m_pct = 350.0
+    cf.pulse_max_token_age_hours = 720.0
+    cf.max_top10_holder_rate = 0.35
+    cf.organic_screen_max_dev_hold_pct = 0.12
+    cf.auto_tune_enabled = True
+    eh, ah = market_regime.compute_evm_market_configs(_regime_cond("hot"), cfg, cf)
+    en, an = market_regime.compute_evm_market_configs(_regime_cond("neutral"), cfg, cf)
+    ec, ac = market_regime.compute_evm_market_configs(_regime_cond("cold"), cfg, cf)
+    assert en.min_probe_swaps == cfg.min_probe_swaps
+    assert en.min_probe_unique_traders == cfg.min_probe_unique_traders
+    for k in ("min_probe_swaps", "min_probe_unique_traders",
+              "min_median_trade_usd", "dust_usd", "min_lp_burn_pct"):
+        assert getattr(eh, k) > getattr(en, k) > getattr(ec, k), k
+    for k in ("max_probe_top_wallet_share", "max_dust_frac",
+              "max_probe_staleness_seconds"):
+        assert getattr(eh, k) < getattr(en, k) < getattr(ec, k), k
+    assert ah.min_holders > an.min_holders > ac.min_holders
+    assert an.min_holders == 25
+    assert ah.max_holders > an.max_holders > ac.max_holders
+    for k in ("max_top10_holder_rate", "organic_screen_max_dev_hold_pct",
+              "max_buy_sell_tax_pct"):
+        assert getattr(ah, k) < getattr(an, k) < getattr(ac, k), k
+
+
+def test_evm_adapter_effective_thresholds_isolated_per_market():
+    import market_regime
+    cfg = make_cfg()
+    adapter = EvmMarketAdapter(cfg)
+    from autofeed import AutofeedConfig
+    cf = AutofeedConfig()
+    cf.min_mcap_usd = 10_000.0
+    cf.min_liquidity_usd = 3_000.0
+    cf.min_holders = 25
+    cf.min_volume_usd = 5_000.0
+    cf.min_swaps = 30
+    cf.max_price_change_1h_pct = 1_000.0
+    cf.max_price_change_5m_pct = 350.0
+    cf.pulse_max_token_age_hours = 720.0
+    cf.auto_tune_enabled = True
+    # no conditions → exact static user gates
+    static = adapter.effective_discovery_gates(cf)
+    assert static["min_mcap_usd"] == 10_000.0
+    adapter._market_conditions = _regime_cond("hot")
+    gh = adapter.effective_discovery_gates(cf)
+    ph, sh = adapter._effective_probe_screen_configs(cf)
+    assert gh["min_mcap_usd"] > static["min_mcap_usd"]
+    assert ph.min_probe_swaps >= cfg.min_probe_swaps
+    assert sh.min_holders >= 25
+    adapter._market_conditions = _regime_cond("cold")
+    gc = adapter.effective_discovery_gates(cf)
+    pc, sc = adapter._effective_probe_screen_configs(cf)
+    assert gc["min_mcap_usd"] < static["min_mcap_usd"]
+    assert pc.min_probe_swaps <= cfg.min_probe_swaps
+    assert sc.min_holders <= 25
+    # stale conditions fall back to static gates
+    old = dict(_regime_cond("hot"), fetched_at=time.time() - 7 * 3600.0)
+    adapter._market_conditions = old
+    assert adapter.effective_discovery_gates(cf)["min_mcap_usd"] == 10_000.0
+
+
+def test_auto_feed_plugin_uses_per_market_effective_gates(monkeypatch):
+    from autofeed import AutoFeed, AutofeedConfig
+    cfg = AutofeedConfig(enabled_markets=["base"])
+    feed = AutoFeed(cfg)
+    gates = {
+        "min_mcap_usd": 9_000.0, "max_mcap_usd": 10_000_000.0,
+        "min_liquidity_usd": 3_210.0, "min_holders": 11,
+        "max_holders": 0, "min_volume_usd": 5_432.0,
+        "min_swaps": 21, "min_live_volume_5m_usd": 111.0,
+        "min_live_swaps_5m": 3, "max_price_change_1h_pct": 999.0,
+        "max_price_change_5m_pct": 222.0,
+        "min_price_change_1h_pct": None, "min_price_change_5m_pct": None,
+        "pulse_max_token_age_hours": 720.0,
+        "min_migrated_age_minutes": 0.0,
+    }
+    adapter = SimpleNamespace(
+        spec=SimpleNamespace(id="base"),
+        effective_discovery_gates=lambda cf=None: dict(gates),
+    )
+    monkeypatch.setattr(feed, "_plugin_adapter_for", lambda mid: adapter)
+    pool = SimpleNamespace(
+        market="base", market_cap_usd=11_000.0, liquidity_usd=4_000.0,
+        volume_1h=6_000.0, volume_5m=500.0, swaps_1h=25, swaps_5m=5,
+        price_change_1h=10.0, price_change_5m=5.0, created_at=time.time() - 60,
+        extra={"holders": 20},
+    )
+    reasons = feed._plugin_gate_reasons(pool)
+    # ratio/gate checks use the adapter's effective values, not cf defaults
+    assert "mcap_low" not in reasons
+    assert "holders_low" not in reasons
+    pool.market_cap_usd = 8_000.0
+    assert "mcap_low" in feed._plugin_gate_reasons(pool)

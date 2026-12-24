@@ -781,6 +781,12 @@ class AutoFeed:
         self._plugin_last_tick: float = 0.0
         self._plugin_last_error: str = ""
         self._plugin_tally: dict[str, int] = {}
+        # Per-market adaptive regime state (EVM plugin worlds).  Each market
+        # keeps its own conditions/regime snapshot; gates/probe/screen are
+        # evaluated per pool.market, never from one market's environment.
+        self._plugin_conditions: dict[str, dict] = {}
+        self._plugin_conditions_at: dict[str, float] = {}
+        self._plugin_regimes: dict[str, dict] = {}
 
     # -- lifecycle ────────────────────────────────────────────────────────────
     def start(self, forward_fn=None, active_count_fn=None):
@@ -1283,48 +1289,9 @@ class AutoFeed:
 
     @staticmethod
     def _parse_llama_series(rows: list, now: float) -> Optional[dict]:
-        """(ts, volume) daily series → latest projected volume + 7d ratio.
-
-        DeFiLlama quirks compensated (measured 2026-09-05): the newest row can
-        be an exact echo of the previous settled day (copy-forward placeholder)
-        — used as-is, never projected; a genuinely fresh partial day is
-        projected to a full day with a ≥6 h elapsed clamp; the baseline is the
-        median of the prior 7 settled days excluding the latest day itself;
-        consecutive echoed values count once.
-        """
-        pts = sorted(((ts, v) for ts, v in rows if v > 0), key=lambda p: p[0])
-        if not pts:
-            return None
-        latest_ts, latest = pts[-1]
-        prev_val = pts[-2][1] if len(pts) >= 2 else None
-        is_echo = prev_val is not None and prev_val == latest
-        if latest_ts > now - 24 * 3600.0 and not is_echo:
-            day_span = 24 * 3600.0
-            elapsed = min(max(now - latest_ts, 0.25 * day_span), day_span)
-            latest = latest * day_span / elapsed
-        if latest <= 0:
-            return None
-        prior: list[float] = []
-        for ts, v in pts:
-            if ts >= latest_ts:
-                continue                  # the latest day never votes on itself
-            if prior and prior[-1] == v:
-                continue                  # echoed day already counted
-            prior.append(v)
-        prior = prior[-AUTO_TUNE_BASELINE_DAYS:]
-        if not prior:
-            if latest_ts > now - 24 * 3600.0 and not is_echo:
-                return None
-            return {"vol_usd": latest, "baseline_usd": None, "ratio": 1.0}
-        prior_sorted = sorted(prior)
-        n = len(prior_sorted)
-        mid = n // 2
-        median = (prior_sorted[mid] if n % 2
-                  else (prior_sorted[mid - 1] + prior_sorted[mid]) / 2.0)
-        if median <= 0:
-            return None
-        return {"vol_usd": latest, "baseline_usd": median,
-                "ratio": latest / median}
+        """(ts, volume) daily series → latest projected volume + 7d ratio."""
+        return market_regime.parse_llama_series(
+            rows, now, baseline_days=AUTO_TUNE_BASELINE_DAYS)
 
     @staticmethod
     def _parse_llama_breakdown(rows: list, now: float) -> Optional[dict]:
@@ -1390,17 +1357,136 @@ class AutoFeed:
         eff = self.effective_gates()
         return float(eff["min_live_volume_5m_usd"]), int(eff["min_live_swaps_5m"])
 
-    async def refresh_market_conditions(self) -> bool:
-        """Fetch fresh conditions + recompute effective gates/screen/tape."""
+    def _native_market_enabled(self) -> bool:
+        raw = getattr(self.config, "enabled_markets", None)
+        if not raw:
+            return True
+        if isinstance(raw, str):
+            ids = [x.strip().lower() for x in raw.split(",") if x.strip()]
+        else:
+            ids = [str(x).strip().lower() for x in raw if str(x).strip()]
+        if not ids:
+            return True
+        return any(x in ("pumpfun", "all") for x in ids)
+
+    def _plugin_effective_gates(self, market: str) -> dict:
+        """Regime-scaled discovery gates for one plugin market.
+
+        EVM adapters own their chain conditions and guard profile; other
+        adapters fall back to the native effective gates.  Stale/missing
+        conditions fall back to static user gates.
+        """
+        try:
+            adapter = self._plugin_adapter_for(market)
+        except Exception:
+            adapter = None
+        fn = getattr(adapter, "effective_discovery_gates", None) if adapter else None
+        if callable(fn):
+            try:
+                gates = fn(self.config)
+                if gates:
+                    return gates
+            except Exception as e:
+                logger.debug(f"[AutoFeed] {market} effective gates failed: {e}")
+        return self.effective_gates()
+
+    async def _refresh_plugin_conditions(self, adapters=None, *,
+                                         force: bool = False) -> bool:
+        """Refresh per-market conditions for enabled plugin adapters."""
         if not self.config.auto_tune_enabled:
             return False
+        if adapters is None:
+            adapters = self._enabled_plugin_adapters()
+        if not adapters:
+            return False
+        now = time.time()
+        refresh_s = max(30.0, float(
+            getattr(self.config, "auto_tune_refresh_seconds", 300.0) or 300.0))
+        updated = False
+        for adapter in adapters:
+            mid = str(adapter.spec.id)
+            cached = self._plugin_conditions.get(mid)
+            last_at = float(self._plugin_conditions_at.get(mid, 0.0) or 0.0)
+            if not force and cached and (now - last_at) < refresh_s:
+                continue
+            fn = getattr(adapter, "market_conditions", None)
+            if not callable(fn):
+                continue
+            try:
+                if force:
+                    try:
+                        coro = fn(refresh=True)
+                    except TypeError:
+                        coro = fn()
+                else:
+                    try:
+                        coro = fn()
+                    except TypeError:
+                        coro = fn(refresh=False)
+                cond = await asyncio.wait_for(coro, timeout=20.0)
+            except Exception as e:
+                self._plugin_conditions_at[mid] = now
+                logger.debug(f"[AutoFeed] {mid} market_conditions failed: {e}")
+                continue
+            if not cond:
+                self._plugin_conditions_at[mid] = now
+                continue
+            cond = dict(cond)
+            cond.setdefault("market_id", mid)
+            cond.setdefault("fetched_at", time.time())
+            cond = market_regime.describe_conditions(cond)
+            self._plugin_conditions[mid] = cond
+            self._plugin_conditions_at[mid] = time.time()
+            try:
+                adapter._market_conditions = cond
+                adapter._market_conditions_at = time.time()
+            except Exception:
+                pass
+            regime = market_regime.compute_regime(cond)
+            self._plugin_regimes[mid] = regime
+            updated = True
+            try:
+                feed_store.record_market_context(cond)
+            except Exception:
+                pass
+            logger.info(
+                f"[AutoFeed] EVM regime [{mid}/{cond.get('regime', '?')}]: "
+                f"{cond.get('native_symbol', '?')}=${cond.get('native_usd', 0) or 0:.2f} "
+                f"24h={cond.get('sol_chg_24h_pct', 0) or 0:+.1f}% "
+                f"chain_vol×{cond.get('chain_vol_ratio', 1):.2f} "
+                f"launch×{cond.get('launch_rate_ratio', 1):.2f} "
+                f"heat={regime.get('heat', 1):.2f} "
+                f"pressure={regime.get('bundle_pressure', 1):.2f}")
+        return updated
+
+    async def refresh_market_conditions(self) -> bool:
+        """Fetch fresh conditions + recompute effective gates/screen/tape.
+
+        Native Pump.fun uses Solana market conditions; EVM plugin markets
+        refresh their own chain conditions (native price/momentum, chain DEX
+        volume, launch rate) independently.  When only plugin markets are
+        enabled, the Solana fetch is skipped so its environment is never
+        applied to another chain's thresholds.
+        """
+        if not self.config.auto_tune_enabled:
+            return False
+        plugin_ok = False
+        adapters = self._enabled_plugin_adapters()
+        if adapters:
+            try:
+                plugin_ok = await self._refresh_plugin_conditions(
+                    adapters, force=True)
+            except Exception as e:
+                logger.debug(f"[AutoFeed] plugin regime refresh failed: {e}")
+        if not self._native_market_enabled():
+            return plugin_ok
         try:
             cond = await self._fetch_market_conditions()
         except Exception as e:
             logger.warning(f"[AutoFeed] auto-tune conditions fetch failed: {e}")
-            return False
+            return plugin_ok
         if not cond:
-            return False
+            return plugin_ok
         cond = market_regime.describe_conditions(cond)
         self._market_conditions = cond
         self._last_regime = market_regime.compute_regime(cond)
@@ -1440,14 +1526,37 @@ class AutoFeed:
     async def tune_now(self) -> dict:
         """Manual refresh hook for POST /api/autofeed/tune_now."""
         ok = await self.refresh_market_conditions()
+        per_market = {}
+        for adapter in self._enabled_plugin_adapters():
+            mid = str(adapter.spec.id)
+            try:
+                snap = adapter.regime_snapshot(self.config) \
+                    if callable(getattr(adapter, "regime_snapshot", None)) else {}
+            except Exception:
+                snap = {}
+            if not snap:
+                snap = {
+                    "conditions": self._plugin_conditions.get(mid),
+                    "regime": self._plugin_regimes.get(mid, {}),
+                    "effective_gates": self._plugin_effective_gates(mid),
+                }
+            per_market[mid] = snap
+        primary = next(iter(per_market.values()), None)
+        use_native = self._native_market_enabled() or not primary
         return {
             "refreshed": ok,
             "auto_tune_enabled": self.config.auto_tune_enabled,
-            "conditions": self._market_conditions,
-            "regime": self._last_regime,
-            "effective_gates": self.effective_gates(),
-            "effective_screen": self._screen_config().to_dict(),
-            "effective_tape": asdict(self.effective_quality_config()),
+            "conditions": (self._market_conditions if use_native
+                           else primary.get("conditions")),
+            "regime": (self._last_regime if use_native
+                       else primary.get("regime", {})),
+            "effective_gates": (self.effective_gates() if use_native
+                                else primary.get("effective_gates", {})),
+            "effective_screen": (self._screen_config().to_dict() if use_native
+                                 else primary.get("effective_screen", {})),
+            "effective_tape": (asdict(self.effective_quality_config())
+                               if use_native else primary.get("effective_probe", {})),
+            "market_regimes": per_market,
         }
 
     # Fields every GMGN trending row MUST carry for the organic filter to be
@@ -2687,50 +2796,68 @@ class AutoFeed:
         return get_market(market_id)
 
     def _plugin_gate_reasons(self, pool) -> list[str]:
-        """Cheap venue-neutral gates mirroring the native pulse gates."""
+        """Cheap venue-neutral gates mirroring the native pulse gates.
+
+        Every threshold comes from the pool market's currently effective
+        (regime-scaled) gates, so each chain follows its own live conditions.
+        """
         cf = self.config
-        eff = self.effective_gates()
+        eff = self._plugin_effective_gates(getattr(pool, "market", "") or "")
         reasons: list[str] = []
         mcap = float(pool.market_cap_usd or 0.0)
         if mcap <= 0:
             reasons.append("no_mcap")
-        elif mcap < float(eff["min_mcap_usd"]):
+        elif mcap < float(eff.get("min_mcap_usd", cf.min_mcap_usd)):
             reasons.append("mcap_low")
-        if cf.max_mcap_usd and float(cf.max_mcap_usd) > 0 and mcap > float(cf.max_mcap_usd):
+        max_mcap = float(eff.get("max_mcap_usd", cf.max_mcap_usd or 0.0) or 0.0)
+        if max_mcap > 0 and mcap > max_mcap:
             reasons.append("mcap_high")
-        if float(pool.liquidity_usd or 0.0) < float(eff["min_liquidity_usd"]):
+        if float(pool.liquidity_usd or 0.0) < float(
+                eff.get("min_liquidity_usd", cf.min_liquidity_usd)):
             reasons.append("liq_low")
         holders = int((pool.extra or {}).get("holders") or 0)
-        if cf.min_holders and holders and holders < int(cf.min_holders):
+        min_holders = int(eff.get("min_holders", cf.min_holders) or 0)
+        if min_holders and holders and holders < min_holders:
             reasons.append("holders_low")
-        if cf.max_holders and holders and holders > int(cf.max_holders):
+        max_holders = int(eff.get("max_holders", cf.max_holders) or 0)
+        if max_holders and holders and holders > max_holders:
             reasons.append("holders_high")
-        if float(pool.volume_1h or 0.0) < float(eff["min_volume_usd"]):
+        if float(pool.volume_1h or 0.0) < float(
+                eff.get("min_volume_usd", cf.min_volume_usd)):
             reasons.append("vol1h_low")
-        if int(pool.swaps_1h or 0) < int(eff["min_swaps"]):
+        if int(pool.swaps_1h or 0) < int(eff.get("min_swaps", cf.min_swaps)):
             reasons.append("swaps1h_low")
-        v5, s5 = self.live_flow_floor_5m()
+        v5 = float(eff.get("min_live_volume_5m_usd") or 0.0)
+        s5 = int(eff.get("min_live_swaps_5m") or 0)
         if v5 > 0 and float(pool.volume_5m or 0.0) < v5:
             reasons.append("vol5m_low")
         if s5 > 0 and int(pool.swaps_5m or 0) < s5:
             reasons.append("swaps5m_low")
-        if cf.max_price_change_1h_pct is not None and \
-                float(pool.price_change_1h or 0.0) > float(cf.max_price_change_1h_pct):
+        max_1h = eff.get("max_price_change_1h_pct",
+                         cf.max_price_change_1h_pct)
+        if max_1h is not None and float(pool.price_change_1h or 0.0) > float(max_1h):
             reasons.append("chase_1h")
-        if cf.max_price_change_5m_pct is not None and \
-                float(pool.price_change_5m or 0.0) > float(cf.max_price_change_5m_pct):
+        max_5m = eff.get("max_price_change_5m_pct",
+                         cf.max_price_change_5m_pct)
+        if max_5m is not None and float(pool.price_change_5m or 0.0) > float(max_5m):
             reasons.append("chase_5m")
-        if cf.min_price_change_1h_pct is not None and \
-                float(pool.price_change_1h or 0.0) < float(cf.min_price_change_1h_pct):
+        min_1h = eff.get("min_price_change_1h_pct",
+                         cf.min_price_change_1h_pct)
+        if min_1h is not None and float(pool.price_change_1h or 0.0) < float(min_1h):
             reasons.append("momentum_1h_low")
-        if cf.min_price_change_5m_pct is not None and \
-                float(pool.price_change_5m or 0.0) < float(cf.min_price_change_5m_pct):
+        min_5m = eff.get("min_price_change_5m_pct",
+                         cf.min_price_change_5m_pct)
+        if min_5m is not None and float(pool.price_change_5m or 0.0) < float(min_5m):
             reasons.append("momentum_5m_low")
-        max_h = float(getattr(cf, "pulse_max_token_age_hours", 0) or 0.0)
+        max_h = float(eff.get(
+            "pulse_max_token_age_hours",
+            getattr(cf, "pulse_max_token_age_hours", 0)) or 0.0)
         age_s = (time.time() - float(pool.created_at or 0.0)) if pool.created_at else 0.0
         if max_h > 0 and age_s > max_h * 3600.0:
             reasons.append("too_old")
-        min_age_min = float(getattr(cf, "min_migrated_age_minutes", 0) or 0.0)
+        min_age_min = float(eff.get(
+            "min_migrated_age_minutes",
+            getattr(cf, "min_migrated_age_minutes", 0)) or 0.0)
         if min_age_min > 0 and pool.created_at and age_s < min_age_min * 60.0:
             reasons.append("too_young")
         return reasons
@@ -2788,7 +2915,13 @@ class AutoFeed:
             return
         now = time.time()
         self._plugin_last_tick = now
-        ttl = float(self.config.feed_candidate_ttl_seconds or 0.0)
+        # Refresh per-market conditions (throttled by auto_tune_refresh_seconds)
+        # before evaluating any candidate; each adapter keeps its own snapshot.
+        if self.config.auto_tune_enabled:
+            try:
+                await self._refresh_plugin_conditions(adapters)
+            except Exception as e:
+                logger.debug(f"[AutoFeed] plugin regime refresh failed: {e}")
         dedupe_s = max(1.0, float(self.config.dedupe_recent_hours or 0.0) * 3600.0)
         for key, ts in list(self._plugin_seen.items()):
             if now - ts > dedupe_s:
@@ -2799,6 +2932,11 @@ class AutoFeed:
         reject_retry = max(30.0, float(
             getattr(self.config, "plugin_reject_retry_seconds", 900.0) or 900.0))
         for key, (pool, ts) in list(self._plugin_pending.items()):
+            _eff_ttl = self._plugin_effective_gates(
+                getattr(pool, "market", "") or "")
+            ttl = float(_eff_ttl.get(
+                "feed_candidate_ttl_seconds",
+                self.config.feed_candidate_ttl_seconds) or 0.0)
             if ttl > 0 and now - ts > ttl:
                 self._plugin_pending.pop(key, None)
                 self._feed_retry_after[key] = now + reject_retry
@@ -3019,16 +3157,27 @@ class AutoFeed:
                 active = int(await self._active_count_fn())
             except Exception:
                 active = 0
-        fbudget = max(1, min(
-            int(self.config.max_feeds_per_tick),
-            int(self.config.max_concurrent_feed) - active))
-        cooldown_ok = True
-        if self._last_fed_at > 0:
-            cooldown_ok = ((time.time() - self._last_fed_at) / 60.0 >=
-                           float(self.config.cooldown_after_feed_minutes))
+        if active >= int(self.config.max_concurrent_feed):
+            return
+        market_fed_counts: dict[str, int] = {}
         for key, pool, feats in passed:
-            if not cooldown_ok or active >= int(self.config.max_concurrent_feed) or fbudget <= 0:
+            if active >= int(self.config.max_concurrent_feed):
                 break
+            _eff = self._plugin_effective_gates(getattr(pool, "market", "") or "")
+            _market = str(getattr(pool, "market", "") or "")
+            _per_tick = max(1, int(
+                _eff.get("max_feeds_per_tick", self.config.max_feeds_per_tick) or 1))
+            if market_fed_counts.get(_market, 0) >= _per_tick:
+                continue
+            _cool_min = _eff.get("cooldown_after_feed_minutes")
+            if _cool_min is None:
+                _cool_min = self.config.cooldown_after_feed_minutes
+            cooldown_ok = True
+            if self._last_fed_at > 0 and float(_cool_min or 0.0) > 0:
+                cooldown_ok = ((time.time() - self._last_fed_at) / 60.0 >=
+                               float(_cool_min))
+            if not cooldown_ok:
+                continue
             if key in self._fed_mints and (time.time() - self._fed_mints[key]) < dedupe_s:
                 continue
             if self._forward_fn is None:
@@ -3058,7 +3207,7 @@ class AutoFeed:
             self.total_fed += 1
             self._last_fed_at = time.time()
             active += 1
-            fbudget -= 1
+            market_fed_counts[_market] = market_fed_counts.get(_market, 0) + 1
             self._plugin_tally["fed"] = self._plugin_tally.get("fed", 0) + 1
             feed_store.record_event(
                 cand.mint, "autofeed", "fed",
@@ -3072,6 +3221,19 @@ class AutoFeed:
                 f"vol1h=${cand.volume:.0f}")
 
     def plugin_status(self) -> dict:
+        per_market = {}
+        for adapter in self._enabled_plugin_adapters():
+            mid = str(adapter.spec.id)
+            fn = getattr(adapter, "regime_snapshot", None)
+            try:
+                snap = fn(self.config) if callable(fn) else None
+            except Exception:
+                snap = None
+            per_market[mid] = snap or {
+                "conditions": self._plugin_conditions.get(mid),
+                "regime": self._plugin_regimes.get(mid, {}),
+                "effective_gates": self._plugin_effective_gates(mid),
+            }
         return {
             "enabled_markets": list(getattr(self.config, "enabled_markets", []) or []),
             "pending": len(self._plugin_pending),
@@ -3079,6 +3241,7 @@ class AutoFeed:
             "last_tick": self._plugin_last_tick,
             "last_error": self._plugin_last_error,
             "tally": dict(self._plugin_tally),
+            "market_regimes": per_market,
         }
 
     async def _tick(self):
@@ -3658,6 +3821,32 @@ class AutoFeed:
         }
 
     def snapshot(self) -> dict:
+        per_market_adaptive: dict = {}
+        for adapter in self._enabled_plugin_adapters():
+            mid = str(adapter.spec.id)
+            fn = getattr(adapter, "regime_snapshot", None)
+            try:
+                snap = fn(self.config) if callable(fn) else None
+            except Exception:
+                snap = None
+            if not snap:
+                snap = {
+                    "conditions": self._plugin_conditions.get(mid),
+                    "regime": self._plugin_regimes.get(mid, {}),
+                    "effective_gates": self._plugin_effective_gates(mid),
+                    "effective_probe": {},
+                    "effective_screen": {},
+                }
+            if not snap.get("conditions") and self._plugin_conditions.get(mid):
+                snap["conditions"] = self._plugin_conditions.get(mid)
+            if not snap.get("regime") and self._plugin_regimes.get(mid):
+                snap["regime"] = self._plugin_regimes.get(mid)
+            per_market_adaptive[mid] = snap
+        _native_on = self._native_market_enabled()
+        _primary_adapt = (next(iter(per_market_adaptive.values()), {})
+                          if not _native_on else {})
+        _adaptive_gates = (_primary_adapt.get("effective_gates")
+                           if _primary_adapt else None)
         return {
             "enabled":   self.config.enabled,
             "is_running": self.is_running(),
@@ -3740,7 +3929,8 @@ class AutoFeed:
             # Graduation-frontier mcap (the live floor target), for the UI.
             "grad_mcap_usd": (
                 GRAD_MCAP_USD_PER_SOL * float((self._market_conditions or {})["sol_usd"])
-                if (self._market_conditions or {}).get("sol_usd") else None),
+                if (self._native_market_enabled()
+                    and (self._market_conditions or {}).get("sol_usd")) else None),
             # Organic holder forensics (Setuh / Padre-style bundle checks)
             "organic_screen": self._screen.snapshot(),
             "total_rejected_screen": self.total_rejected_screen,
@@ -3753,7 +3943,10 @@ class AutoFeed:
             "tape_quality_max_probes_per_tick": self.config.tape_quality_max_probes_per_tick,
             # Continuity / order-flow probe config — regime-scaled live.
             "tape_motion": self._tape_motion_snapshot(),
-            "effective_tape_config": asdict(self.effective_quality_config()),
+            "effective_tape_config": (
+                asdict(self.effective_quality_config())
+                if _native_on or not _primary_adapt
+                else _primary_adapt.get("effective_probe", {})),
             "migration_discovery_enabled": self.config.migration_discovery_enabled,
             "total_migration_events": self.total_migration_events,
             "last_migration_event_at": self.last_migration_event_at,
@@ -3777,12 +3970,24 @@ class AutoFeed:
             "auto_tune_enabled": self.config.auto_tune_enabled,
             "auto_tune_refresh_seconds": self.config.auto_tune_refresh_seconds,
             "auto_tune_mcap_grad_discount": self.config.auto_tune_mcap_grad_discount,
-            "market_conditions": self._market_conditions,
-            "regime": self._last_regime or (
-                market_regime.compute_regime(self._market_conditions)
-                if self._market_conditions else {}),
-            "effective_gates": self.effective_gates(),
-            "effective_screen": self._screen_config().to_dict(),
+            "market_conditions": (
+                self._market_conditions if _native_on or not _primary_adapt
+                else _primary_adapt.get("conditions")),
+            "regime": (
+                (self._last_regime or (
+                    market_regime.compute_regime(self._market_conditions)
+                    if self._market_conditions else {}))
+                if _native_on or not _primary_adapt
+                else _primary_adapt.get("regime", {})),
+            "effective_gates": (
+                self.effective_gates() if _native_on or not _primary_adapt
+                else (_adaptive_gates or self.effective_gates())),
+            "effective_screen": (
+                self._screen_config().to_dict()
+                if _native_on or not _primary_adapt
+                else _primary_adapt.get("effective_screen", {})),
+            "market_regimes": per_market_adaptive,
+            "plugin_conditions": dict(self._plugin_conditions),
             "launch_rate_current": self._current_launch_rate(),
             "launch_rate_baseline": self._launch_rate_baseline,
             "launch_rate_samples": len(self._launch_samples),
