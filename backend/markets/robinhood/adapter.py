@@ -308,9 +308,11 @@ class RobinhoodMarketAdapter(EvmMarketAdapter):
         if low_ts > 0 and low_ts <= created:
             # Pool/launch is within the bounded Transfer-log window: start
             # the exact reconstruction at the window start so the initial
-            # mint (and creator balance) is included.
+            # mint (and creator balance) is included.  Use the same adaptive
+            # probe/screen configs as the shared path (regime-scaled).
+            eff_cfg, eff_adapter = self._effective_probe_screen_configs(cfg)
             return await screen_evm_token(
-                self.config, pool, adapter_cfg=cfg, rpc=rpc,
+                eff_cfg, pool, adapter_cfg=eff_adapter, rpc=rpc,
                 token_info={"creation_block": int(low)})
         # Established pool: shared path (GoPlus 4663, exact on-chain logs for
         # younger pools, fail-closed if neither source is available).
