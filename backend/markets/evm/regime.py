@@ -17,6 +17,7 @@ to the user's static gates when no snapshot exists).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Optional
@@ -57,6 +58,27 @@ def _median(vals) -> float:
     return xs[mid] if n % 2 else (xs[mid - 1] + xs[mid]) / 2.0
 
 
+async def _get_json(session: aiohttp.ClientSession, url: str,
+                    params: dict, *, label: str, retry_delay: float) -> Optional[dict]:
+    """GET JSON with one backoff retry on rate limits / transient failures."""
+    transient = {429, 500, 502, 503, 504}
+    last = ""
+    for attempt in range(2):
+        if attempt:
+            await asyncio.sleep(retry_delay)
+        try:
+            async with session.get(url, params=params) as r:
+                if r.status == 200:
+                    return await r.json(content_type=None)
+                last = f"HTTP {r.status}"
+                if r.status not in transient:
+                    break
+        except Exception as e:
+            last = str(e)
+    logger.debug("[EvmRegime] %s fetch failed: %s", label, last)
+    return None
+
+
 async def fetch_market_conditions(cfg, *, launch_rate: Optional[float] = None,
                                   launch_baseline: Optional[float] = None,
                                   timeout_s: float = 10.0,
@@ -86,98 +108,98 @@ async def fetch_market_conditions(cfg, *, launch_rate: Optional[float] = None,
             coin_id = (str(getattr(cfg, "coingecko_id", "") or "").strip()
                        or NATIVE_COINGECKO_IDS.get(native_sym, ""))
             if coin_id:
-                try:
-                    async with s.get(
-                            COINGECKO_CHART_URL.format(coin_id=coin_id),
-                            params={"vs_currency": "usd", "days": "31"}) as r:
-                        if r.status == 200:
-                            payload = await r.json(content_type=None)
-                            prices = payload.get("prices") or []
-                            vals = []
-                            for pt in prices:
-                                try:
-                                    ts = float(pt[0]) / 1000.0
-                                    px = float(pt[1])
-                                except (TypeError, ValueError, IndexError):
-                                    continue
-                                if px > 0 and ts > 0:
-                                    vals.append((ts, px))
-                            if vals:
-                                vals.sort(key=lambda x: x[0])
-                                px_now = vals[-1][1]
-                                out["native_usd"] = px_now
-                                out["sol_usd"] = px_now     # shared math key
-                                ref = _median([p for t, p in vals
-                                               if t >= now - 30 * 86400.0]
-                                              or [p for _, p in vals])
-                                if ref > 0:
-                                    out["reference_native_usd"] = ref
+                # Desynchronise retry backoff per market so simultaneous
+                # server starts do not collide on CoinGecko's public quota.
+                jitter = 0.75 + (sum(ord(ch) for ch in str(
+                    getattr(cfg, "market_id", ""))) % 5) * 0.12
+                payload = await _get_json(
+                    s, COINGECKO_CHART_URL.format(coin_id=coin_id),
+                    {"vs_currency": "usd", "days": "31"},
+                    label="native price", retry_delay=jitter)
+                if payload:
+                    prices = payload.get("prices") or []
+                    vals = []
+                    for pt in prices:
+                        try:
+                            ts = float(pt[0]) / 1000.0
+                            px = float(pt[1])
+                        except (TypeError, ValueError, IndexError):
+                            continue
+                        if px > 0 and ts > 0:
+                            vals.append((ts, px))
+                    if vals:
+                        vals.sort(key=lambda x: x[0])
+                        px_now = vals[-1][1]
+                        out["native_usd"] = px_now
+                        out["sol_usd"] = px_now     # shared math key
+                        ref = _median([p for t, p in vals
+                                       if t >= now - 30 * 86400.0]
+                                      or [p for _, p in vals])
+                        if ref > 0:
+                            out["reference_native_usd"] = ref
 
-                                def _before(secs: float) -> Optional[float]:
-                                    cutoff = now - secs
-                                    prior = [p for t, p in vals if t <= cutoff]
-                                    return prior[-1] if prior else None
+                        def _before(secs: float) -> Optional[float]:
+                            cutoff = now - secs
+                            prior = [p for t, p in vals if t <= cutoff]
+                            return prior[-1] if prior else None
 
-                                for label, secs in (("24h", 86_400),
-                                                    ("7d", 7 * 86_400),
-                                                    ("30d", 30 * 86_400)):
-                                    p0 = _before(secs)
-                                    if p0 and p0 > 0:
-                                        chg = (px_now / p0 - 1.0) * 100.0
-                                        out[f"sol_chg_{label}_pct"] = chg
-                                        out[f"native_chg_{label}_pct"] = chg
-                                have_price = True
-                except Exception as e:
-                    logger.debug("[EvmRegime] native price fetch failed: %s", e)
+                        for label, secs in (("24h", 86_400),
+                                            ("7d", 7 * 86_400),
+                                            ("30d", 30 * 86_400)):
+                            p0 = _before(secs)
+                            if p0 and p0 > 0:
+                                chg = (px_now / p0 - 1.0) * 100.0
+                                out[f"sol_chg_{label}_pct"] = chg
+                                out[f"native_chg_{label}_pct"] = chg
+                        have_price = True
 
             # -- chain DEX volume vs prior-7-day median (DeFiLlama) --------
             llama_chain = (str(getattr(cfg, "llama_chain", "") or "").strip()
                            or str(getattr(cfg, "chain", "") or "").strip())
             if llama_chain:
-                try:
-                    url = LLAMA_CHAIN_DEX_URL.format(chain=llama_chain)
-                    async with s.get(
-                            url,
-                            params={"excludeTotalDataChart": "false",
-                                    "excludeTotalDataChartBreakdown": "true"}) as r:
-                        if r.status == 200:
-                            data = await r.json(content_type=None)
-                            import market_regime
-                            rows = data.get("totalDataChart") or []
-                            parsed = market_regime.parse_llama_series(rows, now)
-                            if parsed is None and _float(data.get("total24h")) > 0:
-                                vol = _float(data.get("total24h"))
-                                base = _float(data.get("total7d")) / 7.0
-                                ratio = (vol / base) if base > 0 else 1.0
-                                parsed = {"vol_usd": vol,
-                                          "baseline_usd": base or None,
-                                          "ratio": ratio}
-                            if parsed:
-                                vol = _float(parsed.get("vol_usd"))
-                                base = parsed.get("baseline_usd")
-                                ratio = _float(parsed.get("ratio"), 1.0)
-                                if vol > 0:
-                                    have_volume = True
-                                    out.update({
-                                        "chain_dex_vol_24h_usd": vol,
-                                        "chain_dex_vol_baseline_usd": base,
-                                        "chain_vol_ratio": ratio,
-                                        # generic regime slots (shared math)
-                                        "solana_dex_vol_24h_usd": vol,
-                                        "solana_dex_vol_baseline_usd": base,
-                                        "solana_vol_ratio": ratio,
-                                        "pumpfun_vol_24h_usd": vol,
-                                        "pumpfun_vol_baseline_usd": base,
-                                        "pumpfun_vol_ratio": ratio,
-                                        "pumpfun_vol_usd": vol,
-                                        "pumpswap_vol_24h_usd": vol,
-                                        "pumpswap_vol_baseline_usd": base,
-                                        "pumpswap_vol_ratio": ratio,
-                                        "venue_vol_usd": vol,
-                                        "venue_ratio": ratio,
-                                    })
-                except Exception as e:
-                    logger.debug("[EvmRegime] chain volume fetch failed: %s", e)
+                url = LLAMA_CHAIN_DEX_URL.format(chain=llama_chain)
+                retry_delay = 0.75 + (sum(ord(ch) for ch in str(
+                    getattr(cfg, "market_id", ""))) % 5) * 0.12
+                data = await _get_json(
+                    s, url,
+                    {"excludeTotalDataChart": "false",
+                     "excludeTotalDataChartBreakdown": "true"},
+                    label="chain volume", retry_delay=retry_delay)
+                if data:
+                    import market_regime
+                    rows = data.get("totalDataChart") or []
+                    parsed = market_regime.parse_llama_series(rows, now)
+                    if parsed is None and _float(data.get("total24h")) > 0:
+                        vol = _float(data.get("total24h"))
+                        base = _float(data.get("total7d")) / 7.0
+                        ratio = (vol / base) if base > 0 else 1.0
+                        parsed = {"vol_usd": vol,
+                                  "baseline_usd": base or None,
+                                  "ratio": ratio}
+                    if parsed:
+                        vol = _float(parsed.get("vol_usd"))
+                        base = parsed.get("baseline_usd")
+                        ratio = _float(parsed.get("ratio"), 1.0)
+                        if vol > 0:
+                            have_volume = True
+                            out.update({
+                                "chain_dex_vol_24h_usd": vol,
+                                "chain_dex_vol_baseline_usd": base,
+                                "chain_vol_ratio": ratio,
+                                # generic regime slots (shared math)
+                                "solana_dex_vol_24h_usd": vol,
+                                "solana_dex_vol_baseline_usd": base,
+                                "solana_vol_ratio": ratio,
+                                "pumpfun_vol_24h_usd": vol,
+                                "pumpfun_vol_baseline_usd": base,
+                                "pumpfun_vol_ratio": ratio,
+                                "pumpfun_vol_usd": vol,
+                                "pumpswap_vol_24h_usd": vol,
+                                "pumpswap_vol_baseline_usd": base,
+                                "pumpswap_vol_ratio": ratio,
+                                "venue_vol_usd": vol,
+                                "venue_ratio": ratio,
+                            })
     except Exception as e:
         logger.debug("[EvmRegime] condition fetch error: %s", e)
 

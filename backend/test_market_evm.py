@@ -2526,3 +2526,65 @@ def test_auto_feed_refreshes_each_evm_market_from_its_own_conditions(monkeypatch
     assert "mcap_low" not in feed._plugin_gate_reasons(pool)
     pool.market = "base"
     assert "mcap_low" in feed._plugin_gate_reasons(pool)
+
+
+def test_evm_adapter_partial_condition_refresh_preserves_prior_fields(monkeypatch):
+    cfg = make_cfg()
+    adapter = EvmMarketAdapter(cfg)
+    full = {
+        "fetched_at": time.time(), "source": "evm_market_conditions",
+        "market_id": "base", "native_usd": 1500.0, "sol_usd": 1500.0,
+        "reference_native_usd": 1200.0, "sol_chg_24h_pct": 4.0,
+        "chain_dex_vol_24h_usd": 9e8, "chain_vol_ratio": 1.3,
+        "solana_dex_vol_24h_usd": 9e8, "solana_vol_ratio": 1.3,
+        "pumpfun_vol_24h_usd": 9e8, "pumpfun_vol_ratio": 1.3,
+        "pumpswap_vol_24h_usd": 9e8, "pumpswap_vol_ratio": 1.3,
+        "venue_vol_usd": 9e8, "venue_ratio": 1.3,
+    }
+    partial_vol = dict(full, fetched_at=time.time(),
+                       chain_dex_vol_24h_usd=1.1e9,
+                       solana_dex_vol_24h_usd=1.1e9,
+                       pumpfun_vol_24h_usd=1.1e9,
+                       pumpswap_vol_24h_usd=1.1e9,
+                       venue_vol_usd=1.1e9)
+    for k in ("native_usd", "sol_usd", "reference_native_usd",
+              "sol_chg_24h_pct"):
+        partial_vol.pop(k, None)
+    calls = {"n": 0}
+
+    async def fake_fetch(cfg_, **kw):
+        calls["n"] += 1
+        return dict(full if calls["n"] == 1 else partial_vol)
+
+    monkeypatch.setattr("markets.evm.adapter.fetch_market_conditions",
+                        fake_fetch)
+    monkeypatch.setattr(adapter, "_launch_rate_now", lambda: None)
+    first = run(adapter.market_conditions())
+    assert first["native_usd"] == 1500.0
+    second = run(adapter.market_conditions(refresh=True))
+    assert second["native_usd"] == 1500.0
+    assert second["reference_native_usd"] == 1200.0
+    assert second["sol_chg_24h_pct"] == 4.0
+    assert second["chain_dex_vol_24h_usd"] == 1.1e9
+    assert adapter._market_conditions["native_usd"] == 1500.0
+
+    only_price = {
+        "fetched_at": time.time(), "market_id": "base",
+        "native_usd": 1600.0, "sol_usd": 1600.0,
+        "reference_native_usd": 1200.0, "sol_chg_24h_pct": 5.0,
+    }
+    calls["n"] = 0
+
+    async def fake_fetch2(cfg_, **kw):
+        calls["n"] += 1
+        return dict(full if calls["n"] == 1 else only_price)
+
+    monkeypatch.setattr("markets.evm.adapter.fetch_market_conditions",
+                        fake_fetch2)
+    adapter._market_conditions = None
+    run(adapter.market_conditions())
+    third = run(adapter.market_conditions(refresh=True))
+    assert third["native_usd"] == 1600.0
+    assert third["chain_dex_vol_24h_usd"] == 9e8
+    assert third["solana_dex_vol_24h_usd"] == 9e8
+    assert third["chain_vol_ratio"] == 1.3

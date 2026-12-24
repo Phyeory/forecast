@@ -373,6 +373,29 @@ class EvmMarketAdapter(MarketAdapter):
             self.config, launch_rate=tps, launch_baseline=baseline, now=now)
         if not cond:
             return dict(cached) if cached else None
+        cond = dict(cond)
+        # A partial refresh (e.g. CoinGecko 429 while DeFiLlama succeeded) must
+        # not erase a recent complete snapshot: keep prior raw fields the
+        # failed source did not return, exactly like the native AutoFeed
+        # condition fetch.  Derived regime keys are skipped (recomputed).
+        prev = cached or {}
+        if prev:
+            try:
+                prev_age = now - float(prev.get("fetched_at") or 0.0)
+            except (TypeError, ValueError):
+                prev_age = 1e12
+            if prev_age <= 6 * 3600.0:
+                derived = {
+                    "heat", "activity_scale", "bundle_pressure", "regime",
+                    "solana_vol_ratio", "pumpfun_vol_ratio",
+                    "pumpswap_vol_ratio", "launch_rate_ratio",
+                    "sol_price_scale", "momentum_adj",
+                }
+                for k, v in prev.items():
+                    if k == "fetched_at" or k in derived or v is None:
+                        continue
+                    if cond.get(k) is None:
+                        cond[k] = v
         if tps is not None and tps > 0:
             cond["tokens_per_second"] = float(tps)
             cond["tokens_created_per_second"] = float(tps)

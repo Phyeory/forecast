@@ -1425,11 +1425,15 @@ class AutoFeed:
                         coro = fn(refresh=False)
                 cond = await asyncio.wait_for(coro, timeout=20.0)
             except Exception as e:
-                self._plugin_conditions_at[mid] = now
+                # Retry a failed market after 60 s instead of the full
+                # refresh interval (the adapter keeps any prior snapshot).
+                self._plugin_conditions_at[mid] = (
+                    now - refresh_s + min(60.0, refresh_s))
                 logger.debug(f"[AutoFeed] {mid} market_conditions failed: {e}")
                 continue
             if not cond:
-                self._plugin_conditions_at[mid] = now
+                self._plugin_conditions_at[mid] = (
+                    now - refresh_s + min(60.0, refresh_s))
                 continue
             cond = dict(cond)
             cond.setdefault("market_id", mid)
@@ -1931,7 +1935,8 @@ class AutoFeed:
         # Prime conditions once at loop start so the very first poll already
         # runs against tuned gates (no partial-config poll before data lands).
         try:
-            await self.refresh_market_conditions()
+            if await self.refresh_market_conditions():
+                self._last_tune_refresh_at = time.time()
         except Exception as e:
             logger.warning(f"[AutoFeed] initial auto-tune refresh failed: {e}")
         while not self._stop_evt.is_set():
