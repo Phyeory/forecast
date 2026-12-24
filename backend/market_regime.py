@@ -498,6 +498,28 @@ DEFAULT_DISCOVERY_GUARDS = {
     "max_feeds_per_tick": (1.0, 12.0),
 }
 
+# Shared neutral EVM operating point (identical across Base / Robinhood /
+# BSC; no per-chain outcome fitting).  These are the anchor values written
+# into the AutoFeed config; live chain conditions scale them continuously
+# between the guard rails below.
+EVM_DISCOVERY_ANCHORS = {
+    "min_mcap_usd": 10_000.0,
+    "max_mcap_usd": 10_000_000.0,
+    "min_liquidity_usd": 3_000.0,
+    "min_holders": 25,
+    "min_volume_usd": 5_000.0,
+    "min_swaps": 30,
+    "min_live_volume_5m_usd": 300.0,
+    "min_live_swaps_5m": 5,
+    "max_price_change_1h_pct": 1_000.0,
+    "max_price_change_5m_pct": 350.0,
+    "min_price_change_1h_pct": 0.0,
+    "min_price_change_5m_pct": -5.0,
+    "pulse_max_token_age_hours": 720.0,
+    "feed_candidate_ttl_seconds": 900.0,
+    "max_feeds_per_tick": 3,
+}
+
 # EVM venues have thinner absolute flow than graduated PumpSwap pools and
 # trade in ETH/BNB rather than SOL; the guard rails are wider on the lower
 # side so cold EVM regimes can ease below the neutral anchor, while hot
