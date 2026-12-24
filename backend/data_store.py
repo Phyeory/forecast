@@ -92,7 +92,11 @@ def init_price_db():
             started_at  REAL NOT NULL,
             stopped_at  REAL,
             candle_count INTEGER DEFAULT 0,
-            status      TEXT DEFAULT 'recording'
+            status      TEXT DEFAULT 'recording',
+            market      TEXT DEFAULT 'pumpfun',
+            network     TEXT DEFAULT 'solana',
+            pool_address TEXT DEFAULT '',
+            quote_symbol TEXT DEFAULT 'SOL'
         );
 
         CREATE TABLE IF NOT EXISTS candles (
@@ -133,6 +137,20 @@ def init_price_db():
     for col in ("buy_volume", "sell_volume", "pool_sol", "market_cap_usd"):
         try:
             conn.execute(f"ALTER TABLE candles ADD COLUMN {col} REAL DEFAULT 0")
+        except Exception:
+            pass  # column already exists
+    # Multi-market recording metadata (2026-12-22): each tape carries the
+    # venue that produced it so replay applies the correct price basis and
+    # backtests / calibration can be scoped by market.  Existing rows default
+    # to the native Pump.fun market (byte-identical legacy behaviour).
+    for col, ddl in (
+        ("market", "TEXT DEFAULT 'pumpfun'"),
+        ("network", "TEXT DEFAULT 'solana'"),
+        ("pool_address", "TEXT DEFAULT ''"),
+        ("quote_symbol", "TEXT DEFAULT 'SOL'"),
+    ):
+        try:
+            conn.execute(f"ALTER TABLE recordings ADD COLUMN {col} {ddl}")
         except Exception:
             pass  # column already exists
     # Migrate existing databases that were created before the holder_flow table
@@ -243,12 +261,17 @@ def load_calibration_init_cache(db_path, cache_key: str) -> Optional[dict]:
 
 
 def create_recording(mint: str, timeframe: str, token_name: str = "", token_symbol: str = "",
-                     *, started_at: float | None = None) -> int:
+                     *, started_at: float | None = None,
+                     market: str = "pumpfun", network: str = "solana",
+                     pool_address: str = "", quote_symbol: str = "SOL") -> int:
     conn = _get_price_conn()
     cur = conn.execute(
-        "INSERT INTO recordings (mint, token_name, token_symbol, timeframe, started_at) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO recordings (mint, token_name, token_symbol, timeframe, started_at,"
+        " market, network, pool_address, quote_symbol) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (mint, token_name, token_symbol, timeframe,
-         time.time() if started_at is None else float(started_at)),
+         time.time() if started_at is None else float(started_at),
+         market or "pumpfun", network or "solana", pool_address or "",
+         quote_symbol or "SOL"),
     )
     rec_id = cur.lastrowid
     conn.commit()
@@ -439,17 +462,31 @@ def get_recording_candles(recording_id: int, effective_basis: bool = True,
         """,
         (recording_id,),
     ).fetchall()
-    rec_row = conn.execute(
-        "SELECT mint, started_at FROM recordings WHERE id = ?",
-        (recording_id,),
-    ).fetchone()
+    try:
+        rec_row = conn.execute(
+            "SELECT mint, started_at, market, network, pool_address, quote_symbol"
+            " FROM recordings WHERE id = ?",
+            (recording_id,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        # Pre-multi-market DB that was never migrated: legacy native tape.
+        rec_row = conn.execute(
+            "SELECT mint, started_at FROM recordings WHERE id = ?",
+            (recording_id,),
+        ).fetchone()
     conn.close()
     candles = [dict(r) for r in rows]
-    if effective_basis and rec_row is not None:
+    if rec_row is not None:
         try:
-            from pool_virtual_reserves import correct_candles_to_effective_basis
-            correct_candles_to_effective_basis(
-                candles, rec_row["mint"], float(rec_row["started_at"] or 0.0))
+            rec_meta = dict(rec_row)
+            market = rec_meta.get("market") or "pumpfun"
+            if effective_basis and market == "pumpfun":
+                from pool_virtual_reserves import correct_candles_to_effective_basis
+                correct_candles_to_effective_basis(
+                    candles, rec_row["mint"], float(rec_row["started_at"] or 0.0))
+            elif market != "pumpfun":
+                from markets import get_market
+                get_market(market).correct_candles(candles, rec_meta)
         except Exception:
             pass  # never fail a replay because the basis fix is unavailable
     return candles

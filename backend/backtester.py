@@ -357,6 +357,17 @@ def run_backtest(
     calibration_audit = {}
     engine_params = dict(engine_params)
     if engine_version == 2:
+        _market = str(recording.get("market") or "pumpfun")
+        if _market and _market != "pumpfun":
+            try:
+                from markets import get_market
+                _ed = getattr(get_market(_market), "engine_defaults", None)
+                if callable(_ed):
+                    for _k, _v in (_ed() or {}).items():
+                        engine_params.setdefault(_k, _v)
+            except Exception:
+                pass
+    if engine_version == 2:
         anchor = min(float(recording.get("started_at") or candles[0]["time"]),
                      float(candles[0]["time"]))
         engine_params, calibration_audit = initialize_calibration_sync(

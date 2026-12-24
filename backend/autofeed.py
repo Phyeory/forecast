@@ -385,6 +385,16 @@ class Candidate:
     # Preserved across re-parses so the feed TTL measures true candidate age,
     # not "time since the last trending row mentioned it".
     first_discovered:      float = field(default_factory=time.time)
+    # ── Multi-market provenance (2026-12-22) ──────────────────────────────
+    # Defaults keep every legacy/native candidate a Pump.fun/Solana row.
+    # Plugin adapters (Base / Robinhood / BSC / …) stamp their own market id
+    # and the selected pool so session creation + execution can dispatch.
+    market:                str = "pumpfun"
+    network:               str = "solana"
+    pool_address:          str = ""
+    quote_symbol:          str = "SOL"
+    dex:                   str = ""
+    venue_extra:           dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -400,6 +410,12 @@ class Candidate:
 class AutofeedConfig:
     enabled:                bool = False
     poll_seconds:           float = DEFAULT_POLL_SECONDS
+    # Multi-market plugin feed (2026-12-22): markets whose adapters are enabled
+    # in the SAME autofeed loop.  "pumpfun" is the native path; other ids are
+    # discovered from the market registry (market branches self-register).
+    enabled_markets:        list = field(default_factory=lambda: ["pumpfun"])
+    plugin_max_pending:     int = 200
+    plugin_max_enrich_per_tick: int = 64
     interval:               str = DEFAULT_INTERVAL              # 1m/5m/1h/6h/24h
     platforms:              str = DEFAULT_PLATFORMS             # comma-separated sol platform list
     min_mcap_usd:           float = DEFAULT_MIN_MCAP_USD
@@ -466,6 +482,11 @@ class AutofeedConfig:
     max_migrated_age_minutes: float = DEFAULT_MAX_MIGRATED_AGE_MINUTES
     max_price_change_1h_pct:  Optional[float] = DEFAULT_MAX_PRICE_CHANGE_1H_PCT
     max_price_change_5m_pct:  Optional[float] = DEFAULT_MAX_PRICE_CHANGE_5M_PCT
+    # Optional lower momentum bounds for plugin markets (None = disabled;
+    # pumpfun native gates are untouched).  Useful on EVM venues to avoid
+    # feeding post-apex dumpers.
+    min_price_change_1h_pct:  Optional[float] = None
+    min_price_change_5m_pct:  Optional[float] = None
     max_concurrent_feed:     int = DEFAULT_MAX_CONCURRENT_FEED
     max_feeds_per_tick:      int = DEFAULT_MAX_FEEDS_PER_TICK
     feed_candidate_ttl_seconds: float = DEFAULT_FEED_CANDIDATE_TTL_SECONDS
@@ -529,6 +550,7 @@ class AutofeedConfig:
     # instead of being fed unverified.
     tape_quality_enabled: bool = True
     tape_quality_max_probes_per_tick: int = 6
+    plugin_discover_timeout_seconds: float = 90.0
     tape_quality_retry_seconds: float = 90.0
     tape_quality_pass_cache_seconds: float = 300.0
     # ── Pulse discovery (2026-12-08) ────────────────────────────────────────
@@ -590,6 +612,11 @@ class AutofeedConfig:
     # on a very fresh token) is RELEASED, not burned: retry after this delay
     # once the token has accrued more pre-session tape.
     feed_retry_seconds: float = 180.0
+    # Plugin/multi-market gate/tape rejections are revisited after this
+    # short backoff instead of being locked out for dedupe_recent_hours
+    # (a launch rejected as thin on new-pools can become a real mover on
+    # the trending board within minutes).
+    plugin_reject_retry_seconds: float = 900.0
     # Graduation firehose (PumpPortal subscribeMigration, instant events).
     migration_discovery_enabled: bool = True
     migration_poll_seconds: float = 20.0
@@ -737,6 +764,23 @@ class AutoFeed:
         self._shape_report: dict = {}
         self._shape_totals: dict = {"raw_rows": 0, "rows_missing_required": 0}
         self._reject_tally_total: dict = {}
+        # ── Multi-market plugin feed state ────────────────────────────────
+        # Adapters self-register under backend/markets/<id>/adapter.py; the
+        # plugin loop only runs for ids present in config.enabled_markets
+        # (besides the native "pumpfun" path, which is untouched).
+        self._plugin_pending: dict[str, tuple] = {}
+        self._plugin_seen: dict[str, float] = {}
+        self._plugin_retry_after: dict[str, float] = {}
+        # Pool snapshot of the most recent forward per key; consumed by
+        # note_spawn_refused to re-inject refused candidates after backoff
+        # even when they have dropped off the discovery board (fresh EVM
+        # pools refused for min-history calibration need ~20 min of bars).
+        self._plugin_last_pool: dict[str, object] = {}
+        self._plugin_retry_pools: dict[str, tuple] = {}
+        self._plugin_evaluated: dict[str, dict] = {}
+        self._plugin_last_tick: float = 0.0
+        self._plugin_last_error: str = ""
+        self._plugin_tally: dict[str, int] = {}
 
     # -- lifecycle ────────────────────────────────────────────────────────────
     def start(self, forward_fn=None, active_count_fn=None):
@@ -2605,6 +2649,438 @@ class AutoFeed:
                 continue
         return ""
 
+    # ── Multi-market plugin feed ─────────────────────────────────────────────
+    # Every non-native market adapter (registered under backend/markets/<id>/)
+    # runs through the SAME gates / probe / screen / forward contract.  The
+    # native Pump.fun path above stays byte-identical when enabled_markets is
+    # just ["pumpfun"] (the default).
+    def _enabled_plugin_adapters(self) -> list:
+        raw = getattr(self.config, "enabled_markets", None)
+        if not raw:
+            return []
+        if isinstance(raw, str):
+            ids = [s.strip() for s in raw.split(",") if s.strip()]
+        else:
+            ids = [str(s).strip() for s in raw if str(s).strip()]
+        if not ids:
+            return []
+        try:
+            from markets import list_markets
+            registered = list_markets()
+        except Exception as e:
+            self._plugin_last_error = f"registry: {e}"
+            return []
+        want_all = any(x.lower() == "all" for x in ids)
+        out = []
+        for adapter in registered:
+            mid = adapter.spec.id
+            if mid == "pumpfun":
+                continue  # native pipeline owns this path
+            if not adapter.spec.supports_autofeed:
+                continue
+            if want_all or mid in ids:
+                out.append(adapter)
+        return out
+
+    def _plugin_adapter_for(self, market_id: str):
+        from markets import get_market
+        return get_market(market_id)
+
+    def _plugin_gate_reasons(self, pool) -> list[str]:
+        """Cheap venue-neutral gates mirroring the native pulse gates."""
+        cf = self.config
+        eff = self.effective_gates()
+        reasons: list[str] = []
+        mcap = float(pool.market_cap_usd or 0.0)
+        if mcap <= 0:
+            reasons.append("no_mcap")
+        elif mcap < float(eff["min_mcap_usd"]):
+            reasons.append("mcap_low")
+        if cf.max_mcap_usd and float(cf.max_mcap_usd) > 0 and mcap > float(cf.max_mcap_usd):
+            reasons.append("mcap_high")
+        if float(pool.liquidity_usd or 0.0) < float(eff["min_liquidity_usd"]):
+            reasons.append("liq_low")
+        holders = int((pool.extra or {}).get("holders") or 0)
+        if cf.min_holders and holders and holders < int(cf.min_holders):
+            reasons.append("holders_low")
+        if cf.max_holders and holders and holders > int(cf.max_holders):
+            reasons.append("holders_high")
+        if float(pool.volume_1h or 0.0) < float(eff["min_volume_usd"]):
+            reasons.append("vol1h_low")
+        if int(pool.swaps_1h or 0) < int(eff["min_swaps"]):
+            reasons.append("swaps1h_low")
+        v5, s5 = self.live_flow_floor_5m()
+        if v5 > 0 and float(pool.volume_5m or 0.0) < v5:
+            reasons.append("vol5m_low")
+        if s5 > 0 and int(pool.swaps_5m or 0) < s5:
+            reasons.append("swaps5m_low")
+        if cf.max_price_change_1h_pct is not None and \
+                float(pool.price_change_1h or 0.0) > float(cf.max_price_change_1h_pct):
+            reasons.append("chase_1h")
+        if cf.max_price_change_5m_pct is not None and \
+                float(pool.price_change_5m or 0.0) > float(cf.max_price_change_5m_pct):
+            reasons.append("chase_5m")
+        if cf.min_price_change_1h_pct is not None and \
+                float(pool.price_change_1h or 0.0) < float(cf.min_price_change_1h_pct):
+            reasons.append("momentum_1h_low")
+        if cf.min_price_change_5m_pct is not None and \
+                float(pool.price_change_5m or 0.0) < float(cf.min_price_change_5m_pct):
+            reasons.append("momentum_5m_low")
+        max_h = float(getattr(cf, "pulse_max_token_age_hours", 0) or 0.0)
+        age_s = (time.time() - float(pool.created_at or 0.0)) if pool.created_at else 0.0
+        if max_h > 0 and age_s > max_h * 3600.0:
+            reasons.append("too_old")
+        min_age_min = float(getattr(cf, "min_migrated_age_minutes", 0) or 0.0)
+        if min_age_min > 0 and pool.created_at and age_s < min_age_min * 60.0:
+            reasons.append("too_young")
+        return reasons
+
+    def _plugin_candidate(self, pool, features: dict) -> Candidate:
+        ex = dict(pool.extra or {})
+        feats = dict(features or {})
+        return Candidate(
+            mint=pool.mint,
+            name=pool.name or pool.symbol,
+            symbol=pool.symbol or "",
+            market_cap=float(pool.market_cap_usd or pool.fdv_usd or 0.0),
+            liquidity=float(pool.liquidity_usd or 0.0),
+            holders=int(ex.get("holders") or 0),
+            swaps=int(pool.swaps_1h or 0),
+            volume=float(pool.volume_1h or 0.0),
+            volume_5m=float(pool.volume_5m or 0.0),
+            swaps_5m=int(pool.swaps_5m or 0),
+            price_change_1h=float(pool.price_change_1h or 0.0),
+            price_change_5m=float(pool.price_change_5m or 0.0),
+            top10_pct=float(feats.get("top10_pct") or ex.get("top10_pct") or 0.0),
+            rug_ratio=float(feats.get("rug_ratio") or 0.0),
+            bundler_rate=float(feats.get("bundler_rate") or 0.0),
+            insider_rate=float(feats.get("insider_rate") or 0.0),
+            is_honeypot=bool(feats.get("is_honeypot") or ex.get("is_honeypot") or False),
+            is_wash_trading=bool(feats.get("is_wash_trading") or False),
+            buy_tax=float(feats.get("buy_tax") or ex.get("buy_tax") or 0.0),
+            sell_tax=float(feats.get("sell_tax") or ex.get("sell_tax") or 0.0),
+            renounced_mint=bool(feats.get(
+                "renounced_mint", ex.get("renounced_mint", False))),
+            renounced_freeze=bool(feats.get(
+                "renounced_freeze", ex.get("renounced_freeze", False))),
+            creator=str(ex.get("creator") or feats.get("creator") or ""),
+            exchange=str(pool.dex or ""),
+            launchpad_platform=str(pool.dex or ""),
+            creation_timestamp=float(pool.created_at or 0.0),
+            open_timestamp=float(pool.created_at or 0.0),
+            pool_owners=[pool.pool] if pool.pool else [],
+            reason=f"pulse_{pool.dex or pool.market}",
+            discovery_source=pool.source or f"plugin_{pool.market}",
+            verdict="",
+            live_metrics={"probe": feats.get("probe", {}),
+                          "screen": feats.get("screen", {})},
+            market=pool.market,
+            network=pool.network,
+            pool_address=pool.pool,
+            quote_symbol=pool.quote_symbol or "",
+            dex=pool.dex or "",
+            venue_extra=ex,
+        )
+
+    async def _plugin_tick(self):
+        adapters = self._enabled_plugin_adapters()
+        if not adapters:
+            return
+        now = time.time()
+        self._plugin_last_tick = now
+        ttl = float(self.config.feed_candidate_ttl_seconds or 0.0)
+        dedupe_s = max(1.0, float(self.config.dedupe_recent_hours or 0.0) * 3600.0)
+        for key, ts in list(self._plugin_seen.items()):
+            if now - ts > dedupe_s:
+                self._plugin_seen.pop(key, None)
+        for key, ts in list(self._feed_retry_after.items()):
+            if float(ts or 0.0) <= now:
+                self._feed_retry_after.pop(key, None)
+        reject_retry = max(30.0, float(
+            getattr(self.config, "plugin_reject_retry_seconds", 900.0) or 900.0))
+        for key, (pool, ts) in list(self._plugin_pending.items()):
+            if ttl > 0 and now - ts > ttl:
+                self._plugin_pending.pop(key, None)
+                self._feed_retry_after[key] = now + reject_retry
+
+        # Re-inject candidates whose async session spawn was refused (e.g.
+        # mint_history_required on a fresh EVM pool) even if they no longer
+        # appear on the rotating discovery board.  Bounded retries/age keep a
+        # dead token from retrying forever; re-enrichment refreshes metrics.
+        for key, (pool, first_ts, attempts) in list(self._plugin_retry_pools.items()):
+            if now - first_ts > 3600.0 or attempts >= 12:
+                self._plugin_retry_pools.pop(key, None)
+                self._plugin_seen[key] = now
+                continue
+            if float(self._feed_retry_after.get(key, 0.0) or 0.0) > now:
+                continue
+            self._plugin_retry_pools.pop(key, None)
+            if key in self._plugin_pending or key in self._plugin_seen:
+                continue
+            ex = getattr(pool, "extra", None)
+            if isinstance(ex, dict):
+                ex.pop("_enriched", None)
+            self._plugin_pending[key] = (pool, now)
+            self._plugin_tally["retried"] = self._plugin_tally.get("retried", 0) + 1
+
+        # 0) discovery — one pass per enabled adapter
+        for adapter in adapters:
+            try:
+                _disc_to = float(getattr(
+                    self.config, "plugin_discover_timeout_seconds", 0.0) or 0.0)
+                if _disc_to <= 0:
+                    _disc_to = 45.0
+                pools = await asyncio.wait_for(
+                    adapter.discover(), timeout=_disc_to)
+            except Exception as e:
+                self._plugin_last_error = f"{adapter.spec.id} discover: {e}"
+                logger.warning(f"[AutoFeed] market {adapter.spec.id} discover failed: {e}")
+                continue
+            added = 0
+            for pool in pools or []:
+                key = adapter.candidate_key(pool.mint)
+                if key in self._plugin_pending or key in self._plugin_seen:
+                    continue
+                if key in self._fed_mints and (now - self._fed_mints[key]) < dedupe_s:
+                    continue
+                if float(self._feed_retry_after.get(key, 0.0)) > now:
+                    continue
+                if len(self._plugin_pending) >= int(self.config.plugin_max_pending or 200):
+                    break
+                self._plugin_pending[key] = (pool, now)
+                added += 1
+            self.total_pulse_pools += len(pools or [])
+            if added:
+                self._plugin_tally[adapter.spec.id] = (
+                    self._plugin_tally.get(adapter.spec.id, 0) + added)
+
+        if not self._plugin_pending:
+            return
+
+        # 1) enrich + cheap gates (bounded per tick)
+        budget = max(1, int(self.config.plugin_max_enrich_per_tick or 12))
+        items = sorted(
+            self._plugin_pending.items(),
+            key=lambda kv: (-float(kv[1][0].volume_5m
+                                   or kv[1][0].volume_1h or 0.0),
+                            -float(kv[1][0].volume_1h
+                                   or kv[1][0].market_cap_usd or 0.0)))
+        for key, (pool, ts) in items:
+            if budget <= 0:
+                break
+            if (pool.extra or {}).get("_enriched"):
+                continue
+            budget -= 1
+            try:
+                adapter = self._plugin_adapter_for(pool.market)
+                enriched = await asyncio.wait_for(adapter.enrich(pool), timeout=20.0)
+            except Exception as e:
+                logger.debug(f"[AutoFeed] plugin enrich error {pool.market}/{pool.mint}: {e}")
+                enriched = None
+            if enriched is None:
+                self._plugin_pending.pop(key, None)
+                _fresh_oc = (str(getattr(pool, "source", "") or "")
+                             .startswith("onchain_v4")
+                             or bool((getattr(pool, "extra", None) or {})
+                                     .get("_onchain_metrics")))
+                self._feed_retry_after[key] = now + (
+                    30.0 if _fresh_oc else reject_retry)
+                feed_store.record_event(
+                    pool.mint, "autofeed", "rejected", reason="enrich_unavailable",
+                    symbol=pool.symbol, market=pool.market,
+                    vector={"market": pool.market, "pool": pool.pool})
+                continue
+            reasons = self._plugin_gate_reasons(enriched)
+            if reasons:
+                self._plugin_pending.pop(key, None)
+                _fresh_oc = (str(getattr(pool, "source", "") or "")
+                             .startswith("onchain_v4")
+                             or bool((getattr(pool, "extra", None) or {})
+                                     .get("_onchain_metrics")))
+                self._feed_retry_after[key] = now + (
+                    30.0 if _fresh_oc else reject_retry)
+                self._plugin_tally["rejected_gates"] = (
+                    self._plugin_tally.get("rejected_gates", 0) + 1)
+                feed_store.record_event(
+                    enriched.mint, "autofeed", "rejected",
+                    reason=",".join(reasons), symbol=enriched.symbol,
+                    market_cap=enriched.market_cap_usd, market=enriched.market,
+                    vector={"market": enriched.market, "pool": enriched.pool,
+                            "reasons": reasons,
+                            "metrics": {
+                                "mcap": enriched.market_cap_usd,
+                                "liq": enriched.liquidity_usd,
+                                "vol1h": enriched.volume_1h,
+                                "vol5m": enriched.volume_5m,
+                                "swaps1h": enriched.swaps_1h,
+                                "swaps5m": enriched.swaps_5m,
+                                "pc1h": enriched.price_change_1h,
+                                "pc5m": enriched.price_change_5m,
+                                "holders": (enriched.extra or {}).get("holders"),
+                                "age_h": ((now - enriched.created_at) / 3600.0
+                                          if enriched.created_at else None),
+                                "symbol": enriched.symbol,
+                                "dex": enriched.dex,
+                            }})
+                continue
+            enriched.extra["_enriched"] = True
+            self._plugin_pending[key] = (enriched, ts)
+
+        # 2) tape probe + holder/security screen (bounded per tick)
+        retry_s = max(30.0, float(getattr(
+            self.config, "tape_quality_retry_seconds", 90.0) or 90.0))
+        ready = [(k, v[0]) for k, v in self._plugin_pending.items()
+                 if (v[0].extra or {}).get("_enriched")
+                 and float(self._plugin_retry_after.get(k, 0.0)) <= now]
+        ready.sort(key=lambda kv: (-float(kv[1].volume_5m
+                                          or kv[1].volume_1h or 0.0),
+                                   -float(kv[1].volume_1h or 0.0)))
+        probe_budget = max(1, int(getattr(
+            self.config, "tape_quality_max_probes_per_tick", 6) or 6))
+        passed: list[tuple[str, object, dict]] = []
+        for key, pool in ready[:probe_budget]:
+            try:
+                adapter = self._plugin_adapter_for(pool.market)
+                pv = await asyncio.wait_for(adapter.probe(pool, self.config), timeout=30.0)
+            except Exception:
+                pv = {"ok": False, "reason": "probe_unavailable", "features": {}}
+            if not pv or not pv.get("ok", False):
+                preason = str((pv or {}).get("reason") or "tape")
+                if preason == "probe_unavailable":
+                    # Transient (Gecko 429 / RPC blip): keep the candidate
+                    # pending and retry after backoff — never lock a hot pool
+                    # out for the full dedupe window.
+                    self._plugin_retry_after[key] = time.time() + retry_s
+                    self._plugin_tally["probe_unavailable"] = (
+                        self._plugin_tally.get("probe_unavailable", 0) + 1)
+                    feed_store.record_event(
+                        pool.mint, "autofeed", "probe_unavailable",
+                        reason=preason, symbol=pool.symbol,
+                        market_cap=pool.market_cap_usd, market=pool.market,
+                        vector={"market": pool.market, "pool": pool.pool})
+                    continue
+                self._plugin_pending.pop(key, None)
+                _fresh_oc = (str(getattr(pool, "source", "") or "")
+                             .startswith("onchain_v4")
+                             or bool((getattr(pool, "extra", None) or {})
+                                     .get("_onchain_metrics")))
+                if preason == "unsupported_pool_interface":
+                    self._plugin_seen[key] = now
+                else:
+                    self._feed_retry_after[key] = now + (
+                        30.0 if _fresh_oc else reject_retry)
+                self._plugin_tally["rejected_tape"] = (
+                    self._plugin_tally.get("rejected_tape", 0) + 1)
+                feed_store.record_event(
+                    pool.mint, "autofeed", "rejected:tape",
+                    reason=preason,
+                    symbol=pool.symbol, market_cap=pool.market_cap_usd,
+                    market=pool.market,
+                    vector={"market": pool.market,
+                            "probe": (pv or {}).get("features", {})})
+                continue
+            try:
+                ok, sreason, sfeats = await asyncio.wait_for(
+                    adapter.screen(pool, self.config), timeout=25.0)
+            except Exception:
+                ok, sreason, sfeats = False, "screen_unavailable", {}
+            feats = dict(sfeats or {})
+            feats["probe"] = pv.get("features", {})
+            feats["screen"] = {"ok": bool(ok), "reason": str(sreason or "")}
+            if not ok:
+                if str(sreason) == "screen_unavailable":
+                    self._plugin_retry_after[key] = time.time() + retry_s
+                    self._plugin_tally["screen_unavailable"] = (
+                        self._plugin_tally.get("screen_unavailable", 0) + 1)
+                    feed_store.record_event(
+                        pool.mint, "autofeed", "screen_unavailable",
+                        reason="screen_unavailable", symbol=pool.symbol,
+                        market_cap=pool.market_cap_usd, market=pool.market,
+                        vector={"market": pool.market, "features": feats})
+                    continue
+                self._plugin_pending.pop(key, None)
+                self._plugin_seen[key] = now
+                self._plugin_tally["rejected_screen"] = (
+                    self._plugin_tally.get("rejected_screen", 0) + 1)
+                feed_store.record_event(
+                    pool.mint, "autofeed", "rejected:screen",
+                    reason=str(sreason or "screen"), symbol=pool.symbol,
+                    market_cap=pool.market_cap_usd, market=pool.market,
+                    vector={"market": pool.market, "features": feats})
+                continue
+            passed.append((key, pool, feats))
+
+        # 3) forward to the SAME session dispatch as the native feed
+        if not passed:
+            return
+        active = 0
+        if self._active_count_fn is not None:
+            try:
+                active = int(await self._active_count_fn())
+            except Exception:
+                active = 0
+        fbudget = max(1, min(
+            int(self.config.max_feeds_per_tick),
+            int(self.config.max_concurrent_feed) - active))
+        cooldown_ok = True
+        if self._last_fed_at > 0:
+            cooldown_ok = ((time.time() - self._last_fed_at) / 60.0 >=
+                           float(self.config.cooldown_after_feed_minutes))
+        for key, pool, feats in passed:
+            if not cooldown_ok or active >= int(self.config.max_concurrent_feed) or fbudget <= 0:
+                break
+            if key in self._fed_mints and (time.time() - self._fed_mints[key]) < dedupe_s:
+                continue
+            if self._forward_fn is None:
+                break
+            cand = self._plugin_candidate(pool, feats)
+            cand.verdict = "fed"
+            # Remember the pool snapshot for note_spawn_refused (async
+            # calibration refusal happens after this forward returns True).
+            self._plugin_last_pool[key] = pool
+            try:
+                ok = await self._forward_fn(cand)
+            except Exception as e:
+                logger.warning(f"[AutoFeed] plugin forward error: {e}")
+                ok = False
+            self._plugin_pending.pop(key, None)
+            self._plugin_seen[key] = time.time()
+            if ok is False:
+                cand.verdict = ""
+                self._plugin_seen.pop(key, None)
+                self.total_fed_not_started += 1
+                feed_store.record_event(
+                    cand.mint, "autofeed", "fed_not_started",
+                    reason="not_started", symbol=cand.symbol,
+                    market_cap=cand.market_cap, market=cand.market)
+                continue
+            self._fed_mints[key] = time.time()
+            self.total_fed += 1
+            self._last_fed_at = time.time()
+            active += 1
+            fbudget -= 1
+            self._plugin_tally["fed"] = self._plugin_tally.get("fed", 0) + 1
+            feed_store.record_event(
+                cand.mint, "autofeed", "fed",
+                reason=cand.discovery_source or "plugin", symbol=cand.symbol,
+                market_cap=cand.market_cap, market=cand.market,
+                vector={"candidate": cand.to_dict()})
+            logger.info(
+                f"[AutoFeed] FED  ${cand.symbol}  mint={cand.mint} "
+                f"market={cand.market} pool={cand.pool_address} "
+                f"mcap=${cand.market_cap:.0f} liq=${cand.liquidity:.0f} "
+                f"vol1h=${cand.volume:.0f}")
+
+    def plugin_status(self) -> dict:
+        return {
+            "enabled_markets": list(getattr(self.config, "enabled_markets", []) or []),
+            "pending": len(self._plugin_pending),
+            "seen": len(self._plugin_seen),
+            "last_tick": self._plugin_last_tick,
+            "last_error": self._plugin_last_error,
+            "tally": dict(self._plugin_tally),
+        }
+
     async def _tick(self):
         self.last_poll_at = time.time()
         # Refresh watch stats + RugCheck prefetch (bounded, one batch/tick).
@@ -2618,9 +3094,17 @@ class AutoFeed:
             logger.info(
                 f"[AutoFeed] Pulse tick: ready={len(rows)} "
                 f"watch={len(self._pulse_watch)}")
-        if not rows and not self._pending_screen:
-            return
-        await self._process_rows(rows)
+        if rows or self._pending_screen:
+            await self._process_rows(rows)
+        # Multi-market plugin loop (native Pump.fun path above is untouched;
+        # enabled_markets defaults to ["pumpfun"] → no-op unless a market
+        # adapter is explicitly enabled).
+        if self._enabled_plugin_adapters():
+            try:
+                await self._plugin_tick()
+            except Exception as e:
+                self._plugin_last_error = f"tick: {e}"
+                logger.warning(f"[AutoFeed] plugin tick failed: {e}")
 
     async def _process_rows(self, rows: list[dict]):
         """Parse + shape-report + dedup + rank + forward one batch of raw rows.
@@ -3117,6 +3601,19 @@ class AutoFeed:
         self._fed_mints.pop(mint, None)
         self._seen.pop(mint, None)
         self._screen_scores.pop(mint, None)
+        # Plugin markets use namespaced keys (market:mint); release them too.
+        self._plugin_seen.pop(mint, None)
+        pending_entry = self._plugin_pending.pop(mint, None)
+        pool = None
+        if isinstance(pending_entry, tuple) and pending_entry:
+            pool = pending_entry[0]
+        if pool is None:
+            pool = self._plugin_last_pool.pop(mint, None)
+        if pool is not None:
+            prev = self._plugin_retry_pools.get(mint)
+            first_ts = float(prev[1]) if prev else time.time()
+            attempts = int(prev[2]) if prev else 0
+            self._plugin_retry_pools[mint] = (pool, first_ts, attempts + 1)
         retry = max(30.0, float(self.config.feed_retry_seconds or 0.0))
         self._feed_retry_after[mint] = time.time() + retry
         entry = self._pulse_watch.get(mint)
@@ -3124,9 +3621,15 @@ class AutoFeed:
             entry["next_refresh"] = self._feed_retry_after[mint]
         if self._last_fed_at > 0:
             self._last_fed_at = 0.0      # the failed feed must not hold the cooldown
+        # Plugin keys are namespaced "market:0x…"; log the real mint so
+        # feed_events joins (outcomes/audits) match by token address.
+        if ":" in mint and not mint.startswith("0x"):
+            ev_market, ev_mint = mint.split(":", 1)
+        else:
+            ev_market, ev_mint = "pumpfun", mint
         feed_store.record_event(
-            mint, "autofeed", "fed_not_started", reason=reason_key,
-            vector={"retry_after_s": retry})
+            ev_mint, "autofeed", "fed_not_started", reason=reason_key,
+            market=ev_market, vector={"retry_after_s": retry})
         logger.info(
             f"[AutoFeed] RELEASED {mint[:8]}… ({reason_key}) — "
             f"retry in {retry:.0f}s")

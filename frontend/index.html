@@ -143,8 +143,14 @@
         <div class="panel recorder-card">
           <div class="recorder-form">
             <div class="form-group">
+              <label class="form-label">Market</label>
+              <select id="rec-market" class="form-select">
+                <option value="pumpfun">Pump.fun / PumpSwap (Solana)</option>
+              </select>
+            </div>
+            <div class="form-group">
               <label class="form-label">Token Address</label>
-              <input id="rec-mint-input" type="text" class="form-input" placeholder="Enter pump.fun token address…"
+              <input id="rec-mint-input" type="text" class="form-input" placeholder="Enter token address…"
                 autocomplete="off" spellcheck="false" />
             </div>
             <div class="form-group">
@@ -427,6 +433,8 @@
 
           <div class="deck-zone" id="lt-add-card">
             <div class="lt-add-row">
+              <select id="lt-market" class="form-select" title="Market pipeline"
+                style="max-width:170px"><option value="pumpfun">Pump.fun (SOL)</option></select>
               <input id="lt-token-input" type="text" class="form-input"
                 placeholder="Enter token address to start live trading…" autocomplete="off" spellcheck="false" />
               <button id="lt-add-btn" class="btn btn-record" disabled>Start Trading</button>
@@ -466,6 +474,10 @@
           <!-- Settings -->
           <div class="af-settings" id="af-settings" style="display:none">
             <h4 class="af-subhead">Discovery Filters</h4>
+            <div class="form-group" style="margin-bottom:10px">
+              <label class="form-label">Markets (autofeed sources — all feed this Execution tab)</label>
+              <div id="af-markets" class="af-markets" style="display:flex;flex-wrap:wrap;gap:10px"></div>
+            </div>
             <div class="lt-config-grid">
               <div class="form-group">
                 <label class="form-label">Poll Interval (s)</label>

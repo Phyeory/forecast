@@ -961,7 +961,8 @@ document.getElementById("rec-start-btn").addEventListener("click", async () => {
   const mint = document.getElementById("rec-mint-input").value.trim();
   if (!mint) return alert("Enter a token address");
   const tf = document.getElementById("rec-tf-select").value;
-  const data = await apiFetch("/api/recorder/start", { method: "POST", body: JSON.stringify({ mint, timeframe: tf }) });
+  const recMarket = (document.getElementById("rec-market") || {}).value || "pumpfun";
+  const data = await apiFetch("/api/recorder/start", { method: "POST", body: JSON.stringify({ mint, timeframe: tf, market: recMarket }) });
   if (data.error) return alert(data.error);
   document.getElementById("rec-mint-input").value = "";
   checkRecorderStatus();
@@ -1698,6 +1699,74 @@ let ltWalletConnected = false;
 const ltActiveTraders = {};  // mint -> { ws, info, events[] }
 let ltTradeCounter = 0;
 
+/* ── Market pipelines (registry-driven; all memecoin-like markets share the
+      Execution tab, non-meme markets get their own tab and are filtered out). */
+let ltMarkets = [{
+  id: "pumpfun", label: "Pump.fun / PumpSwap (Solana)", kind: "memecoin",
+  chain: "solana", quote_symbol: "SOL", ui_tab: "execution",
+}];
+let ltMarketsLoaded = false;
+
+function ltExecutionMarkets() {
+  return (ltMarkets || []).filter(m => (m.ui_tab || "execution") === "execution");
+}
+
+function ltMarketLabel(id) {
+  const m = ltExecutionMarkets().find(x => x.id === id);
+  return m ? m.label : id;
+}
+
+function ltMarketQuote(id) {
+  const m = ltExecutionMarkets().find(x => x.id === id);
+  return (m && m.quote_symbol) || "SOL";
+}
+
+function ltRenderMarketControls(specs, enabled) {
+  if (Array.isArray(specs) && specs.length) ltMarkets = specs;
+  const exec = ltExecutionMarkets();
+  const enabledSet = new Set(Array.isArray(enabled) && enabled.length
+    ? enabled : ["pumpfun"]);
+  // Manual-start select (Execution tab)
+  const sel = $("lt-market");
+  if (sel) {
+    const cur = sel.value || "pumpfun";
+    sel.innerHTML = exec.map(m =>
+      `<option value="${m.id}">${m.label} (${m.quote_symbol || ""})</option>`).join("");
+    sel.value = exec.some(m => m.id === cur) ? cur : (exec[0]?.id || "pumpfun");
+  }
+  // Autofeed multi-source checkboxes (same Execution tab)
+  const box = $("af-markets");
+  if (box) {
+    box.innerHTML = exec.map(m => `
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer">
+        <input type="checkbox" class="af-market-cb" value="${m.id}"
+          ${enabledSet.has(m.id) ? "checked" : ""} />
+        <span>${m.label}</span>
+      </label>`).join("");
+  }
+  // Record-tab market selector (all registered recorder-capable markets)
+  const recSel = $("rec-market");
+  if (recSel) {
+    const cur = recSel.value || "pumpfun";
+    const recMarkets = (ltMarkets || []).filter(m => m.supports_recorder !== false);
+    recSel.innerHTML = recMarkets.map(m =>
+      `<option value="${m.id}">${m.label} (${m.quote_symbol || ""})</option>`).join("");
+    recSel.value = recMarkets.some(m => m.id === cur) ? cur : (recMarkets[0]?.id || "pumpfun");
+  }
+}
+
+async function ltLoadMarkets() {
+  try {
+    const r = await apiFetch("/api/markets");
+    if (r && Array.isArray(r.markets)) {
+      ltMarkets = r.markets;
+      ltMarketsLoaded = true;
+      ltRenderMarketControls(ltMarkets);
+    }
+  } catch (e) { /* non-fatal: native pumpfun remains the default */ }
+}
+ltLoadMarkets();
+
 /* ── DOM refs ─────────────────────────────────────────────────────────── */
 
 const ltConnectBtn = $("lt-connect-btn");
@@ -1717,8 +1786,8 @@ let _privateKey = localStorage.getItem("lt_private_key") || "";
 
 async function connectWallet() {
   const pkInput = $("lt-private-key").value.trim();
-  if (!pkInput) return alert("Please enter your base58 private key.");
-  if (pkInput.length < 32) return alert("Private key seems too short. Expected a base58 string.");
+  if (!pkInput) return alert("Please enter your private key (Solana base58 or EVM 0x hex).");
+  if (pkInput.length < 32) return alert("Private key seems too short. Expected base58 (Solana) or 0x hex (EVM).");
 
   try {
     const res = await apiFetch("/api/live/private_key", {
@@ -2063,7 +2132,10 @@ function updateTraderCard(mint) {
   const name = ctx.info?.token_name || mint.slice(0, 8);
   const symbol = ctx.info?.token_symbol ? "$" + ctx.info.token_symbol : "";
   document.getElementById(`lth-name-${mint}`).textContent = name;
-  document.getElementById(`lth-sym-${mint}`).textContent = symbol;
+  document.getElementById(`lth-sym-${mint}`).textContent = symbol +
+    (ctx.market && ctx.market !== "pumpfun"
+      ? ` · ${ctx.market}` + (ctx.quoteSymbol ? `/${ctx.quoteSymbol}` : "")
+      : "");
   document.getElementById(`lth-status-${mint}`).innerHTML = hasPos ? '<span class="lt-card-status position-open">IN POSITION</span>' : '<span class="lt-card-status running"><span class="lt-live-dot"></span>MONITORING</span>';
 
   // Badges
@@ -2137,9 +2209,11 @@ function startLiveTrader(mint, _delayOverride = null, opts = {}) {
   // opts.attach: re-attach to an already-running server-side session instead
   // of creating a new one — no private key sent, no new trader spawned.
   const attach = !!opts.attach;
+  const marketId = opts.market || ($("lt-market") && $("lt-market").value) || "pumpfun";
   if (!attach) {
     if (!ltWalletPubkey) return alert("Connect wallet first");
-    if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(mint)) return alert("Invalid Solana address");
+    if (marketId === "pumpfun" && !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(mint)) return alert("Invalid Solana address");
+    if (marketId !== "pumpfun" && !/^0x[0-9a-fA-F]{40}$/.test(mint)) return alert("Invalid token address");
     // The backend now refuses to spawn a session without an explicit key
     // (a key-less connect is treated as attach-only).  Fail loudly here
     // instead of a silent WS 4001 close + card teardown.
@@ -2178,9 +2252,11 @@ function startLiveTrader(mint, _delayOverride = null, opts = {}) {
   // Absent/empty = single-engine session, byte-identical to pre-iter77.
   const fleetParam = ltEngineFleet.length
     ? `&engine_versions=${encodeURIComponent(ltEngineFleet.join(","))}` : "";
+  const marketParam = `&market=${encodeURIComponent(marketId)}`;
+  const poolParam = opts.poolAddress ? `&pool=${encodeURIComponent(opts.poolAddress)}` : "";
   const wsUrl = attach
-    ? `${LT_WS_BASE}/${mint}?timeframe=${encodeURIComponent(opts.timeframe || config.timeframe)}${buySizeParam}${feeParams}&params=${paramsStr}&engine_version=${opts.engineVersion || ltEngineVersion}${fleetParam}`
-    : `${LT_WS_BASE}/${mint}?timeframe=${config.timeframe}&private_key=${encodeURIComponent(_privateKey)}${buySizeParam}${feeParams}&params=${paramsStr}&engine_version=${ltEngineVersion}${fleetParam}`;
+    ? `${LT_WS_BASE}/${mint}?timeframe=${encodeURIComponent(opts.timeframe || config.timeframe)}${marketParam}${poolParam}${buySizeParam}${feeParams}&params=${paramsStr}&engine_version=${opts.engineVersion || ltEngineVersion}${fleetParam}`
+    : `${LT_WS_BASE}/${mint}?timeframe=${config.timeframe}${marketParam}${poolParam}&private_key=${encodeURIComponent(_privateKey)}${buySizeParam}${feeParams}&params=${paramsStr}&engine_version=${ltEngineVersion}${fleetParam}`;
 
   // Register the card immediately so the UI shows "Connecting…" right away
   const ctx = {
@@ -2198,6 +2274,8 @@ function startLiveTrader(mint, _delayOverride = null, opts = {}) {
     engineVersion: opts.engineVersion || ltEngineVersion,
     engineVersions: [ltEngineVersion, ...ltEngineFleet],  // full fleet (primary first)
     timeframe: opts.timeframe || config.timeframe,
+    market: marketId,
+    quoteSymbol: ltMarketQuote(marketId),
     currency: "USD",     // chart mcap basis (USD when the feed records one)
     realMint: null,     // resolved on-chain mint (from session_info)
     manualStop: false,  // true once the user (or session_ended) closed this card — blocks reconnect
@@ -2235,6 +2313,8 @@ function startLiveTrader(mint, _delayOverride = null, opts = {}) {
 
       if (msg.type === "session_info") {
         ctx.realMint = msg.real_mint || ctx.mint;
+        if (msg.market) ctx.market = msg.market;
+        if (msg.quote_symbol) ctx.quoteSymbol = msg.quote_symbol;
         if (msg.engine_version) ctx.engineVersion = msg.engine_version;
         if (!ctx.info && (msg.token_name || msg.token_symbol)) {
           ctx.info = { name: msg.token_name, symbol: msg.token_symbol };
@@ -2448,6 +2528,8 @@ function startLiveTrader(mint, _delayOverride = null, opts = {}) {
                   attach: true,
                   timeframe: t.timeframe,
                   engineVersion: t.engine_version,
+                  market: t.market || ctx.market || "pumpfun",
+                  poolAddress: t.pool_address || "",
                 });
               } else {
                 delete _attachFailCounts[mint];
@@ -2495,7 +2577,10 @@ function stopLiveTrader(mint) {
   if (ctx.ws) ctx.ws.close();
   // Session key is the resolved on-chain mint (may differ from what the user
   // typed if a pair address / symbol was used to start it).
-  apiFetch("/api/live/stop", { method: "POST", body: JSON.stringify({ mint: ctx.realMint || mint }) }).catch(() => { });
+  apiFetch("/api/live/stop", {
+    method: "POST",
+    body: JSON.stringify({ mint: ctx.realMint || mint, market: ctx.market || "pumpfun" }),
+  }).catch(() => { });
   detachTraderCard(mint);
 }
 
@@ -2542,6 +2627,8 @@ function refreshLiveSessions() {
             attach: true,
             timeframe: t.timeframe,
             engineVersion: t.engine_version,
+            market: t.market || "pumpfun",
+            poolAddress: t.pool_address || "",
           });
         }
       }
@@ -2785,6 +2872,11 @@ function afSetStatus(state, text) {
 /* ── Incoming from backend ─────────────────────────────────────────── */
 function afHandleStatus(snap) {
   afConfigCache = snap;
+  // Registry-driven market controls (Execution-tab sources + manual selector)
+  ltRenderMarketControls(
+    snap.markets,
+    (snap.plugin && snap.plugin.enabled_markets) || snap.enabled_markets
+  );
   // Ppopulate form fields from backend (only when local fields untouched -> just always)
   afPopulateForm(snap);
 
@@ -2921,6 +3013,9 @@ function afRenderRowHTML(c) {
   // Terminal state badge — a rejected candidate must never look "fed"
   // (2026-12-08: the panel showed rejected rugs exactly like feeds).
   const verdict = String(c.verdict || "");
+  const market = String(c.market || "pumpfun");
+  const marketBadge = market !== "pumpfun"
+    ? `<span class="af-flag-ok" title="Market pipeline">${market.toUpperCase()}</span> ` : "";
   const vLabel = verdict === "fed"
     ? `<span class="af-flag-ok" title="Session spawned">✅ FED</span>`
     : verdict.startsWith("rejected")
@@ -2933,7 +3028,7 @@ function afRenderRowHTML(c) {
       <div>
         <span class="af-name">${c.symbol || mint_short}</span>
         <span class="af-sub"> / ${c.name || "—"}</span>
-        <div class="af-sub">${vLabel}</div>
+        <div class="af-sub">${marketBadge}${vLabel}</div>
         <div class="af-sub">${c.mint}</div>
       </div>
       <div>
@@ -2966,15 +3061,15 @@ function afRenderRowHTML(c) {
           RenFrz ${fmtBool(c.renounced_freeze, false)}
         </div>
         <button class="btn btn-xs btn-primary" style="margin-top:4px"
-          onclick="afManualStart('${c.mint}')">⚡ Start</button>
+          onclick="afManualStart('${c.mint}','${c.market || 'pumpfun'}','${c.pool_address || ''}')">⚡ Start</button>
       </div>
     </div>
   `;
 }
 
-function afManualStart(mint) {
+function afManualStart(mint, market, poolAddress) {
   if (!ltWalletConnected) { alert("Connect wallet first."); return; }
-  startLiveTrader(mint);
+  startLiveTrader(mint, null, { market: market || "pumpfun", poolAddress: poolAddress || "" });
 }
 window.afManualStart = afManualStart;
 
@@ -3125,6 +3220,12 @@ function afPopulateForm(snap) {
     else if (type === "pct") el.value = Math.round(Number(snap[key]) * 100);
     else el.value = snap[key];
   }
+  const enabledMarkets = (snap.plugin && snap.plugin.enabled_markets) || snap.enabled_markets;
+  if (Array.isArray(enabledMarkets)) {
+    document.querySelectorAll(".af-market-cb").forEach(cb => {
+      cb.checked = enabledMarkets.includes(cb.value);
+    });
+  }
 }
 
 function afReadForm() {
@@ -3137,6 +3238,11 @@ function afReadForm() {
     else if (type === "pct") out[key] = (parseFloat(el.value) || 0) / 100;
     else if (type === "float") out[key] = parseFloat(el.value) || 0;
     else out[key] = el.value.trim();
+  }
+  const cbs = Array.from(document.querySelectorAll(".af-market-cb"));
+  if (cbs.length) {
+    out.enabled_markets = cbs.filter(cb => cb.checked).map(cb => cb.value);
+    if (!out.enabled_markets.length) out.enabled_markets = ["pumpfun"];
   }
   return out;
 }
@@ -3375,7 +3481,7 @@ function pfRenderPositions(positions) {
       <td class="${upnlClass}">${p.unrealized_pnl_sol >= 0 ? "+" : ""}${p.unrealized_pnl_sol.toFixed(6)} (${p.unrealized_pnl_pct >= 0 ? "+" : ""}${p.unrealized_pnl_pct.toFixed(2)}%)</td>
       <td>${fmtDuration(p.entry_time, Date.now() / 1000)}</td>
       <td>${p.entry_reason || "—"}</td>
-      <td><button class="btn btn-danger btn-xs" onclick="pfStopPosition('${p.mint}')">Stop</button></td>
+      <td><button class="btn btn-danger btn-xs" onclick="pfStopPosition('${p.mint}','${p.market || 'pumpfun'}')">Stop</button></td>
     </tr>`;
   }).join("");
 }
@@ -3428,8 +3534,11 @@ async function loadPortfolio() {
   if (pts.length) pfPnlChart.timeScale().fitContent();
 }
 
-async function pfStopPosition(mint) {
-  await apiFetch("/api/live/stop", { method: "POST", body: JSON.stringify({ mint }) });
+async function pfStopPosition(mint, market) {
+  await apiFetch("/api/live/stop", {
+    method: "POST",
+    body: JSON.stringify({ mint, market: market || "pumpfun" }),
+  });
   loadPortfolio();
 }
 window.pfStopPosition = pfStopPosition;

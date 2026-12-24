@@ -1,5 +1,5 @@
 """
-Pulse discovery — the GMGN-free token feed source.
+Pulse discovery — the GMGN-free token feed source (shared by all DEX markets).
 
 Design (2026-12-08, user directive: "completely ditch gmgn and use the same
 style as the pulse features in trading terminal like trade.padre.gg and
@@ -11,27 +11,17 @@ axiom.gg — tokens just get fed and filtered"):
                                            │                →  organic screen
                                            └────────────────→  live session
 
-Two discovery surfaces, no API keys and no per-IP quota shared with the
-trading path:
-
-  * ``new_pools`` — every newly created Solana pool, newest-first, ~20-40 s
-    indexer lag.  Filtered to PumpSwap (``pumpswap`` DEX).  This is the true
-    "Migrat…" pulse: it catches both pump.fun graduations and direct PumpSwap
-    pool creations that GMGN's platform filter never listed.
-  * ``trending_pools?duration=1h`` — the current hot board.  Polled slowly
-    (every ``backfill_poll_seconds``) to recover movers that were created
-    while the backend was down/reconnecting, or that were pushed off page 1
-    of new_pools by a burst (e.g. a 5-hour-old migration with $1M+ volume).
-
-The module only parses/coalesces third-party JSON; every quality decision
-stays in ``autofeed`` (cheap market gates) and ``organic_screen`` (on-chain
-holder forensics).  It never trades and never touches engine/calibration code.
+The parser/client are network-parameterised (defaults = Solana / PumpSwap so
+the native pipeline is byte-identical).  Market adapters (Base, Robinhood
+Chain, BSC, …) reuse the same client with their own network + dex allow-list.
 """
 
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -52,10 +42,47 @@ SOL_MINT = "So11111111111111111111111111111111111111112"
 GECKO_MIN_INTERVAL_S = 2.0
 
 
-def _strip_network(token_id: str) -> str:
+def _global_gecko_gate() -> None:
+    """Cross-process Gecko call spacing (opt-in via env).
+
+    GeckoTerminal's public quota is shared across every process on the host
+    (main Pump.fun server + each market-pipeline server).  When
+    ``PUMPCHART_GECKO_LOCK_FILE`` is set, callers serialize on that file and
+    space requests by ``PUMPCHART_GECKO_MIN_GLOBAL_INTERVAL_S`` seconds so
+    parallel market servers cannot 429 each other.
+    """
+    path = os.environ.get("PUMPCHART_GECKO_LOCK_FILE")
+    if not path:
+        return
+    try:
+        interval = float(
+            os.environ.get("PUMPCHART_GECKO_MIN_GLOBAL_INTERVAL_S") or 12.0)
+    except ValueError:
+        interval = 12.0
+    try:
+        with open(path, "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                fh.seek(0)
+                raw = fh.read().strip()
+                last = float(raw) if raw else 0.0
+            except Exception:
+                last = 0.0
+            wait = interval - (time.time() - last)
+            if wait > 0:
+                time.sleep(wait)
+            fh.seek(0)
+            fh.truncate()
+            fh.write(f"{time.time():.3f}")
+            fh.flush()
+    except Exception as e:
+        logger.debug("[Pulse] global gate error: %s", e)
+
+
+def _strip_network(token_id: str, network: str = NETWORK) -> str:
     """``solana_<addr>`` → ``<addr>`` (dex ids carry no network prefix)."""
     s = str(token_id or "")
-    prefix = NETWORK + "_"
+    prefix = str(network or NETWORK) + "_"
     return s[len(prefix):] if s.startswith(prefix) else s
 
 
@@ -91,7 +118,7 @@ def parse_iso_ts(value: str) -> float:
 
 @dataclass
 class PulsePool:
-    """One PumpSwap pool seen on a discovery surface."""
+    """One DEX pool seen on a discovery surface (venue-neutral fields)."""
 
     mint: str
     pool: str = ""
@@ -101,13 +128,22 @@ class PulsePool:
     symbol: str = ""
     source: str = "new_pools"
     first_seen: float = field(default_factory=time.time)
-    # Gecko aggregate snapshot (fast path; DexScreener is authoritative later)
+    # Gecko aggregate snapshot (fast path; venue enrichment is authoritative later)
     fdv_usd: float = 0.0
     volume_1h: float = 0.0
     swaps_1h: int = 0
     unique_traders_1h: int = 0
     price_change_1h: float = 0.0
     price_change_5m: float = 0.0
+    # ── Multi-market extensions (defaults preserve PumpSwap behaviour) ────
+    market: str = "pumpfun"
+    network: str = NETWORK
+    dex: str = PUMPSWAP_DEX
+    quote_symbol: str = ""
+    liquidity_usd: float = 0.0
+    volume_5m: float = 0.0
+    swaps_5m: int = 0
+    extra: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -119,6 +155,11 @@ class PulsePool:
             "unique_traders_1h": self.unique_traders_1h,
             "price_change_1h": self.price_change_1h,
             "price_change_5m": self.price_change_5m,
+            "market": self.market, "network": self.network, "dex": self.dex,
+            "quote_symbol": self.quote_symbol,
+            "liquidity_usd": self.liquidity_usd,
+            "volume_5m": self.volume_5m, "swaps_5m": self.swaps_5m,
+            "extra": dict(self.extra or {}),
         }
 
 
@@ -181,28 +222,44 @@ def parse_creation_stats(payload: dict, now: Optional[float] = None) -> dict:
     }
 
 
+def _quote_symbol_from_name(name: str) -> str:
+    """``QUBIX / SOL`` → ``SOL``; ``X / WETH 0.3%`` → ``WETH``."""
+    s = str(name or "").strip()
+    if "/" not in s:
+        return ""
+    q = s.split("/", 1)[1].strip()
+    # Gecko appends the fee tier to the quote side ("WETH 0.3%").
+    q = q.split()[0] if q.split() else q
+    return q
+
+
 def parse_pools_payload(payload: dict, source: str,
                         max_age_seconds: float = 0.0,
-                        now: Optional[float] = None) -> list[PulsePool]:
-    """GeckoTerminal pools JSON → PumpSwap ``PulsePool`` rows.
+                        now: Optional[float] = None,
+                        *, network: str = NETWORK,
+                        dex_ids=None,
+                        market: str = "pumpfun") -> list[PulsePool]:
+    """GeckoTerminal pools JSON → ``PulsePool`` rows.
 
-    Only ``dex = pumpswap`` pools with a parseable base/quote token and a
-    positive creation timestamp survive.  ``max_age_seconds`` (0 = no cap)
-    drops rows older than the watch window (the trending backfill uses it).
+    ``dex_ids`` (default: PumpSwap) restricts which DEX rows survive;
+    ``network`` strips the ``<network>_`` relationship prefix; ``market``
+    stamps the owning market id.  ``max_age_seconds`` (0 = no cap) drops rows
+    older than the watch window (the trending backfill uses it).
     """
     now = now if now is not None else time.time()
+    allowed = {str(d) for d in (dex_ids or (PUMPSWAP_DEX,))}
     out: list[PulsePool] = []
     for item in payload.get("data") or []:
         try:
             attrs = item.get("attributes") or {}
             rel = item.get("relationships") or {}
             dex = ((rel.get("dex") or {}).get("data") or {}).get("id")
-            if str(dex) != PUMPSWAP_DEX:
+            if str(dex) not in allowed:
                 continue
             base = _strip_network(
-                ((rel.get("base_token") or {}).get("data") or {}).get("id"))
+                ((rel.get("base_token") or {}).get("data") or {}).get("id"), network)
             quote = _strip_network(
-                ((rel.get("quote_token") or {}).get("data") or {}).get("id"))
+                ((rel.get("quote_token") or {}).get("data") or {}).get("id"), network)
             if not base:
                 continue
             created = parse_iso_ts(attrs.get("pool_created_at"))
@@ -210,17 +267,21 @@ def parse_pools_payload(payload: dict, source: str,
                 continue
             if max_age_seconds > 0 and now - created > max_age_seconds:
                 continue
-            tx1h = (attrs.get("transactions") or {}).get("h1") or {}
+            txs = attrs.get("transactions") or {}
+            tx1h = txs.get("h1") or {}
+            tx5m = txs.get("m5") or {}
             swaps = _i(tx1h.get("buys")) + _i(tx1h.get("sells"))
+            swaps_5m = _i(tx5m.get("buys")) + _i(tx5m.get("sells"))
             vol = attrs.get("volume_usd") or {}
             pc = attrs.get("price_change_percentage") or {}
+            name = str(attrs.get("name") or "")
             out.append(PulsePool(
                 mint=base,
                 pool=str(attrs.get("address") or ""),
                 quote_mint=quote,
                 created_at=created,
-                name=str(attrs.get("name") or ""),
-                symbol=_symbol_from_name(attrs.get("name") or ""),
+                name=name,
+                symbol=_symbol_from_name(name),
                 source=source,
                 first_seen=now,
                 fdv_usd=_f(attrs.get("fdv_usd")),
@@ -229,6 +290,13 @@ def parse_pools_payload(payload: dict, source: str,
                 unique_traders_1h=_i(tx1h.get("unique_traders")),
                 price_change_1h=_f(pc.get("h1")),
                 price_change_5m=_f(pc.get("m5")),
+                market=str(market),
+                network=str(network),
+                dex=str(dex),
+                quote_symbol=_quote_symbol_from_name(name),
+                liquidity_usd=_f(attrs.get("reserve_in_usd")),
+                volume_5m=_f(vol.get("m5")),
+                swaps_5m=swaps_5m,
             ))
         except Exception as e:      # one malformed row must never kill a poll
             logger.debug(f"[Pulse] skip malformed pool row: {e}")
@@ -240,10 +308,16 @@ class GeckoPulseClient:
     """Minimal GeckoTerminal client (public API, no key, polite rate limit)."""
 
     def __init__(self, min_interval_s: float = GECKO_MIN_INTERVAL_S,
-                 timeout_s: float = 15.0):
+                 timeout_s: float = 15.0,
+                 *, network: str = NETWORK, dex_ids=None,
+                 market: str = "pumpfun"):
         self._min_interval = max(0.0, float(min_interval_s))
         self._timeout = float(timeout_s)
+        self.network = str(network or NETWORK)
+        self.dex_ids = tuple(str(d) for d in (dex_ids or (PUMPSWAP_DEX,)))
+        self.market = str(market or "pumpfun")
         self._last_call = 0.0
+        self._backoff_until = 0.0
         self._lock = asyncio.Lock()
         self.last_error = ""
         self.last_status = 0
@@ -252,6 +326,11 @@ class GeckoPulseClient:
 
     async def _get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
         async with self._lock:
+            if time.monotonic() < self._backoff_until:
+                self.last_status = 429
+                self.last_error = "backoff"
+                return None
+            _global_gecko_gate()
             wait = self._min_interval - (time.monotonic() - self._last_call)
             if wait > 0:
                 await asyncio.sleep(wait)
@@ -265,6 +344,10 @@ class GeckoPulseClient:
                         params=params or {},
                         headers={"Accept": "application/json"}) as r:
                     self.last_status = r.status
+                    if r.status == 429:
+                        # Shared-IP public quota is bursty; back off so a
+                        # 30-60 s poll loop cannot turn one 429 into a storm.
+                        self._backoff_until = time.monotonic() + 45.0
                     if r.status != 200:
                         self.last_error = f"HTTP {r.status}"
                         logger.info(f"[Pulse] geckoterminal {path} -> {r.status}")
@@ -278,13 +361,18 @@ class GeckoPulseClient:
                 logger.debug(f"[Pulse] geckoterminal {path} failed: {e}")
                 return None
 
-    async def new_pools(self, pages: int = 2, page: int = 0) -> list[PulsePool]:
-        """Newest pools across Solana, PumpSwap rows only.
+    # Public alias for venue adapters that need raw Gecko endpoints
+    # (trades / ohlcv / token metadata) with the same polite rate-limit slot.
+    async def get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
+        return await self._get(path, params)
 
-        Page 1 covers ~75 s of chain time (≈20 pools/page and pump.fun
-        launches dominate); page 2 catches a burst that pushed a PumpSwap
-        creation off page 1 between polls.  Also records creation-rate stats
-        for all DEXes (``last_new_pool_stats``) for the market-regime layer.
+    async def new_pools(self, pages: int = 2, page: int = 0) -> list[PulsePool]:
+        """Newest pools across this network, filtered to the adapter DEX ids.
+
+        Page 1 covers ~75 s of chain time (≈20 pools/page and launches
+        dominate); page 2 catches a burst that pushed a creation off page 1
+        between polls.  Also records creation-rate stats for all DEXes
+        (``last_new_pool_stats``) for the market-regime layer.
         """
         out: list[PulsePool] = []
         seen: set[str] = set()
@@ -293,9 +381,9 @@ class GeckoPulseClient:
                   else list(range(1, max(1, int(pages)) + 1)))
         stats = {"total_pools": 0, "pumpfun_pools": 0, "pumpswap_pools": 0,
                  "samples": 0, "_min_created": 0.0, "_max_created": 0.0}
-        for page in _pages:
+        for pg in _pages:
             payload = await self._get(
-                f"/networks/{NETWORK}/new_pools", {"page": str(page)})
+                f"/networks/{self.network}/new_pools", {"page": str(pg)})
             if not payload:
                 continue
             st = parse_creation_stats(payload)
@@ -309,7 +397,10 @@ class GeckoPulseClient:
                     cur = stats.get("_min_created" if agg is min else "_max_created", 0.0)
                     stats["_min_created" if agg is min else "_max_created"] = (
                         agg(cur, v) if cur > 0 else v)
-            for p in parse_pools_payload(payload, source="gecko_new_pool"):
+            for p in parse_pools_payload(
+                    payload, source="gecko_new_pool",
+                    network=self.network, dex_ids=self.dex_ids,
+                    market=self.market):
                 if p.mint in seen:
                     continue
                 seen.add(p.mint)
@@ -335,33 +426,56 @@ class GeckoPulseClient:
                              page: int = 1) -> list[PulsePool]:
         """Hot-board backfill (recovers movers missed by the live pulse)."""
         payload = await self._get(
-            f"/networks/{NETWORK}/trending_pools",
+            f"/networks/{self.network}/trending_pools",
             {"duration": duration, "page": str(max(1, int(page)))})
         if not payload:
             return []
         return parse_pools_payload(
             payload,
             source=f"gecko_trending_{duration}_p{max(1, int(page))}",
-            max_age_seconds=max_age_seconds)
+            max_age_seconds=max_age_seconds,
+            network=self.network, dex_ids=self.dex_ids, market=self.market)
 
     async def top_pools(self, sort: str = "h24_volume_usd_desc",
                         max_age_seconds: float = 6 * 3600.0,
                         page: int = 1) -> list[PulsePool]:
-        """Volume-ranked board — the broad "movers" universe.
-
-        ``/pools?sort=h24_volume_usd_desc`` lists the highest-24h-volume pools
-        across Solana (GeckoTerminal rejects h1/h6 volume sorts with 400).
-        Filtering by current pool age keeps the feed on recent migrations.
-        """
+        """Volume-ranked board — the broad "movers" universe."""
         payload = await self._get(
-            f"/networks/{NETWORK}/pools",
+            f"/networks/{self.network}/pools",
             {"sort": sort, "page": str(max(1, int(page)))})
         if not payload:
             return []
         return parse_pools_payload(
             payload,
             source=f"gecko_top_{sort}_p{max(1, int(page))}",
-            max_age_seconds=max_age_seconds)
+            max_age_seconds=max_age_seconds,
+            network=self.network, dex_ids=self.dex_ids, market=self.market)
+
+    async def pool_trades(self, pool_address: str, min_volume_usd: float = 0.0,
+                          limit: int = 300) -> list[dict]:
+        """Recent trades for one pool (newest-first rows with side/volume/tx)."""
+        payload = await self._get(
+            f"/networks/{self.network}/pools/{pool_address}/trades",
+            {"trade_volume_in_usd_greater_than": str(min_volume_usd),
+             "limit": str(int(limit))})
+        if not payload:
+            return []
+        return list(payload.get("data") or [])
+
+    async def pool_ohlcv(self, pool_address: str, timeframe: str = "minute",
+                         aggregate: int = 1, limit: int = 1000,
+                         before_timestamp: Optional[int] = None) -> list[list]:
+        """OHLCV bars for one pool (oldest → newest on return)."""
+        params = {"aggregate": str(int(aggregate)), "limit": str(int(limit))}
+        if before_timestamp is not None:
+            params["before_timestamp"] = str(int(before_timestamp))
+        payload = await self._get(
+            f"/networks/{self.network}/pools/{pool_address}/ohlcv/{timeframe}",
+            params)
+        if not payload:
+            return []
+        rows = ((payload.get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
+        return sorted(rows, key=lambda r: int(r[0]))
 
     async def close(self):
         if self._session is not None and not self._session.closed:

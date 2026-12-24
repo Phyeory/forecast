@@ -2877,6 +2877,30 @@ class StrategyEngineV2Adapter:
             self._warmup_bars = int(_warmup_val * 4)
         else:
             self._warmup_bars = int(_warmup_val)
+        # Optional explicit post-warmup entry floor (default 400 sub-states =
+        # 100 full candles).  EVM tapes are sparse; a lower floor lets short
+        # recordings become tradeable.  None preserves pumpfun behaviour.
+        _min_warmup_override = engine_kwargs.pop("v2_min_warmup_intakes", None)
+        self._v2_min_warmup_override = (
+            None if _min_warmup_override is None
+            else max(1, int(_min_warmup_override)))
+        if (self._v2_min_warmup_override is not None
+                and self._v2_min_warmup_override < self._warmup_bars):
+            self._warmup_bars = self._v2_min_warmup_override
+        # Macro-EMA entry gate (default ON for pumpfun; EVM defaults can set
+        # this to 0.0 when recalibrated / to make sparse tapes tradeable).
+        self._v2_ema_macro_entry_gate = float(
+            engine_kwargs.pop("v2_ema_macro_entry_gate", 1.0))
+        # Optional EVM/default horizon floor override: calibration's VR
+        # path can pin tau_max at its 10-bar floor on sparse tapes, where
+        # the Kramers escape probability over 10 bars never beats P_zero.
+        # None preserves pumpfun behaviour exactly.
+        _tau_override = engine_kwargs.pop("v2_tau_override", None)
+        try:
+            _tau_override = (None if _tau_override is None
+                             else float(_tau_override))
+        except (TypeError, ValueError):
+            _tau_override = None
 
         # Forward remaining kwargs into V2 config (the 16 free params +
         # themselves listed in strategyV2.md §2 require N_p, n_grid, etc.).
@@ -2901,6 +2925,12 @@ class StrategyEngineV2Adapter:
         # Build the V2 core engine.
         self.core = MemecoinStrategyEngine(v2_cfg)
         self.cfg = self.core.cfg
+        if _tau_override is not None and _tau_override > 0:
+            self.core.cfg["tau_max"] = float(_tau_override)
+            self.core._tau_default = float(_tau_override)
+            self.core._cfg_arr = _pack_cfg_kernels(self.core.cfg)
+            self.core._explicit_cfg_keys = frozenset(
+                set(self.core._explicit_cfg_keys) | {"tau_max"})
 
         # Exposed enum instance objects used by the pipeline.
         self.regime: _V1Regime = _V1Regime.IDLE
@@ -4064,7 +4094,10 @@ class StrategyEngineV2Adapter:
 
         # Belt-and-suspenders: never emit a signal during the warmup window
         # (100 full candles = 400 intra-candle sub-state intakes).
-        _min_warmup_intakes = max(self._warmup_bars, 400)
+        _floor = (self._v2_min_warmup_override
+                  if getattr(self, "_v2_min_warmup_override", None) is not None
+                  else 400)
+        _min_warmup_intakes = max(self._warmup_bars, int(_floor))
         if self.bar_count <= _min_warmup_intakes:
             v1_signal = _V1Signal.NONE
             self.exit_signal_reason = ""
@@ -4445,8 +4478,10 @@ class StrategyEngineV2Adapter:
         # Long-only: drift must be positive.
         if float(decision.get("direction", 0)) != 1:
             return False
-        # Macro trend gate (V1 contract).
-        if self.ema_macro_val is not None and c < self.ema_macro_val:
+        # Macro trend gate (V1 contract; toggleable for EVM tuning).
+        if (float(getattr(self, "_v2_ema_macro_entry_gate", 1.0)) > 0.0
+                and self.ema_macro_val is not None
+                and c < self.ema_macro_val):
             return False
         # iter05 leading-decay ENTRY BLOCK (toggleable).
         # Refuse new BUY entries while the EMA-smoothed posterior μ̇ has

@@ -15,3 +15,6 @@ solders>=0.21.0
 base58>=2.1.1
 yfinance>=0.2.0
 python-binance>=1.0.0
+# EVM market adapters (Base / Robinhood Chain / BSC)
+eth-account>=0.13.0
+eth-abi>=5.0.0

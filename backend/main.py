@@ -40,6 +40,7 @@ import newpairs_store
 from backtester import run_backtest, run_backtest_batch
 from holder_flow import HolderFlowMonitor, get_shared_monitor
 from session_calibrator import calibrate_async
+from markets import get_market, list_markets, market_specs
 
 logging.basicConfig(
     level=logging.INFO,
@@ -184,13 +185,14 @@ def _get_live_buy_size() -> Optional[float]:
 async def startup_load_live_key():
     pk = _load_backend_private_key()
     if pk:
-        try:
-            kp = keypair_from_private_key(pk)
+        pub = _derive_key_pubkey(pk)
+        if pub:
             app.state.lt_private_key = pk
             app.state.lt_wallet_connected = True
-            logger.info(f"[LIVE] Restored server-side private key for wallet {str(kp.pubkey())[:8]}…")
-        except Exception as e:
-            logger.warning(f"[LIVE] Saved private key file invalid: {e}")
+            logger.info(
+                f"[LIVE] Restored server-side private key for wallet {pub[:8]}…")
+        else:
+            logger.warning("[LIVE] Saved private key file invalid (Solana/EVM)")
 
 
 @app.get("/")
@@ -224,8 +226,33 @@ async def serve_js(filename: str):
     )
 
 
+def _session_key(market: Optional[str], mint: str) -> str:
+    """Registry key for a live session.
+
+    Native Pump.fun sessions keep the bare mint key (byte-identical legacy
+    lookups); every other market is namespaced ``<market>:<mint>`` so two
+    chains can never collide on an address.
+    """
+    mid = str(market or "pumpfun").strip() or "pumpfun"
+    m = str(mint or "")
+    return m if mid == "pumpfun" else f"{mid}:{m}"
+
+
+@app.get("/api/markets")
+async def markets_endpoint():
+    """Registered market pipelines (native pumpfun + self-registered adapters)."""
+    return JSONResponse({"markets": market_specs()})
+
+
 @app.get("/api/token/{mint}")
-async def token_info_endpoint(mint: str):
+async def token_info_endpoint(mint: str, market: str = Query(default="pumpfun")):
+    if (market or "pumpfun") != "pumpfun":
+        try:
+            info = await get_market(market).resolve(mint)
+        except Exception as e:
+            logger.warning(f"[LIVE] token resolve failed for market={market}: {e}")
+            info = None
+        return JSONResponse(info) if info else JSONResponse({"error": "not found"}, status_code=404)
     _, info = await resolve_input(mint)
     return JSONResponse(info) if info else JSONResponse({"error": "not found"}, status_code=404)
 
@@ -249,40 +276,63 @@ async def recorder_start(body: dict = Body(...)):
 
     mint = body.get("mint", "").strip()
     timeframe = body.get("timeframe", "1s")
+    market_id = str(body.get("market") or "pumpfun").strip() or "pumpfun"
+    pool_address = str(body.get("pool_address") or body.get("pool") or "").strip()
+    adapter = get_market(market_id) if market_id != "pumpfun" else None
     if not mint:
         return JSONResponse({"error": "mint is required"}, status_code=400)
     if timeframe not in TIMEFRAME_SECONDS:
         return JSONResponse({"error": f"Unknown timeframe: {timeframe}"}, status_code=400)
 
     for rec in _active_recorders.values():
-        if rec["mint"] == mint and rec["timeframe"] == timeframe:
+        if (rec["mint"] == mint and rec["timeframe"] == timeframe
+                and rec.get("market", "pumpfun") == market_id):
             return JSONResponse({"error": "Already recording this coin on this timeframe", "recording_id": rec["recording_id"]}, status_code=409)
 
     # Resolve token info (semaphore: avoid piling up parallel external calls)
+    real_mint, token_info = mint, None
     try:
         async with _resolve_sem:
-            real_mint, token_info = await asyncio.wait_for(
-                resolve_input(mint), timeout=20.0
-            )
+            if adapter is not None:
+                token_info = await asyncio.wait_for(
+                    adapter.resolve(mint, pool=pool_address), timeout=20.0)
+                real_mint = str((token_info or {}).get("mint") or mint)
+            else:
+                real_mint, token_info = await asyncio.wait_for(
+                    resolve_input(mint), timeout=20.0
+                )
     except asyncio.TimeoutError:
         logger.warning(f"[Recorder] resolve_input timed out for {mint[:8]} — using raw mint")
         real_mint, token_info = mint, None
     token_name = (token_info or {}).get("name", "")
     token_symbol = (token_info or {}).get("symbol", "")
+    if adapter is not None:
+        pool_address = pool_address or str((token_info or {}).get("pair_address") or "")
+    quote_symbol = (str((token_info or {}).get("quote_symbol") or "")
+                    or (adapter.spec.quote_symbol if adapter is not None else "SOL"))
 
-    rec_id = data_store.create_recording(real_mint, timeframe, token_name, token_symbol)
+    rec_id = data_store.create_recording(
+        real_mint, timeframe, token_name, token_symbol,
+        market=market_id,
+        network=(adapter.spec.chain if adapter is not None else "solana"),
+        pool_address=pool_address,
+        quote_symbol=quote_symbol,
+    )
     cancelled = asyncio.Event()
 
     async def _record():
-        live_source = (token_info or {}).get("_live_source", "pumpportal")
-        live_query = (token_info or {}).get("pair_address") or real_mint
-        if live_source == "solana_rpc" and (token_info or {}).get("pair_address"):
-            ws_client = PumpSwapRPCClient(live_query)
-        elif live_source == "dexscreener":
-            poll_seconds = 0.25 if timeframe in {"1s", "5s", "15s"} else 0.5
-            ws_client = DexScreenerPollClient(live_query, poll_seconds=poll_seconds)
+        if adapter is not None:
+            ws_client = adapter.stream_client(token_info or {}, timeframe)
         else:
-            ws_client = PumpFunWSClient(real_mint)
+            live_source = (token_info or {}).get("_live_source", "pumpportal")
+            live_query = (token_info or {}).get("pair_address") or real_mint
+            if live_source == "solana_rpc" and (token_info or {}).get("pair_address"):
+                ws_client = PumpSwapRPCClient(live_query)
+            elif live_source == "dexscreener":
+                poll_seconds = 0.25 if timeframe in {"1s", "5s", "15s"} else 0.5
+                ws_client = DexScreenerPollClient(live_query, poll_seconds=poll_seconds)
+            else:
+                ws_client = PumpFunWSClient(real_mint)
 
         aggregator = CandleAggregator(timeframe)
         last_candle_time = None
@@ -290,39 +340,47 @@ async def recorder_start(body: dict = Body(...)):
         # ── Holder-flow monitor (records dev/insider wallet sells) ────────
         # Shared process-wide monitor — one GMGN poller regardless of how many
         # recordings/sessions are active (iter36 rate-limit fix).
-        holder_monitor = get_shared_monitor()
-        await holder_monitor.start()
-        # pool_address (iter66) lets the realtime on-chain watcher resolve the
-        # dev wallet from the PumpSwap pool account — no GMGN involved.
-        _hf_pool = (token_info or {}).get("pair_address") \
-            if live_source == "solana_rpc" else None
-        holder_monitor.watch_token(real_mint, recording_id=rec_id,
-                                   pool_address=_hf_pool)
-        # Consume events from the queue so it doesn't fill up
-        async def _consume_holder_events():
-            while not cancelled.is_set():
-                try:
-                    event = await asyncio.wait_for(
-                        holder_monitor.event_queue.get(), timeout=1.0
-                    )
-                    # Event is already persisted to DB by the monitor itself
-                    logger.debug(
-                        f"[Recorder] Holder-flow event: {event.mint[:8]} "
-                        f"{event.side} ${event.amount_usd:.2f} "
-                        f"tag={event.tag or 'unknown'}"
-                    )
-                except asyncio.TimeoutError:
-                    continue
-                except asyncio.CancelledError:
-                    break
-        holder_consumer_task = asyncio.create_task(_consume_holder_events())
+        holder_monitor = get_shared_monitor() if adapter is None else None
+        holder_consumer_task = None
+        if holder_monitor is not None:
+            await holder_monitor.start()
+            # pool_address (iter66) lets the realtime on-chain watcher resolve
+            # the dev wallet from the PumpSwap pool account — no GMGN involved.
+            _hf_pool = (token_info or {}).get("pair_address") \
+                if live_source == "solana_rpc" else None
+            holder_monitor.watch_token(real_mint, recording_id=rec_id,
+                                       pool_address=_hf_pool)
+            # Consume events from the queue so it doesn't fill up
+            async def _consume_holder_events():
+                while not cancelled.is_set():
+                    try:
+                        event = await asyncio.wait_for(
+                            holder_monitor.event_queue.get(), timeout=1.0
+                        )
+                        # Event is already persisted to DB by the monitor itself
+                        logger.debug(
+                            f"[Recorder] Holder-flow event: {event.mint[:8]} "
+                            f"{event.side} ${event.amount_usd:.2f} "
+                            f"tag={event.tag or 'unknown'}"
+                        )
+                    except asyncio.TimeoutError:
+                        continue
+                    except asyncio.CancelledError:
+                        break
+            holder_consumer_task = asyncio.create_task(_consume_holder_events())
 
         # Seed with historical candles (also throttled)
         try:
             async with _resolve_sem:
-                hist = await asyncio.wait_for(
-                    get_historical_candles(real_mint, timeframe), timeout=15.0
-                )
+                if adapter is not None:
+                    hist = await asyncio.wait_for(
+                        adapter.historical_candles(token_info or {}, timeframe),
+                        timeout=15.0,
+                    )
+                else:
+                    hist = await asyncio.wait_for(
+                        get_historical_candles(real_mint, timeframe), timeout=15.0
+                    )
         except asyncio.TimeoutError:
             logger.warning(f"[Recorder] get_historical_candles timed out for {real_mint[:8]}")
             hist = []
@@ -376,9 +434,11 @@ async def recorder_start(body: dict = Body(...)):
                 last_candle_time = ct
         finally:
             ws_client.stop()
-            holder_monitor.unwatch_token(real_mint)
-            await holder_monitor.stop()
-            holder_consumer_task.cancel()
+            if holder_monitor is not None:
+                holder_monitor.unwatch_token(real_mint)
+                await holder_monitor.stop()
+            if holder_consumer_task is not None:
+                holder_consumer_task.cancel()
             data_store.stop_recording(rec_id)
             logger.info(f"[Recorder] Stopped recording {rec_id}")
 
@@ -389,6 +449,8 @@ async def recorder_start(body: dict = Body(...)):
         "token_name": token_name,
         "token_symbol": token_symbol,
         "timeframe": timeframe,
+        "market": market_id,
+        "quote_symbol": quote_symbol,
         "task": task,
         "cancelled": cancelled,
     }
@@ -400,6 +462,8 @@ async def recorder_start(body: dict = Body(...)):
         "token_name": token_name,
         "token_symbol": token_symbol,
         "timeframe": timeframe,
+        "market": market_id,
+        "quote_symbol": quote_symbol,
     })
 
 
@@ -435,6 +499,8 @@ async def recorder_status():
             "token_name": rec.get("token_name", ""),
             "token_symbol": rec.get("token_symbol", ""),
             "timeframe": rec["timeframe"],
+            "market": rec.get("market", "pumpfun"),
+            "quote_symbol": rec.get("quote_symbol", "SOL"),
             "candle_count": db_rec["candle_count"] if db_rec else 0
         })
 
@@ -725,6 +791,7 @@ async def chart_ws(
     priority_fee: float = Query(default=0.0001),
     bribe_fee: float = Query(default=0.0),
     engine_version: int = Query(default=1),
+    market: str = Query(default="pumpfun"),
 ):
     # Guard: reject reserved path segments that have dedicated routes.
     # FastAPI matches /ws/{mint} before /ws/live because the wildcard is
@@ -745,16 +812,23 @@ async def chart_ws(
         return
 
     await websocket.accept()
-    logger.info(f"Connect  input={mint[:8]}…  tf={timeframe}")
+    market_id = str(market or "pumpfun").strip() or "pumpfun"
+    adapter = get_market(market_id) if market_id != "pumpfun" else None
+    logger.info(f"Connect  input={mint[:8]}…  tf={timeframe}  market={market_id}")
 
     # Resolve the user input (token mint or pair address) to the actual token mint
     # Use the global semaphore so N parallel dashboard connects don't all hit the
     # external APIs simultaneously (which causes connection timeouts).
     try:
         async with _resolve_sem:
-            real_mint, token_info = await asyncio.wait_for(
-                resolve_input(mint), timeout=20.0
-            )
+            if adapter is not None:
+                token_info = await asyncio.wait_for(
+                    adapter.resolve(mint), timeout=20.0)
+                real_mint = str((token_info or {}).get("mint") or mint)
+            else:
+                real_mint, token_info = await asyncio.wait_for(
+                    resolve_input(mint), timeout=20.0
+                )
     except asyncio.TimeoutError:
         logger.warning(f"resolve_input timed out for {mint[:8]} — using raw mint")
         real_mint, token_info = mint, None
@@ -763,7 +837,9 @@ async def chart_ws(
 
     live_source = (token_info or {}).get("_live_source", "pumpportal")
     live_query = (token_info or {}).get("pair_address") or real_mint
-    if live_source == "solana_rpc" and (token_info or {}).get("pair_address"):
+    if adapter is not None:
+        ws_client = adapter.stream_client(token_info or {}, timeframe)
+    elif live_source == "solana_rpc" and (token_info or {}).get("pair_address"):
         logger.info(f"Live source Solana RPC  pair={live_query[:8]}…")
         ws_client = PumpSwapRPCClient(live_query)
     elif live_source == "dexscreener":
@@ -925,7 +1001,8 @@ async def chart_ws(
         # If the primary client stopped without producing any trades, it likely
         # means the token is non-migrated (no PumpSwap pool). Fall back to
         # PumpPortal WebSocket which handles bonding-curve tokens.
-        if not got and not cancelled.is_set() and not isinstance(ws_client, PumpFunWSClient):
+        if (adapter is None and not got and not cancelled.is_set()
+                and not isinstance(ws_client, PumpFunWSClient)):
             logger.warning(
                 f"Primary client yielded no trades — falling back to PumpPortal for {real_mint[:8]}…"
             )
@@ -979,7 +1056,7 @@ async def chart_ws(
 # any browser tab.  Tabs attach as viewers over /ws/live/{mint}; closing a tab
 # only detaches that viewer.  A session ends when it is explicitly stopped
 # (POST /api/live/stop, the ⏹ Stop button) or a safety stop fires.
-_active_live_traders: dict[str, "_LiveSession"] = {}   # keyed by token mint
+_active_live_traders: dict[str, "_LiveSession"] = {}   # keyed by _session_key(market, mint)
 _live_session_lock = asyncio.Lock()
 # One in-flight creation task per mint.  Autofeed's server-side spawn and the
 # browser's own /ws/live connect race on every fed token; both must wait on
@@ -1069,7 +1146,10 @@ class _LiveSession:
                  engine_version: int = 2,
                  extra_traders: Optional[list[LiveTrader]] = None,
                  engine_versions: Optional[list[int]] = None,
-                 creator: str = ""):
+                 creator: str = "",
+                 market: str = "pumpfun",
+                 adapter=None,
+                 quote_symbol: str = "SOL"):
         self.real_mint = real_mint
         self.creator = creator
         self.token_name = token_name
@@ -1077,6 +1157,12 @@ class _LiveSession:
         self.timeframe = timeframe
         self.trader = trader
         self.token_info = token_info
+        # Multi-market provenance: market id selects stream/recording/caps;
+        # adapter is the MarketAdapter for non-native venues (None = native
+        # Pump.fun path, byte-identical legacy behaviour).
+        self.market = str(market or "pumpfun")
+        self.adapter = adapter if self.market != "pumpfun" else None
+        self.quote_symbol = quote_symbol or (self.adapter.spec.quote_symbol if self.adapter else "SOL")
         # iter77 multi-engine fleet: `traders[0]` is the primary (back-compat
         # `self.trader`); extra_traders are sibling engines on the SAME
         # wallet/stream, each with its own engine + position + journal, sized
@@ -1175,7 +1261,9 @@ class _LiveSession:
         # Resolve live data source
         live_source = token_info.get("_live_source", "pumpportal")
         live_query = token_info.get("pair_address") or real_mint
-        if live_source == "solana_rpc" and token_info.get("pair_address"):
+        if self.market != "pumpfun" and self.adapter is not None:
+            ws_client = self.adapter.stream_client(token_info, timeframe)
+        elif live_source == "solana_rpc" and token_info.get("pair_address"):
             ws_client = PumpSwapRPCClient(live_query)
         elif live_source == "dexscreener":
             poll_seconds = 0.25 if timeframe in {"1s", "5s", "15s"} else 0.5
@@ -1225,6 +1313,9 @@ class _LiveSession:
             fire far later than the backtester (which sees events at their exact
             on-chain timestamp)."""
             while not _hf_stop.is_set():
+                if holder_monitor is None:
+                    await asyncio.sleep(0.5)
+                    continue
                 try:
                     if rec_id is not None:
                         _new = data_store.get_holder_flow_since(rec_id, _hf_last_id["id"])
@@ -1267,14 +1358,19 @@ class _LiveSession:
                         pass
 
         try:
-            holder_monitor = get_shared_monitor()
-            await holder_monitor.start()
+            # Holder-flow monitoring is a Solana-specific enrichment layer;
+            # non-native market adapters have no holder_flow events (their
+            # backtests also run with an empty holder-flow stream → parity).
+            holder_monitor = (get_shared_monitor() if self.market == "pumpfun" else None)
+            if holder_monitor is not None:
+                await holder_monitor.start()
             # pool_address (iter66) lets the realtime on-chain watcher resolve
             # the dev wallet from the PumpSwap pool account — no GMGN involved.
             _hf_pool = token_info.get("pair_address") \
                 if live_source == "solana_rpc" else None
-            holder_monitor.watch_token(real_mint, recording_id=rec_id,
-                                       pool_address=_hf_pool)
+            if holder_monitor is not None:
+                holder_monitor.watch_token(real_mint, recording_id=rec_id,
+                                           pool_address=_hf_pool)
             # Pre-load any holder_flow events already persisted for this
             # recording (e.g. from a prior session on the same token, or events
             # the monitor captured before the session started).  This matches
@@ -1292,7 +1388,8 @@ class _LiveSession:
                     except AttributeError:
                         pass  # V1 engine has no holder-flow surface
             _hf_last_id["id"] = max((r["id"] for r in _existing_hf), default=0)
-            _hf_pump_task = asyncio.ensure_future(_holder_flow_pump())
+            if holder_monitor is not None:
+                _hf_pump_task = asyncio.ensure_future(_holder_flow_pump())
 
 
             # ── No-motion idle-session terminator ───────────────────────────
@@ -1353,9 +1450,15 @@ class _LiveSession:
             # ── Historical warm-up (seeds the recording + the engine) ────────
             try:
                 async with _resolve_sem:
-                    hist = await asyncio.wait_for(
-                        get_historical_candles(real_mint, timeframe), timeout=15.0
-                    )
+                    if self.market != "pumpfun" and self.adapter is not None:
+                        hist = await asyncio.wait_for(
+                            self.adapter.historical_candles(
+                                token_info, timeframe), timeout=15.0
+                        )
+                    else:
+                        hist = await asyncio.wait_for(
+                            get_historical_candles(real_mint, timeframe), timeout=15.0
+                        )
             except asyncio.TimeoutError:
                 logger.warning(f"[LIVE] get_historical_candles timed out for {real_mint[:8]}")
                 hist = []
@@ -1554,11 +1657,16 @@ class _LiveSession:
             async def stream_live():
                 got = await _process_stream(ws_client)
                 if not got and not self.cancelled.is_set() and not isinstance(ws_client, PumpFunWSClient):
-                    fallback = PumpFunWSClient(real_mint)
-                    try:
-                        await _process_stream(fallback)
-                    finally:
-                        fallback.stop()
+                    if self.market != "pumpfun":
+                        fallback = (self.adapter.fallback_stream_client(token_info, timeframe)
+                                    if self.adapter is not None else None)
+                    else:
+                        fallback = PumpFunWSClient(real_mint)
+                    if fallback is not None:
+                        try:
+                            await _process_stream(fallback)
+                        finally:
+                            fallback.stop()
 
             async def _shutdown():
                 await self.cancelled.wait()
@@ -1650,14 +1758,17 @@ class _LiveSession:
                 _fleet_stats["engines"].append({"engine_version": ev, "stats": _s})
             _completed_live_sessions.append({
                 "mint": real_mint,
+                "market": self.market,
+                "quote_symbol": self.quote_symbol,
                 "token_name": self.token_name,
                 "token_symbol": self.token_symbol,
                 "stats": _fleet_stats,
                 "rec_id": rec_id,
                 "ended_at": time.time(),
             })
-            if _active_live_traders.get(real_mint) is self:
-                del _active_live_traders[real_mint]
+            _key = _session_key(self.market, real_mint)
+            if _active_live_traders.get(_key) is self:
+                del _active_live_traders[_key]
             logger.info(
                 f"[LIVE] Session ended  mint={real_mint[:8]}…  reason={self.stop_reason or 'session_ended'}"
             )
@@ -2103,11 +2214,12 @@ async def live_status():
         total_rent += st.get("total_rent_sol", 0.0)
 
     # 2. Active sessions
-    for mint, session in _active_live_traders.items():
+    for _skey, session in _active_live_traders.items():
         trader: LiveTrader = session.trader
         st = trader.stats.to_dict()
-        if mint:
-            seen_mints.add(mint)
+        mint = session.real_mint
+        if _skey:
+            seen_mints.add(_skey)
         total_pnl += st.get("total_pnl_sol", 0.0)
         winning_trades += st.get("winning_trades", 0)
         losing_trades += st.get("losing_trades", 0)
@@ -2132,6 +2244,9 @@ async def live_status():
             "stats": st,
             "current_trade": trader.current_trade.to_dict() if trader.current_trade else None,
             "trade_count": len(trader.trade_history),
+            "market": getattr(session, "market", "pumpfun"),
+            "quote_symbol": getattr(session, "quote_symbol", "SOL"),
+            "pool_address": str((session.token_info or {}).get("pair_address") or ""),
         })
 
     win_rate = (winning_trades / total_trades * 100.0) if total_trades > 0 else 0.0
@@ -2276,8 +2391,9 @@ async def portfolio_status():
     positions = []
     unrealized_pnl = 0.0
     seen_mints = set()
-    for mint, session in _active_live_traders.items():
-        seen_mints.add(mint)
+    for _skey, session in _active_live_traders.items():
+        mint = session.real_mint
+        seen_mints.add(_skey)
         trader = session.trader
         ct = trader.current_trade
         if ct is None:
@@ -2290,6 +2406,8 @@ async def portfolio_status():
         unrealized_pnl += upnl
         positions.append({
             "mint": mint,
+            "market": getattr(session, "market", "pumpfun"),
+            "quote_symbol": getattr(session, "quote_symbol", "SOL"),
             "token_name": session.token_name,
             "token_symbol": session.token_symbol,
             "size_sol": ct.size_sol,
@@ -2390,7 +2508,11 @@ async def portfolio_status():
 @app.post("/api/live/stop")
 async def live_stop(body: dict = Body(...)):
     mint = body.get("mint", "").strip()
-    session = _active_live_traders.get(mint)
+    market = str(body.get("market") or "pumpfun").strip() or "pumpfun"
+    session = _active_live_traders.get(_session_key(market, mint))
+    if session is None and market == "pumpfun":
+        # Legacy callers may send a key that already includes a market prefix.
+        session = _active_live_traders.get(mint)
     if not mint or session is None:
         return JSONResponse({"error": "No active trader for this mint"}, status_code=404)
     # Signals the session runner to stop.  The runner performs the emergency
@@ -2522,6 +2644,10 @@ async def _get_or_create_live_session(
     token_info: Optional[dict] = None,
     reserved_spawn: bool = False,
     creator: str = "",
+    market: str = "pumpfun",
+    network: str = "",
+    pool_address: str = "",
+    quote_symbol: str = "",
 ) -> tuple[Optional["_LiveSession"], bool]:
     """Get an existing server-side live session or create a new one.
 
@@ -2539,7 +2665,16 @@ async def _get_or_create_live_session(
     callers for the SAME mint share ONE creation task (autofeed server spawn
     races the browser's own connect on every fed token).
     """
-    session = _active_live_traders.get(real_mint)
+    market_id = str(market or "pumpfun").strip() or "pumpfun"
+    adapter = None
+    if market_id != "pumpfun":
+        try:
+            adapter = get_market(market_id)
+        except KeyError:
+            logger.warning(f"[LIVE] Unknown market {market_id!r} for {real_mint[:8]}…")
+            return None, False
+    skey = _session_key(market_id, real_mint)
+    session = _active_live_traders.get(skey)
     if session is not None and not session.cancelled.is_set():
         return session, False
 
@@ -2570,7 +2705,10 @@ async def _get_or_create_live_session(
         return None, False
 
     try:
-        keypair = keypair_from_private_key(key_str)
+        if adapter is not None:
+            keypair = adapter.create_signer(key_str)
+        else:
+            keypair = keypair_from_private_key(key_str)
     except Exception as e:
         logger.warning(f"[LIVE] Invalid private key for session creation: {e}")
         return None, False
@@ -2585,17 +2723,40 @@ async def _get_or_create_live_session(
     if token_info is None or not token_name:
         try:
             async with _resolve_sem:
-                real_mint, fetched_info = await asyncio.wait_for(
-                    resolve_input(real_mint), timeout=20.0
-                )
-                token_info = token_info or fetched_info
-        except Exception:
-            pass
+                if adapter is not None:
+                    # GeckoTerminal token-pools + DexScreener + RPC metadata;
+                    # may queue behind the shared-host Gecko rate gate.
+                    fetched_info = await asyncio.wait_for(
+                        adapter.resolve(real_mint, pool=pool_address), timeout=60.0)
+                    if fetched_info:
+                        token_info = token_info or fetched_info
+                        real_mint = str(fetched_info.get("mint") or real_mint)
+                else:
+                    real_mint, fetched_info = await asyncio.wait_for(
+                        resolve_input(real_mint), timeout=20.0
+                    )
+                    token_info = token_info or fetched_info
+        except Exception as e:
+            if adapter is not None:
+                logger.warning(
+                    f"[LIVE] {market_id} resolve failed for {real_mint[:8]}… "
+                    f"({type(e).__name__}: {e})")
 
     token_name = token_name or (token_info or {}).get("name", "")
     token_symbol = token_symbol or (token_info or {}).get("symbol", "")
+    if adapter is not None:
+        # Canonical pool/quote metadata is adapter-supplied; stamp market so
+        # stream / recording / session payloads agree.
+        token_info = dict(token_info or {})
+        token_info.setdefault("mint", real_mint)
+        token_info.setdefault("market", market_id)
+        token_info.setdefault("chain", adapter.spec.chain)
+        pool_address = pool_address or str(token_info.get("pair_address") or "")
+        quote_symbol = (quote_symbol or str(token_info.get("quote_symbol") or "")
+                        or adapter.spec.quote_symbol)
 
-    session = _active_live_traders.get(real_mint)
+    skey = _session_key(market_id, real_mint)
+    session = _active_live_traders.get(skey)
     if session is not None and not session.cancelled.is_set():
         return session, False
 
@@ -2608,7 +2769,8 @@ async def _get_or_create_live_session(
     # PumpSwap pool, so a DexScreener resolution is a transient pair-lookup
     # failure: retry once, then refuse the spawn instead of recording a dead
     # tape.  Interactive starts are never refused here.
-    if reserved_spawn and (token_info or {}).get("_live_source") == "dexscreener":
+    if reserved_spawn and adapter is None and \
+            (token_info or {}).get("_live_source") == "dexscreener":
         try:
             async with _resolve_sem:
                 _, retry_info = await asyncio.wait_for(
@@ -2627,7 +2789,7 @@ async def _get_or_create_live_session(
     # The creation task is NOT cancelled when the requesting socket goes away
     # (shield): a browser that closes mid-calibration must not abort the
     # autofeed's server-side spawn, and vice versa.
-    inflight = _session_create_inflight.get(real_mint)
+    inflight = _session_create_inflight.get(skey)
     if inflight is not None:
         return await asyncio.shield(inflight)
 
@@ -2672,11 +2834,15 @@ async def _get_or_create_live_session(
         token_symbol=token_symbol,
         token_info=token_info,
         creator=creator,
+        market=market_id,
+        network=network or (adapter.spec.chain if adapter is not None else "solana"),
+        pool_address=pool_address,
+        quote_symbol=quote_symbol,
     ))
-    _session_create_inflight[real_mint] = inflight
+    _session_create_inflight[skey] = inflight
 
-    def _finish(t: asyncio.Task, _mint: str = real_mint) -> None:
-        _session_create_inflight.pop(_mint, None)
+    def _finish(t: asyncio.Task, _key: str = skey, _mint: str = real_mint) -> None:
+        _session_create_inflight.pop(_key, None)
         if not t.cancelled():
             exc = t.exception()  # consume; logged at the raise site
             if exc is not None:
@@ -2713,6 +2879,10 @@ async def _create_live_session(
     token_symbol: str,
     token_info: Optional[dict],
     creator: str = "",
+    market: str = "pumpfun",
+    network: str = "",
+    pool_address: str = "",
+    quote_symbol: str = "",
 ) -> tuple[Optional["_LiveSession"], bool]:
     """Slow half of session creation: fleet setup → calibration → register.
 
@@ -2720,8 +2890,11 @@ async def _create_live_session(
     calibration (the 20–60 s on-chain fetch) runs outside it so sessions on
     different mints start in parallel.
     """
+    market_id = str(market or "pumpfun").strip() or "pumpfun"
+    adapter = get_market(market_id) if market_id != "pumpfun" else None
+    skey = _session_key(market_id, real_mint)
     # Last-moment race re-check (a sibling creation may have registered).
-    session = _active_live_traders.get(real_mint)
+    session = _active_live_traders.get(skey)
     if session is not None and not session.cancelled.is_set():
         return session, False
 
@@ -2771,6 +2944,17 @@ async def _create_live_session(
         # with stale physics (Sep-29 divergence, 8/13 coefficients).
         # Production backtests calibrate from `{}` — live now does too.
         # Policy knobs (delays, gates, gain_retrace_arm_pct) untouched.
+        # Venue-specific engine defaults (e.g. EVM cost model) sit below
+        # explicit dashboard/calibration params; backtester merges the same
+        # adapter defaults so live and replay start from identical physics.
+        if adapter is not None:
+            _ed = getattr(adapter, "engine_defaults", None)
+            if callable(_ed):
+                try:
+                    for _k, _v in (_ed() or {}).items():
+                        primary_kwargs.setdefault(_k, _v)
+                except Exception as _e:
+                    logger.debug("[Calibration] engine_defaults merge failed: %s", _e)
         _primary_kwargs, _stripped = strip_stale_sde_echo(primary_kwargs)
         # persist_result=True: this is the LIVE resolution — the raw
         # layer output is snapshotted into calibration_init_cache under
@@ -2781,10 +2965,18 @@ async def _create_live_session(
         # (see _calibration_gate) — the fetch is the expensive, rate-limited
         # part; everything around it stays concurrent.
         async with _calibration_gate():
-            primary_kwargs, calibration_audit = await initialize_calibration(
-                str(real_mint), calibration_started_at, _primary_kwargs,
-                persist_result=True,
-            )
+            if adapter is not None:
+                # Market adapters persist their own pre-session history (e.g.
+                # GeckoTerminal OHLCV → mint_history_candles) before the same
+                # calibration ladder runs — live≡BT snapshot semantics hold.
+                primary_kwargs, calibration_audit = await adapter.calibrate(
+                    str(real_mint), calibration_started_at, _primary_kwargs,
+                    token_info=token_info or {}, persist_result=True)
+            else:
+                primary_kwargs, calibration_audit = await initialize_calibration(
+                    str(real_mint), calibration_started_at, _primary_kwargs,
+                    persist_result=True,
+                )
         # 2026-12-04 / 2026-12-08 (user directive): live V2 may NOT trade a
         # token on the cross-population prior or on defaults.  This is a LIVE
         # POLICY, not a dashboard-switchable knob: a stale browser mirror can
@@ -2847,9 +3039,12 @@ async def _create_live_session(
     if priority_fee_microlamports is None:
         priority_fee_microlamports = int(
             _live_settings.get("priority_fee_microlamports", 100_000))
+    exec_adapter = (adapter.execution_adapter(keypair, token_info or {}, {})
+                    if adapter is not None else None)
     live_trader = LiveTrader(
         token_mint=real_mint,
         keypair=keypair,
+        exec_adapter=exec_adapter,
         buy_size_sol=buy_size / n_engines,
         slippage_bps=slippage_bps,
         buy_slippage_bps=buy_slippage_bps,
@@ -2873,6 +3068,7 @@ async def _create_live_session(
         extra_traders.append(LiveTrader(
             token_mint=real_mint,
             keypair=keypair,
+            exec_adapter=exec_adapter,
             buy_size_sol=buy_size / n_engines,
             slippage_bps=slippage_bps,
             buy_slippage_bps=buy_slippage_bps,
@@ -2901,11 +3097,29 @@ async def _create_live_session(
         extra_traders=extra_traders,
         engine_versions=all_versions,
         creator=creator,
+        market=market_id,
+        adapter=adapter,
+        quote_symbol=quote_symbol or str((token_info or {}).get("quote_symbol") or "")
+                     or (adapter.spec.quote_symbol if adapter is not None else "SOL"),
     )
 
+    # Data-collection opt-in only: production leaves quiet-tape stops
+    # disabled (default 0.0).  Isolated research runs may set e.g. 900 to
+    # release slots held by a dead post-launch tape.
+    _nts = os.environ.get("PUMPCHART_NO_TRADE_STOP_SECONDS")
+    if _nts:
+        try:
+            session.no_trade_stop_seconds = max(0.0, float(_nts))
+        except (TypeError, ValueError):
+            pass
     session.rec_id = data_store.create_recording(
         real_mint, timeframe, token_name, token_symbol,
         started_at=calibration_started_at,
+        market=market_id,
+        network=network or (adapter.spec.chain if adapter is not None else "solana"),
+        pool_address=pool_address or str((token_info or {}).get("pair_address") or ""),
+        quote_symbol=(quote_symbol or str((token_info or {}).get("quote_symbol") or "")
+                      or (adapter.spec.quote_symbol if adapter is not None else "SOL")),
     )
     session.calibration_audit = calibration_audit
     _active_live_recording_ids.add(session.rec_id)
@@ -2917,16 +3131,19 @@ async def _create_live_session(
 
     # ── register atomically (fast; never held across calibration) ─────
     async with _live_session_lock:
-        existing = _active_live_traders.get(real_mint)
+        existing = _active_live_traders.get(skey)
         if existing is not None and not existing.cancelled.is_set():
             return existing, False
-        _active_live_traders[real_mint] = session
+        _active_live_traders[skey] = session
     session.task = asyncio.create_task(session.run())
     # Post-feed safety net: kill sessions whose own tape shows a rug/bot
-    # fingerprint (does not affect clean recordings).
-    _tw = asyncio.create_task(_tape_tripwire(session, session.rec_id))
-    _TRIPWIRE_TASKS.add(_tw)
-    _tw.add_done_callback(_TRIPWIRE_TASKS.discard)
+    # fingerprint (does not affect clean recordings).  Native Pump.fun rules
+    # are SOL-denominated; a non-native adapter opts in with its own
+    # analyze_tape hook via tape_tripwire_enabled().
+    if adapter is None or adapter.tape_tripwire_enabled():
+        _tw = asyncio.create_task(_tape_tripwire(session, session.rec_id))
+        _TRIPWIRE_TASKS.add(_tw)
+        _tw.add_done_callback(_TRIPWIRE_TASKS.discard)
     return session, True
 
 
@@ -3083,6 +3300,10 @@ async def _spawn_autofeed_session(cand: Candidate, pk: str, buy_size: float):
                 timeframe="1s",
                 reserved_spawn=True,
                 creator=cand.creator or "",
+                market=getattr(cand, "market", "pumpfun") or "pumpfun",
+                network=getattr(cand, "network", "") or "",
+                pool_address=getattr(cand, "pool_address", "") or "",
+                quote_symbol=getattr(cand, "quote_symbol", "") or "",
             )
         if not created and session is None:
             _autofeed_spawn_failed += 1
@@ -3091,7 +3312,9 @@ async def _spawn_autofeed_session(cand: Candidate, pk: str, buy_size: float):
                 f"at capacity or refused (see [LIVE] warning above)")
             # Release the mint instead of booking it as fed: a transient
             # refusal must not burn it for `dedupe_recent_hours`.
-            _autofeed.note_spawn_refused(cand.mint, "not_started")
+            _cand_key = (cand.mint if getattr(cand, "market", "pumpfun") in ("", "pumpfun")
+                         else f"{cand.market}:{cand.mint}")
+            _autofeed.note_spawn_refused(_cand_key, "not_started")
         if created:
             _autofeed_sessions_started += 1
             logger.info(f"[AutoFeed] Auto-started server-side session for ${cand.symbol} ({cand.mint[:8]}…)")
@@ -3105,6 +3328,9 @@ async def _spawn_autofeed_session(cand: Candidate, pk: str, buy_size: float):
                     q.put_nowait({
                         "type": "session_started",
                         "mint": session.real_mint,
+                        "market": getattr(session, "market", "pumpfun"),
+                        "quote_symbol": getattr(session, "quote_symbol", "SOL"),
+                        "pool_address": str((session.token_info or {}).get("pair_address") or ""),
                         "token_name": session.token_name,
                         "token_symbol": session.token_symbol,
                         "timeframe": session.timeframe,
@@ -3125,7 +3351,9 @@ async def _spawn_autofeed_session(cand: Candidate, pk: str, buy_size: float):
             _msg = str(e)
             _reason = ("mint_history_required" if "mint_history_required" in _msg
                        else type(e).__name__)
-            _autofeed.note_spawn_refused(cand.mint, _reason)
+            _cand_key = (cand.mint if getattr(cand, "market", "pumpfun") in ("", "pumpfun")
+                         else f"{cand.market}:{cand.mint}")
+            _autofeed.note_spawn_refused(_cand_key, _reason)
         except Exception:
             pass
     finally:
@@ -3142,6 +3370,8 @@ async def autofeed_status():
     snap["spawn_dropped_stale"] = _autofeed_spawn_dropped_stale
     snap["spawn_failed"] = _autofeed_spawn_failed
     snap["sessions_started"] = _autofeed_sessions_started
+    snap["plugin"] = _autofeed.plugin_status()
+    snap["markets"] = market_specs()
     # Wallet-gate exposed for the frontend toggle state
     pk = getattr(app.state, "lt_private_key", "") or _load_backend_private_key()
     snap["wallet_connected"] = bool(pk) or getattr(app.state, "lt_wallet_connected", False)
@@ -3153,6 +3383,9 @@ async def autofeed_config(body: dict = Body(...)):
     """Hot-update any config keys (e.g. poll_seconds, min_mcap_usd, gmgn_timeframe).
     Does NOT honor `enabled` here — use /api/autofeed/start + /stop for that gate."""
     safe = {k: v for k, v in body.items() if k != "enabled"}
+    if isinstance(safe.get("enabled_markets"), str):
+        safe["enabled_markets"] = [
+            s.strip() for s in safe["enabled_markets"].split(",") if s.strip()]
     changed = _autofeed.set_config(safe)
     return JSONResponse({"status": "updated", "changed": changed, "snapshot": _autofeed.snapshot()})
 
@@ -3597,6 +3830,26 @@ async def newpairs_session_ws(
         )
 
 
+def _derive_key_pubkey(pk: str) -> str:
+    """Wallet address for a stored key — Solana base58 or EVM 0x hex."""
+    pk = str(pk or "").strip()
+    if not pk:
+        return ""
+    try:
+        return str(keypair_from_private_key(pk).pubkey())
+    except Exception:
+        pass
+    try:
+        from eth_account import Account
+        raw = pk[2:] if pk.lower().startswith("0x") else pk
+        if len(raw) == 64:
+            int(raw, 16)  # must be hex
+            return Account.from_key("0x" + raw).address
+    except Exception:
+        pass
+    return ""
+
+
 @app.get("/api/live/private_key")
 async def live_get_private_key():
     """Get the current wallet connection status and public key."""
@@ -3604,12 +3857,7 @@ async def live_get_private_key():
     if pk and not getattr(app.state, "lt_private_key", ""):
         app.state.lt_private_key = pk
         app.state.lt_wallet_connected = True
-    pubkey = ""
-    if pk:
-        try:
-            pubkey = str(keypair_from_private_key(pk).pubkey())
-        except Exception:
-            pass
+    pubkey = _derive_key_pubkey(pk) if pk else ""
     return JSONResponse({
         "connected": bool(pk),
         "pubkey": pubkey,
@@ -3632,20 +3880,20 @@ async def live_set_private_key(body: dict = Body(...)):
         return JSONResponse({"connected": False, "autofeed_running": False})
 
     if pk:
-        try:
-            kp = keypair_from_private_key(pk)
-            app.state.lt_private_key = pk
-            app.state.lt_wallet_connected = True
-            _save_backend_private_key(pk)
-            pubkey = str(kp.pubkey())
-        except ValueError as e:
-            return JSONResponse({"error": f"Invalid private key: {e}"}, status_code=400)
+        pubkey = _derive_key_pubkey(pk)
+        if not pubkey:
+            return JSONResponse(
+                {"error": "Invalid private key: expected Solana base58 or EVM 0x hex (64 hex chars)"},
+                status_code=400)
+        app.state.lt_private_key = pk
+        app.state.lt_wallet_connected = True
+        _save_backend_private_key(pk)
     else:
         # Re-affirming connected state with key already in memory or disk
         pk = getattr(app.state, "lt_private_key", "") or _load_backend_private_key()
         app.state.lt_private_key = pk
         app.state.lt_wallet_connected = True
-        pubkey = str(keypair_from_private_key(pk).pubkey()) if pk else ""
+        pubkey = _derive_key_pubkey(pk) if pk else ""
 
     return JSONResponse({
         "connected": True,
@@ -3832,6 +4080,8 @@ async def live_trading_ws(
     params: str = Query(default="{}"),
     engine_version: int = Query(default=2),
     engine_versions: str = Query(default=""),
+    market: str = Query(default="pumpfun"),
+    pool: str = Query(default=""),
 ):
     """Viewer/control socket for a live session.
 
@@ -3856,7 +4106,8 @@ async def live_trading_ws(
     # handshake must complete immediately; the client shows "warming up"
     # until session_info arrives.
     await websocket.accept()
-    logger.info(f"[LIVE] WS open  input={mint[:8]}…  tf={timeframe}")
+    market_id = str(market or "pumpfun").strip() or "pumpfun"
+    logger.info(f"[LIVE] WS open  input={mint[:8]}…  tf={timeframe}  market={market_id}")
 
     # Resolve the mint first so we can find an existing session regardless of
     # whether the caller passed a mint / pair address / symbol.
@@ -3866,9 +4117,21 @@ async def live_trading_ws(
     # behind _resolve_sem (held by other sessions' warmups for up to 15s each)
     # and could stall for minutes, leaving the UI stuck at
     # "Re-attaching to running session…" with no data.
-    existing = _active_live_traders.get(mint)
+    existing = _active_live_traders.get(_session_key(market_id, mint))
     if existing is not None and not existing.cancelled.is_set():
         real_mint, token_info = existing.real_mint, existing.token_info
+    elif market_id != "pumpfun":
+        real_mint, token_info = mint, None
+        try:
+            adapter = get_market(market_id)
+            async with _resolve_sem:
+                info = await asyncio.wait_for(
+                    adapter.resolve(mint, pool=pool), timeout=20.0)
+            if info:
+                token_info = info
+                real_mint = str(info.get("mint") or mint)
+        except Exception as e:
+            logger.warning(f"[LIVE] {market_id} resolve failed for {mint[:8]} ({e}) — using raw id")
     else:
         try:
             async with _resolve_sem:
@@ -3910,6 +4173,9 @@ async def live_trading_ws(
             token_name=(token_info or {}).get("name", "") or "",
             token_symbol=(token_info or {}).get("symbol", "") or "",
             token_info=token_info,
+            market=market_id,
+            pool_address=pool or str((token_info or {}).get("pair_address") or ""),
+            quote_symbol=str((token_info or {}).get("quote_symbol") or ""),
         )
     except Exception:
         # The socket is already accepted; a failed creation must close it with
@@ -3970,6 +4236,9 @@ async def live_trading_ws(
         await send({
             "type": "session_info",
             "real_mint": real_mint,
+            "market": getattr(session, "market", "pumpfun"),
+            "quote_symbol": getattr(session, "quote_symbol", "SOL"),
+            "pool_address": str((session.token_info or {}).get("pair_address") or ""),
             "token_name": session.token_name,
             "token_symbol": session.token_symbol,
             "timeframe": session.timeframe,

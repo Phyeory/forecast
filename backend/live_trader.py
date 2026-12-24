@@ -607,6 +607,10 @@ class LiveTrader:
         # Simulation is still run on explicit test buys if desired.
         skip_simulation: bool = True,
         engine_version: int = 2,
+        # Multi-market execution hook: a market adapter's execution backend
+        # (execute_buy/execute_sell/balance primitives).  None = native
+        # Jupiter/Solana path — every existing pumpfun behaviour is unchanged.
+        exec_adapter=None,
 
         # ── No-motion session stop ────────────────────────────────────────
         # If the price has not moved for this many wall-clock seconds AND the
@@ -637,6 +641,7 @@ class LiveTrader:
         self.engine = create_engine(engine_version, **engine_kwargs)
         self.token_mint = token_mint
         self.keypair = keypair
+        self.exec_adapter = exec_adapter
         self.wallet_pubkey = str(keypair.pubkey())
 
         # ── Per-session persistent logging ─────────────────────────────────
@@ -1103,6 +1108,8 @@ class LiveTrader:
         if self._balance_cache_task is None or self._balance_cache_task.done():
             self._balance_cache_task = asyncio.ensure_future(self._balance_cache_loop())
             logger.info("[CACHE] Balance cache task started")
+        if getattr(self, "exec_adapter", None) is not None:
+            return  # venue adapter owns blockhash/nonce + connection warmup
         if self._blockhash_task is None or self._blockhash_task.done():
             self._blockhash_task = asyncio.ensure_future(self._blockhash_loop())
             logger.info("[CACHE] Blockhash task started")
@@ -1690,7 +1697,6 @@ class LiveTrader:
 
     async def _get_signature_status(self, sig: str, search_history: bool = False) -> Optional[dict]:
         """Single non-blocking signature-status probe across the RPC fanout.
-
         Returns the raw status dict (``{"err", "confirmationStatus", "slot"}``)
         from the first RPC that has one, or ``None`` if no RPC knows the sig
         yet.  Unlike ``_confirm_tx`` this performs ONE round of probes with no
@@ -1701,6 +1707,8 @@ class LiveTrader:
         cache — needed when re-verifying an old buy signature long after it
         landed (the recent cache evicts after ~minutes to hours).
         """
+        if getattr(self, "exec_adapter", None) is not None:
+            return await self.exec_adapter.signature_status(self, sig)
         payload = {
             "jsonrpc": "2.0", "id": 1,
             "method": "getSignatureStatuses",
@@ -2003,6 +2011,8 @@ class LiveTrader:
         Returns None if no RPC answered; callers can fall back to cached figures
         or retry rather than failing the swap or overwriting cache with zero.
         """
+        if getattr(self, "exec_adapter", None) is not None:
+            return await self.exec_adapter.quote_balance(self)
         payload = {
             "jsonrpc": "2.0", "id": 1,
             "method": "getBalance",
@@ -2046,6 +2056,8 @@ class LiveTrader:
         processed read can lag a just-confirmed swap and report a stale
         pre-trade balance, which caused phantom "SELL PARTIAL" resurrections.
         """
+        if getattr(self, "exec_adapter", None) is not None:
+            return await self.exec_adapter.token_balance(self, commitment)
         payload = {
             "jsonrpc": "2.0", "id": 1,
             "method": "getTokenAccountsByOwner",
@@ -2222,6 +2234,11 @@ class LiveTrader:
         Reliability comes from the fast-RPC fanout + fresh blockhash (high
         first-attempt landing rate) rather than from hammering retries.
         """
+        if getattr(self, "exec_adapter", None) is not None:
+            # Non-native venue (EVM DEX / CEX): delegate the entire swap
+            # lifecycle to the market adapter; the shared signal/decision code
+            # above this point is unchanged → engine decisions stay identical.
+            return await self.exec_adapter.execute_buy(self, reason)
         if self._swap_in_flight:
             logger.warning("[BUY] Swap already in flight — skipping")
             return None
@@ -2827,6 +2844,8 @@ class LiveTrader:
         the confirmed-sell path can accumulate real chain costs without a
         second TX fetch.
         """
+        if getattr(self, "exec_adapter", None) is not None:
+            return await self.exec_adapter.tx_proceeds(self, sig)
         # getTransaction frequently misses on the first poll right after a TX
         # confirms (indexing lag ≤ a second) — retry briefly before declaring
         # it unavailable, since every fallback tier below this one is an
@@ -2892,6 +2911,9 @@ class LiveTrader:
         whose tx-delta proceeds clear ``min_proceeds_sol`` — or None when
         no landed sell is provable.  Best-effort: never raises.
         """
+        if getattr(self, "exec_adapter", None) is not None:
+            return await self.exec_adapter.resolve_landed_sell_sig(
+                self, sell_start_ts, min_proceeds_sol)
         try:
             payload = {
                 "jsonrpc": "2.0", "id": 1,
@@ -3125,6 +3147,9 @@ class LiveTrader:
         Callers pass PROCEEDS_SANITY_FRAC × expected-proceeds as the floor;
         values at or below it are rejected in favour of the next tier.
         """
+        if getattr(self, "exec_adapter", None) is not None:
+            return await self.exec_adapter.measure_sell_proceeds(
+                self, min_plausible_sol)
         pre = self._pre_sell_sol_balance
         if pre <= 0:
             return None
@@ -3255,6 +3280,8 @@ class LiveTrader:
           5.  After success, the sold amount used for PnL is the actual amount
               requested (verified by re-querying the balance).
         """
+        if getattr(self, "exec_adapter", None) is not None:
+            return await self.exec_adapter.execute_sell(self, reason)
         if self._swap_in_flight:
             logger.warning("[SELL] Swap already in flight — skipping")
             return None

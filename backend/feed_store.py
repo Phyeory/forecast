@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import time
 from pathlib import Path
@@ -48,7 +49,8 @@ logger = logging.getLogger("feed_store")
 DATA_DIR = Path(__file__).parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
 
-FEED_DB = DATA_DIR / "feed_data.db"
+FEED_DB = Path(os.environ.get("PUMPCHART_FEED_DB")
+               or (DATA_DIR / "feed_data.db"))
 
 # Outcome window (seconds after the feed event)
 OUTCOME_WINDOW_S = 1800.0
@@ -88,7 +90,8 @@ def init_feed_db() -> None:
                 symbol      TEXT DEFAULT '',
                 market_cap  REAL DEFAULT 0,
                 risk_score  REAL DEFAULT 0,
-                vector_json TEXT DEFAULT '{}'
+                vector_json TEXT DEFAULT '{}',
+                market      TEXT DEFAULT 'pumpfun'
             );
             CREATE INDEX IF NOT EXISTS idx_feed_events_mint_ts
                 ON feed_events(mint, ts);
@@ -166,6 +169,15 @@ def init_feed_db() -> None:
                     "ALTER TABLE organic_profiles ADD COLUMN params_json TEXT DEFAULT '{}'")
         except Exception:
             pass
+        # Additive migration for multi-market feed events (2026-12-22).
+        try:
+            cols = {r["name"] for r in conn.execute(
+                "PRAGMA table_info(feed_events)")}
+            if "market" not in cols:
+                conn.execute(
+                    "ALTER TABLE feed_events ADD COLUMN market TEXT DEFAULT 'pumpfun'")
+        except Exception:
+            pass
 
 
 # ── writes ───────────────────────────────────────────────────────────────────
@@ -180,6 +192,7 @@ def record_event(
     risk_score: float = 0.0,
     vector: Optional[dict] = None,
     ts: Optional[float] = None,
+    market: str = "pumpfun",
 ) -> None:
     """Persist one feed decision.  Never raises — telemetry must not break the
     feed path."""
@@ -187,9 +200,10 @@ def record_event(
         with _get_conn() as conn:
             conn.execute(
                 "INSERT INTO feed_events (ts, mint, source, decision, reason, symbol,"
-                " market_cap, risk_score, vector_json) VALUES (?,?,?,?,?,?,?,?,?)",
+                " market_cap, risk_score, vector_json, market) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (ts if ts is not None else time.time(), mint, source, decision, reason,
-                 symbol, market_cap, risk_score, json.dumps(vector or {}, default=str)),
+                 symbol, market_cap, risk_score, json.dumps(vector or {}, default=str),
+                 market or "pumpfun"),
             )
     except Exception as e:
         logger.warning(f"[FeedStore] record_event failed: {e}")

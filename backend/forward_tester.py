@@ -944,11 +944,23 @@ class ForwardTester:
                     trade_action = "buy"
             elif self._exec_mode == "latency":
                 self._stashed_entry_params = self._capture_entry_params(c)
-                self._latency_pending = {
-                    "side": "buy",
-                    "target_ts": float(time) + self.entry_latency_seconds,
-                    "reason": reason,
-                }
+                if self.entry_latency_seconds <= 0.0:
+                    # Signal-instant entry (iter73): enabling exit latency
+                    # must not defer entries with entry_latency=0 to the
+                    # signal candle's OPEN (look-ahead).  Live acts on the
+                    # signal state's close; mirror that here exactly.
+                    self._pending_exit = False
+                    self._pending_exit_reason = ""
+                    opened_trade = self._open_long(
+                        o, h, l, c, time, reason, fill_price=c)
+                    if opened_trade:
+                        trade_action = "buy"
+                else:
+                    self._latency_pending = {
+                        "side": "buy",
+                        "target_ts": float(time) + self.entry_latency_seconds,
+                        "reason": reason,
+                    }
             else:  # legacy: queue for the next state's open
                 self._pending_buy = True
                 self._pending_buy_reason = reason
