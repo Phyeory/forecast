@@ -3102,33 +3102,79 @@ function afRenderTune(snap) {
   }
 
   const ageMin = snap.last_tune_at ? Math.round((Date.now() / 1000 - snap.last_tune_at) / 60) : null;
-  const sol = cond.sol_usd ? `$${cond.sol_usd.toFixed(1)}` : "?";
-  const chg = (cond.sol_chg_24h_pct != null) ? `${cond.sol_chg_24h_pct >= 0 ? "+" : ""}${cond.sol_chg_24h_pct.toFixed(1)}%` : "?";
-  const vr = (cond.pumpswap_vol_ratio ?? cond.venue_ratio) != null
-    ? (cond.pumpswap_vol_ratio ?? cond.venue_ratio).toFixed(2) : "?";
-  const venue = cond.pumpswap_vol_24h_usd || cond.venue_vol_usd
-    ? fmtUsd(cond.pumpswap_vol_24h_usd || cond.venue_vol_usd) : "?";
-  const pfv = cond.pumpfun_vol_24h_usd ? fmtUsd(cond.pumpfun_vol_24h_usd) : "?";
-  const solv = cond.solana_dex_vol_24h_usd ? fmtUsd(cond.solana_dex_vol_24h_usd) : "?";
-  const tps = cond.tokens_per_second != null ? cond.tokens_per_second.toFixed(2) : "?";
+  const isEvm = !!(cond.source === "evm_market_conditions" || cond.market_id
+                   || cond.native_symbol || cond.chain_vol_ratio != null);
+  const tps = cond.tokens_per_second != null ? Number(cond.tokens_per_second).toFixed(2) : "?";
   const reg = cond.regime ? ` [${cond.regime}]` : "";
-  if (afTuneConds) {
-    afTuneConds.textContent =
-      `${reg} SOL ${sol} (${chg} 24h) · Solana vol ${solv}/d · pump.fun ${pfv}/d · PumpSwap ${venue}/d (×${vr}) · tokens/s ${tps}` +
-      (ageMin != null ? ` · tuned ${ageMin < 1 ? "<1" : ageMin}m ago` : "");
+  if (isEvm) {
+    const nsym = cond.native_symbol || cond.market_id || "native";
+    const npx = cond.native_usd ?? cond.sol_usd;
+    const px = npx ? `$${Number(npx).toFixed(2)}` : "?";
+    const nchg = cond.native_chg_24h_pct ?? cond.sol_chg_24h_pct;
+    const chg = (nchg != null) ? `${nchg >= 0 ? "+" : ""}${Number(nchg).toFixed(1)}%` : "?";
+    const vol = cond.chain_dex_vol_24h_usd || cond.solana_dex_vol_24h_usd;
+    const volx = cond.chain_vol_ratio ?? cond.solana_vol_ratio ?? cond.venue_ratio;
+    const lx = cond.launch_rate_ratio;
+    if (afTuneConds) {
+      afTuneConds.textContent =
+        `${reg} ${String(nsym).toUpperCase()} ${px} (${chg} 24h) · chain DEX vol ${vol ? fmtUsd(vol) : "?"}/d` +
+        ` (×${volx != null ? Number(volx).toFixed(2) : "?"})` +
+        ` · launch×${lx != null ? Number(lx).toFixed(2) : "?"} · tokens/s ${tps}` +
+        (ageMin != null ? ` · tuned ${ageMin < 1 ? "<1" : ageMin}m ago` : "");
+    }
+  } else {
+    const sol = cond.sol_usd ? `$${cond.sol_usd.toFixed(1)}` : "?";
+    const chg = (cond.sol_chg_24h_pct != null) ? `${cond.sol_chg_24h_pct >= 0 ? "+" : ""}${cond.sol_chg_24h_pct.toFixed(1)}%` : "?";
+    const vr = (cond.pumpswap_vol_ratio ?? cond.venue_ratio) != null
+      ? (cond.pumpswap_vol_ratio ?? cond.venue_ratio).toFixed(2) : "?";
+    const venue = cond.pumpswap_vol_24h_usd || cond.venue_vol_usd
+      ? fmtUsd(cond.pumpswap_vol_24h_usd || cond.venue_vol_usd) : "?";
+    const pfv = cond.pumpfun_vol_24h_usd ? fmtUsd(cond.pumpfun_vol_24h_usd) : "?";
+    const solv = cond.solana_dex_vol_24h_usd ? fmtUsd(cond.solana_dex_vol_24h_usd) : "?";
+    if (afTuneConds) {
+      afTuneConds.textContent =
+        `${reg} SOL ${sol} (${chg} 24h) · Solana vol ${solv}/d · pump.fun ${pfv}/d · PumpSwap ${venue}/d (×${vr}) · tokens/s ${tps}` +
+        (ageMin != null ? ` · tuned ${ageMin < 1 ? "<1" : ageMin}m ago` : "");
+    }
   }
   if (afTuneGates && gates) {
-    let line =
-      `→ mcap≥${fmtUsd(gates.min_mcap_usd)} · liq≥${fmtUsd(gates.min_liquidity_usd)} · vol≥${fmtUsd(gates.min_volume_usd)} · swaps≥${gates.min_swaps} · holders≥${gates.min_holders} · chg1h≤${Math.round(gates.max_price_change_1h_pct || 0)}% · viewers≥${gates.pulse_min_unique_traders_1h}`;
+    const pct = (v) => (Number(v || 0) * 100).toFixed(1);
+    let line = isEvm
+      ? `→ mcap≥${fmtUsd(gates.min_mcap_usd)} · liq≥${fmtUsd(gates.min_liquidity_usd)} · vol≥${fmtUsd(gates.min_volume_usd)} · swaps≥${gates.min_swaps} · holders≥${gates.min_holders} · live5m≥${fmtUsd(gates.min_live_volume_5m_usd)}/${gates.min_live_swaps_5m}s` +
+        ` · chg1h≤${Math.round(gates.max_price_change_1h_pct || 0)}% · chg5m≤${Math.round(gates.max_price_change_5m_pct || 0)}%` +
+        (gates.min_price_change_5m_pct != null ? ` · minChg5m≥${Number(gates.min_price_change_5m_pct).toFixed(1)}%` : "") +
+        ` · ttl ${Math.round(gates.feed_candidate_ttl_seconds || 0)}s · feeds/tick≤${gates.max_feeds_per_tick}`
+      : `→ mcap≥${fmtUsd(gates.min_mcap_usd)} · liq≥${fmtUsd(gates.min_liquidity_usd)} · vol≥${fmtUsd(gates.min_volume_usd)} · swaps≥${gates.min_swaps} · holders≥${gates.min_holders} · chg1h≤${Math.round(gates.max_price_change_1h_pct || 0)}% · viewers≥${gates.pulse_min_unique_traders_1h}`;
     const sc = snap.effective_screen || null;
     if (sc) {
-      const pct = (v) => (Number(v || 0) * 100).toFixed(1);
-      line += `\nscreen: top1≤${pct(sc.max_top1_pct)}% · top10≤${pct(sc.max_top10_pct)}% · union≤${pct(sc.union_cluster_max_supply)}% · dev≤${pct(sc.max_dev_hold_pct)}% · insider≤${pct(sc.max_insider_supply_pct)}% · bundle≤${pct(sc.max_bundle_holder_share)}%`;
+      if (isEvm && sc.max_top1_pct == null) {
+        line += `\nscreen: holders≥${sc.min_holders ?? "—"}` +
+          ` · top10≤${sc.max_top10_holder_rate != null ? pct(sc.max_top10_holder_rate) + "%" : "off"}` +
+          ` · dev≤${pct(sc.organic_screen_max_dev_hold_pct)}%` +
+          ` · tax≤${sc.max_buy_sell_tax_pct != null ? Number(sc.max_buy_sell_tax_pct).toFixed(1) + "%" : "—"}`;
+      } else if (sc.max_top1_pct != null) {
+        line += `\nscreen: top1≤${pct(sc.max_top1_pct)}% · top10≤${pct(sc.max_top10_pct)}% · union≤${pct(sc.union_cluster_max_supply)}% · dev≤${pct(sc.max_dev_hold_pct)}% · insider≤${pct(sc.max_insider_supply_pct)}% · bundle≤${pct(sc.max_bundle_holder_share)}%`;
+      }
     }
     const tp = snap.effective_tape_config || snap.effective_tape || null;
     if (tp) {
-      const pct = (v) => (Number(v || 0) * 100).toFixed(0);
-      line += `\ntape: swaps≥${tp.min_swaps} · traders≥${tp.min_unique_traders} · buyShare≥${pct(tp.min_buy_volume_share)}% · dust≤${pct(tp.max_dust_share)}% · topWallet≤${pct(tp.max_top_wallet_volume_share)}%`;
+      if (isEvm && tp.min_probe_swaps != null) {
+        line += `\ntape: swaps≥${tp.min_probe_swaps} · traders≥${tp.min_probe_unique_traders}` +
+          ` · topWallet≤${pct(tp.max_probe_top_wallet_share)}% · dust≤${pct(tp.max_dust_frac)}%` +
+          ` · median≥$${Number(tp.min_median_trade_usd || 0).toFixed(1)}` +
+          ` · stale≤${Math.round(tp.max_probe_staleness_seconds || 0)}s` +
+          ` · LPburn≥${pct(tp.min_lp_burn_pct)}%`;
+      } else if (tp.min_swaps != null) {
+        line += `\ntape: swaps≥${tp.min_swaps} · traders≥${tp.min_unique_traders} · buyShare≥${pct(tp.min_buy_volume_share)}% · dust≤${pct(tp.max_dust_share)}% · topWallet≤${pct(tp.max_top_wallet_volume_share)}%`;
+      }
+    }
+    const mr = snap.market_regimes || null;
+    if (mr && Object.keys(mr).length > 1) {
+      for (const [mid, m] of Object.entries(mr)) {
+        const r = (m && m.regime) || {};
+        const g = (m && m.effective_gates) || {};
+        line += `\n[${mid}] ${r.regime || "?"} heat=${r.heat != null ? Number(r.heat).toFixed(2) : "?"} mcap≥${fmtUsd(g.min_mcap_usd)} swaps≥${g.min_swaps}`;
+      }
     }
     afTuneGates.textContent = line;
   }
