@@ -137,6 +137,24 @@ def init_feed_db() -> None:
                 kind         TEXT NOT NULL,
                 payload_json TEXT DEFAULT '{}'
             );
+
+            CREATE TABLE IF NOT EXISTS market_context (
+                ts                     REAL PRIMARY KEY,
+                fetched_at             REAL NOT NULL,
+                sol_usd                REAL,
+                sol_chg_24h_pct        REAL,
+                sol_chg_7d_pct         REAL,
+                sol_chg_30d_pct        REAL,
+                pumpswap_vol_24h_usd   REAL,
+                pumpswap_vol_7d_usd    REAL,
+                solana_dex_vol_24h_usd REAL,
+                solana_dex_vol_7d_usd  REAL,
+                venue_ratio            REAL,
+                venue_share            REAL,
+                raw_json               TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_market_context_ts
+                ON market_context(ts);
         """)
         # Additive migration for databases created before the threshold-set
         # cache key existed (2026-11-27).
@@ -348,6 +366,32 @@ def record_outcome(
             )
     except Exception as e:
         logger.warning(f"[FeedStore] record_outcome failed: {e}")
+
+
+def record_market_context(cond: dict) -> None:
+    """Persist one market-regime snapshot (additive extra fields in raw_json)."""
+    try:
+        fetched = float(cond.get("fetched_at") or time.time())
+        ts = fetched
+        with _get_conn() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO market_context (ts, fetched_at, sol_usd,"
+                " sol_chg_24h_pct, sol_chg_7d_pct, sol_chg_30d_pct,"
+                " pumpswap_vol_24h_usd, pumpswap_vol_7d_usd,"
+                " solana_dex_vol_24h_usd, solana_dex_vol_7d_usd,"
+                " venue_ratio, venue_share, raw_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (ts, fetched, cond.get("sol_usd"), cond.get("sol_chg_24h_pct"),
+                 cond.get("sol_chg_7d_pct"), cond.get("sol_chg_30d_pct"),
+                 cond.get("pumpswap_vol_24h_usd", cond.get("venue_vol_usd")),
+                 cond.get("pumpswap_vol_7d_usd"),
+                 cond.get("solana_dex_vol_24h_usd"),
+                 cond.get("solana_dex_vol_7d_usd"),
+                 cond.get("pumpswap_vol_ratio", cond.get("venue_ratio")),
+                 cond.get("venue_share"),
+                 json.dumps(cond, default=str)),
+            )
+    except Exception as e:
+        logger.debug(f"[FeedStore] record_market_context failed: {e}")
 
 
 def audit(kind: str, payload: dict) -> None:

@@ -104,6 +104,13 @@ class ScreenConfig:
     # wallets in the top 10 even when the supply per wallet is small; an
     # organic table has a few flagged wallets, not 8-10 of 10.
     max_bundle_holder_share: float = 0.80
+    # 2026-12-24 feed-rate relaxation (user directive): holder-count alone
+    # rejected dust clusters whose combined supply could not move the price
+    # (SC 3.7%, QSOLC 12.1%, JUNE 18.9% union).  The bundle-holder-share test
+    # only fires when the union coordination supply is also material — at
+    # least this share (reference anchor 0.22 = the single-fingerprint cap).
+    # 0 disables the floor (legacy membership-only behavior).
+    bundle_holder_min_supply: float = 0.0
     # Young-token dispersed-bundle heuristic (2026-12-08): a 10-minute-old
     # token with thousands of holders whose top-10 is <5% is a bundled launch
     # that has already dispersed (BITCAT: 3,733 holders in 13 min, top10 3%).
@@ -585,12 +592,17 @@ def evaluate_holders(
     # Bundle-holder share (Axiom "100% bundle"): fraction of the visible
     # top-10 wallets inside any coordination set.  RWA 10/10 same funder,
     # UBF 10/10 launch-window, BITCAT 8/10 equal-balance; Poppy/RUMORS 2/10.
+    # 2026-12-24: the membership count only gates when the coordinated supply
+    # union is material (>= bundle_holder_min_supply) — a dust cluster of
+    # tiny launch wallets cannot own the price dynamic.
     if top and cfg.max_bundle_holder_share is not None \
             and cfg.max_bundle_holder_share > 0:
         _top_in = sum(1 for h in top if h["owner"] in union_owners)
         _share = _top_in / len(top)
+        _min_supply = float(getattr(cfg, "bundle_holder_min_supply", 0.0) or 0.0)
         metrics["bundle_holder_share"] = round(_share, 4)
-        if len(top) >= 5 and _share >= cfg.max_bundle_holder_share:
+        if len(top) >= 5 and _share >= cfg.max_bundle_holder_share \
+                and union_supply >= _min_supply:
             reasons.append(f"bundle_holders_{_top_in}/{len(top)}")
 
     # dev dominance (Setuh: a dev can only naturally buy 3-4%).  Skipped when
@@ -1240,6 +1252,7 @@ class OrganicScreen:
             "exclude_creator_holdings": c.exclude_creator_holdings,
             "max_insider_supply_pct": c.max_insider_supply_pct,
             "max_bundle_holder_share": c.max_bundle_holder_share,
+            "bundle_holder_min_supply": c.bundle_holder_min_supply,
             "young_bundle_max_age_hours": c.young_bundle_max_age_hours,
             "young_bundle_top10_max": c.young_bundle_top10_max,
             "young_bundle_min_holders": c.young_bundle_min_holders,
@@ -1353,6 +1366,8 @@ class OrganicScreen:
             "union_cluster_window": self.cfg.union_cluster_window,
             "union_cluster_max_supply": self.cfg.union_cluster_max_supply,
             "aged_union_cluster_max_supply": self.cfg.aged_union_cluster_max_supply,
+            "max_bundle_holder_share": self.cfg.max_bundle_holder_share,
+            "bundle_holder_min_supply": self.cfg.bundle_holder_min_supply,
             "fetches": self.fetches,
             "cache_hits": self.cache_hits,
             "last_error": self.last_error,

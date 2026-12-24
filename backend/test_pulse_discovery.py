@@ -633,8 +633,10 @@ def test_5m_flow_floor_tracks_effective_1h_floors():
         "fetched_at": time.time(),
     }
     vol5, sw5 = feed.live_flow_floor_5m()
-    assert vol5 == 2_500.0 * 1.5 / 12.0
-    assert sw5 == 90 // 12
+    eff = feed.effective_gates()
+    assert vol5 == eff["min_volume_usd"] / 12.0
+    assert sw5 == max(1, eff["min_swaps"] // 12)
+    assert vol5 > 2_500.0 / 12.0              # hot regime scales the floor up
 
 
 def test_near_dead_5m_tape_fails_restored_pace_floor():

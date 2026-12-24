@@ -3009,16 +3009,33 @@ function afRenderTune(snap) {
   const ageMin = snap.last_tune_at ? Math.round((Date.now() / 1000 - snap.last_tune_at) / 60) : null;
   const sol = cond.sol_usd ? `$${cond.sol_usd.toFixed(1)}` : "?";
   const chg = (cond.sol_chg_24h_pct != null) ? `${cond.sol_chg_24h_pct >= 0 ? "+" : ""}${cond.sol_chg_24h_pct.toFixed(1)}%` : "?";
-  const vr = cond.venue_ratio ? cond.venue_ratio.toFixed(2) : "?";
-  const venue = cond.venue_vol_usd ? fmtUsd(cond.venue_vol_usd) : "?";
+  const vr = (cond.pumpswap_vol_ratio ?? cond.venue_ratio) != null
+    ? (cond.pumpswap_vol_ratio ?? cond.venue_ratio).toFixed(2) : "?";
+  const venue = cond.pumpswap_vol_24h_usd || cond.venue_vol_usd
+    ? fmtUsd(cond.pumpswap_vol_24h_usd || cond.venue_vol_usd) : "?";
+  const pfv = cond.pumpfun_vol_24h_usd ? fmtUsd(cond.pumpfun_vol_24h_usd) : "?";
+  const solv = cond.solana_dex_vol_24h_usd ? fmtUsd(cond.solana_dex_vol_24h_usd) : "?";
+  const tps = cond.tokens_per_second != null ? cond.tokens_per_second.toFixed(2) : "?";
+  const reg = cond.regime ? ` [${cond.regime}]` : "";
   if (afTuneConds) {
     afTuneConds.textContent =
-      `SOL ${sol} (${chg} 24h) · PumpSwap vol ${venue}/d (ratio ${vr})` +
+      `${reg} SOL ${sol} (${chg} 24h) · Solana vol ${solv}/d · pump.fun ${pfv}/d · PumpSwap ${venue}/d (×${vr}) · tokens/s ${tps}` +
       (ageMin != null ? ` · tuned ${ageMin < 1 ? "<1" : ageMin}m ago` : "");
   }
   if (afTuneGates && gates) {
-    afTuneGates.textContent =
-      `→ mcap≥${fmtUsd(gates.min_mcap_usd)} · vol≥${fmtUsd(gates.min_volume_usd)} · swaps≥${gates.min_swaps} · liq≥${fmtUsd(gates.min_liquidity_usd)}`;
+    let line =
+      `→ mcap≥${fmtUsd(gates.min_mcap_usd)} · liq≥${fmtUsd(gates.min_liquidity_usd)} · vol≥${fmtUsd(gates.min_volume_usd)} · swaps≥${gates.min_swaps} · holders≥${gates.min_holders} · chg1h≤${Math.round(gates.max_price_change_1h_pct || 0)}% · viewers≥${gates.pulse_min_unique_traders_1h}`;
+    const sc = snap.effective_screen || null;
+    if (sc) {
+      const pct = (v) => (Number(v || 0) * 100).toFixed(1);
+      line += `\nscreen: top1≤${pct(sc.max_top1_pct)}% · top10≤${pct(sc.max_top10_pct)}% · union≤${pct(sc.union_cluster_max_supply)}% · dev≤${pct(sc.max_dev_hold_pct)}% · insider≤${pct(sc.max_insider_supply_pct)}% · bundle≤${pct(sc.max_bundle_holder_share)}%`;
+    }
+    const tp = snap.effective_tape_config || snap.effective_tape || null;
+    if (tp) {
+      const pct = (v) => (Number(v || 0) * 100).toFixed(0);
+      line += `\ntape: swaps≥${tp.min_swaps} · traders≥${tp.min_unique_traders} · buyShare≥${pct(tp.min_buy_volume_share)}% · dust≤${pct(tp.max_dust_share)}% · topWallet≤${pct(tp.max_top_wallet_volume_share)}%`;
+    }
+    afTuneGates.textContent = line;
   }
 }
 

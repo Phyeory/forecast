@@ -42,13 +42,14 @@ import logging
 import os
 import sqlite3
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 from pathlib import Path
 from typing import Optional, Callable, Awaitable
 
 import feed_store
 from organic_screen import OrganicScreen, ScreenConfig
 from pulse import GeckoPulseClient, PulsePool
+import market_regime
 
 logger = logging.getLogger("autofeed")
 
@@ -130,12 +131,12 @@ DEFAULT_POLL_SECONDS              = 30.0
 # low enough for a just-migrated token: at SOL≈$72 the graduation mcap is
 # ≈$29.5k, so the previous $75k floor excluded three of the four names the
 # user flagged from the migration board (mcap $28k/$41k/$53k/$77k).
-DEFAULT_MIN_MCAP_USD              = 20_000.0
+DEFAULT_MIN_MCAP_USD              = float(market_regime.DISCOVERY_ANCHORS["min_mcap_usd"])
 DEFAULT_MAX_MCAP_USD              = 10_000_000.0   # OP: allow up to $10M
 # A fresh PumpSwap pool holds 85 SOL of liquidity at graduation (≈$6k at
 # SOL=$72).  The tape probe + organic screen are the quality decision; the
 # liquidity floor only excludes dust pools that cannot take a 0.01 SOL buy.
-DEFAULT_MIN_LIQUIDITY_USD         = 5_000.0
+DEFAULT_MIN_LIQUIDITY_USD         = float(market_regime.DISCOVERY_ANCHORS["min_liquidity_usd"])
 # Soft participation floor from RugCheck's totalHolders.  The old 750 floor
 # was a shape gate from the GMGN era; the migration-board names carry
 # 435-1,990 holders at discovery.  0 disables the gate entirely.
@@ -143,7 +144,7 @@ DEFAULT_MIN_LIQUIDITY_USD         = 5_000.0
 # The 12-13 150 relaxation admitted thin, low-breadth tapes; recent-120
 # analysis showed the fed cohort drifted to earlier-peaking, weaker-momentum
 # tokens than the profitable baselines.
-DEFAULT_MIN_HOLDERS               = 400
+DEFAULT_MIN_HOLDERS               = int(market_regime.DISCOVERY_ANCHORS["min_holders"])
 # Upper bound on holder count (2026-12-19 feed-selection study): on the
 # 203-recording unseen corpus, traded recordings had median 1,028 holders vs
 # 1,539 for untraded; holders <= 1,500 with buyshare >= 0.45 & age <= 1 h
@@ -175,8 +176,8 @@ DEFAULT_MIN_SMART_DEGEN_COUNT     = 0            # no requirement (property gate
 # while rejecting 2 untraded low-volume names, and matches the gate set that
 # produced the profitable Dec 9-12 feed.  The tape probe's continuity test
 # stays ON as an additional quality check.
-DEFAULT_MIN_VOLUME_USD            = 25_000.0
-DEFAULT_MIN_SWAPS                 = 300
+DEFAULT_MIN_VOLUME_USD            = float(market_regime.DISCOVERY_ANCHORS["min_volume_usd"])
+DEFAULT_MIN_SWAPS                 = int(market_regime.DISCOVERY_ANCHORS["min_swaps"])
 # Legacy 5m/1h intersection knobs (no longer used by discovery; kept so an
 # older dashboard payload still validates).  `spike_ratio_max` is likewise
 # retained for config compatibility.
@@ -246,13 +247,13 @@ DEFAULT_MAX_MIGRATED_AGE_MINUTES  = 0.0
 # 12 of 14 rugs and the worst-bleeding tapes while leaving the mid-wave
 # cohort (the OG feed ran with a +300% cap).  The organic screen stays the
 # bundle gate; this is the *pumpiness* gate the screen cannot see.
-DEFAULT_MAX_PRICE_CHANGE_1H_PCT   = 300.0
+DEFAULT_MAX_PRICE_CHANGE_1H_PCT   = float(market_regime.DISCOVERY_ANCHORS["max_price_change_1h_pct"])
 # 2026-12-06 (second chase dimension): the 1h cap still admits a token that
 # is vertical RIGHT NOW.  Measured on the p1-filtered cohort: feed-time
 # 5-minute change >25% → median tape return −47% (the 10-25% cohort −41%,
 # but it carries a +25% median first-30m run-up — tradeable volatility);
 # <10% → −0.6%.  25% in five minutes is a blow-off, not an entry window.
-DEFAULT_MAX_PRICE_CHANGE_5M_PCT   = 25.0
+DEFAULT_MAX_PRICE_CHANGE_5M_PCT   = float(market_regime.DISCOVERY_ANCHORS["max_price_change_5m_pct"])
 # POLICY FREEZE (2026-12-06).  These are round plateau bounds, not fitted
 # floats.  Chronological audit of the 115 labelled outcomes: early half
 # 0 severe failures in 6 selected (baseline 19/57), late half 0 in 14
@@ -508,10 +509,10 @@ class AutofeedConfig:
     setuh_migrated_min_smart_degen_count: int = 100
     organic_screen_max_fetches_per_tick: int = 3
     # Axiom-style screen knobs (2026-12-08 user config; hot-swappable).
-    organic_screen_max_dev_hold_pct: float = 0.12
+    organic_screen_max_dev_hold_pct: float = float(market_regime.SCREEN_ANCHORS["max_dev_hold_pct"])
     organic_screen_exclude_creator: bool = True
-    organic_screen_max_insider_supply_pct: float = 0.10
-    organic_screen_max_bundle_holder_share: float = 0.80
+    organic_screen_max_insider_supply_pct: float = float(market_regime.SCREEN_ANCHORS["max_insider_supply_pct"])
+    organic_screen_max_bundle_holder_share: float = float(market_regime.SCREEN_ANCHORS["max_bundle_holder_share"])
     # Uniform-bag fingerprint (2026-12-20, NCAA): many near-equal small bags
     # in the top window join the coordination set (union / bundle-holder
     # share).  0 disables; rel_tol is the "equal bag" spread.
@@ -718,12 +719,19 @@ class AutoFeed:
         self.total_dropped_recorded: int = 0
         self._fed_not_started_tally: dict[str, int] = {}
         self._screen_reject_tally: dict[str, int] = {}
-        # Auto-tune state
+        # Auto-tune / market-regime state.  The neutral anchors are the
+        # reference-cohort profile (first100 unseen + OG db + last 3 days);
+        # live conditions scale them continuously.
         self._market_conditions: Optional[dict] = None
         self._last_tuned_gates: Optional[dict] = None
         self._last_tune_at: float = 0.0
         self._last_tune_refresh_at: float = 0.0
+        self._last_regime: dict = {}
         self._tune_history: list[dict] = []
+        # Launch-rate samples (tokens created per second) from discovery.
+        self._launch_samples: list[dict] = []
+        self._launch_rate_baseline: float = market_regime.REFERENCE_TOKENS_PER_SECOND
+        self._launch_rate_baseline_at: float = time.time()
         # Shape/health telemetry (fail-closed repair 2026-11-16): per-tick
         # shape report + cumulative totals so GMGN response drift is loud.
         self._shape_report: dict = {}
@@ -886,9 +894,13 @@ class AutoFeed:
         return changed
 
     # -- organic screen plumbing ──────────────────────────────────────────────
-    def _screen_config(self) -> ScreenConfig:
+    def _base_screen_config(self) -> ScreenConfig:
+        """Neutral screen config: reference anchors + user-exposed knobs."""
         cf = self.config
-        return ScreenConfig(
+        base = (market_regime.reference_screen_config()
+                if cf.auto_tune_enabled else ScreenConfig())
+        return replace(
+            base,
             enabled=cf.organic_screen_enabled,
             enforce_hard=cf.organic_screen_enforce_hard,
             enforce_score=cf.organic_screen_enforce_score,
@@ -903,6 +915,38 @@ class AutoFeed:
             uniform_bag_rel_tol=cf.organic_screen_uniform_bag_rel_tol,
             reject_memory_hours=cf.organic_screen_reject_memory_hours,
         )
+
+    def _conditions_fresh(self) -> bool:
+        mc = getattr(self, "_market_conditions", None)
+        if not mc:
+            return False
+        try:
+            age = time.time() - float(mc.get("fetched_at", 0.0))
+        except (TypeError, ValueError):
+            return False
+        return age <= AUTO_TUNE_MAX_CONDITION_AGE
+
+    def _screen_config(self) -> ScreenConfig:
+        """Current effective organic-screen config (regime-scaled when live)."""
+        base = self._base_screen_config()
+        mc = getattr(self, "_market_conditions", None)
+        if (self.config.auto_tune_enabled and mc
+                and self._conditions_fresh()):
+            return market_regime.compute_screen_config(mc, base)
+        return base
+
+    def effective_screen_config(self) -> ScreenConfig:
+        return self._screen_config()
+
+    def effective_quality_config(self):
+        """Current effective tape-probe config (regime-scaled when live)."""
+        from market_quality import QualityConfig
+        base = QualityConfig()
+        mc = getattr(self, "_market_conditions", None)
+        if (self.config.auto_tune_enabled and mc
+                and self._conditions_fresh()):
+            return market_regime.compute_quality_config(mc, base)
+        return base
 
     def _sync_screen_config(self) -> None:
         """Copy the hot-swappable screen knobs onto the live screen object."""
@@ -991,18 +1035,77 @@ class AutoFeed:
         age_min = None
         if getattr(cand, "open_timestamp", 0):
             age_min = max(0.0, (time.time() - float(cand.open_timestamp)) / 60.0)
+        # Always apply the current regime-scaled screen thresholds (conditions
+        # may have refreshed or gone stale since the last sync).
+        self._screen.cfg = self._screen_config()
         return await self._screen.screen(
             cand.mint, creator=creator, token_age_minutes=age_min,
             pool_owners=(pool_owners or set(getattr(cand, "pool_owners", []) or [])))
 
-    # ── Market-condition auto-tune ──────────────────────────────────────────
+    # ── Market-condition auto-tune / adaptive market regime ────────────────
+    #
+    # Thresholds are NOT frozen to any single day: every numeric gate is an
+    # anchor from `market_regime.DISCOVERY_ANCHORS` / `SCREEN_ANCHORS`
+    # (derived from the first 100 unseen tokens, the OG corpus and the last 3
+    # days of fed tokens) scaled continuously by live market conditions:
+    #   * Solana DEX volume, pump.fun volume, PumpSwap volume (DeFiLlama)
+    #   * tokens created per second (GeckoTerminal new_pools / PumpPortal)
+    #   * SOL price + 24h momentum (CoinGecko)
+    # Hot / launch-burst regimes tighten counts, chase caps, holder-screen
+    # dominance caps and tape-probe continuity; cold regimes ease them back
+    # within absolute guards.  USD floors translate with SOL price so the
+    # required SOL flow / mcap class stays comparable across SOL regimes.
+
+    def note_launch_rate(self, stats: Optional[dict]) -> None:
+        """Record a tokens-created-per-second sample from discovery."""
+        if not isinstance(stats, dict):
+            return
+        tps = stats.get("pumpfun_tokens_per_second")
+        if tps is None:
+            tps = stats.get("tokens_per_second")
+        try:
+            tps = float(tps)
+        except (TypeError, ValueError):
+            return
+        if tps <= 0:
+            return
+        now = time.time()
+        self._launch_samples.append({
+            "ts": now,
+            "tokens_per_second": tps,
+            "pumpfun_tokens_per_second": stats.get("pumpfun_tokens_per_second"),
+            "total_pools": stats.get("total_pools"),
+            "pumpfun_pools": stats.get("pumpfun_pools"),
+            "span_seconds": stats.get("span_seconds"),
+        })
+        # Keep ~4 h of 30 s samples; cap memory hard.
+        self._launch_samples = [x for x in self._launch_samples
+                                if now - float(x.get("ts") or 0) <= 4 * 3600.0][-480:]
+        # Slow baseline update (daily-scale): starts at the reference rate and
+        # adapts over many samples so intraday bursts read as ratios > 1.
+        old = float(self._launch_rate_baseline or market_regime.REFERENCE_TOKENS_PER_SECOND)
+        self._launch_rate_baseline = max(0.05, min(5.0, old * 0.995 + tps * 0.005))
+
+    def _current_launch_rate(self) -> Optional[float]:
+        now = time.time()
+        fresh = [x for x in self._launch_samples
+                 if now - float(x.get("ts") or 0) <= 900.0]
+        if not fresh:
+            return None
+        vals = sorted(float(x["tokens_per_second"]) for x in fresh)
+        if not vals:
+            return None
+        mid = len(vals) // 2
+        return vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2.0
 
     async def _fetch_market_conditions(self) -> Optional[dict]:
-        """Pull SOL price/momentum (CoinGecko) + venue volume (DeFiLlama).
+        """Pull SOL price/momentum + Solana/pump.fun/PumpSwap volumes.
 
-        Returns a dict with sol_usd / sol_chg_24h_pct / venue_vol_usd /
-        venue_ratio / fetched_at, or None when nothing usable came back.
-        Never raises — a failed refresh just keeps the last good snapshot.
+        Returns a dict with SOL price + 24h/7d/30d change, daily volume and
+        prior-7-day baseline ratios for total Solana DEX, pump.fun and
+        PumpSwap, plus the live token-creation rate; or None when nothing
+        usable came back.  Never raises — a failed refresh keeps the last
+        good snapshot.
         """
         import aiohttp
 
@@ -1011,61 +1114,139 @@ class AutoFeed:
 
         try:
             async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=8)
+                timeout=aiohttp.ClientTimeout(total=10)
             ) as s:
-                # -- SOL spot + 24h momentum (one call, 8 days of hourly points)
-                async with s.get(
-                    COINGEKO_SOL_CHART_URL,
-                    params={"vs_currency": "usd", "days": "8"},
-                ) as r:
-                    if r.status == 200:
-                        prices = (await r.json(content_type=None)).get("prices") or []
-                        if prices:
-                            sol_now = float(prices[-1][1])
-                            p24 = [x for x in prices if x[0] / 1000 <= now - 86_400]
-                            if sol_now > 0 and p24:
-                                out["sol_usd"] = sol_now
-                                out["sol_chg_24h_pct"] = (sol_now / float(p24[-1][1]) - 1.0) * 100.0
-                # -- PumpSwap daily volume series (per-DEX breakdown)
-                async with s.get(LLAMA_DEXS_SOLANA_URL) as r:
-                    if r.status == 200:
-                        data = await r.json(content_type=None)
-                        rows = [
-                            (int(pt[0]), float((pt[1] or {}).get("PumpSwap", 0.0)))
-                            for pt in (data.get("totalDataChartBreakdown") or [])
-                        ]
-                        parsed = self._parse_llama_breakdown(rows, now)
-                        if parsed:
-                            out.update(parsed)
+                # -- SOL spot + 24h/7d/30d momentum (31 days of hourly points)
+                try:
+                    async with s.get(
+                        COINGEKO_SOL_CHART_URL,
+                        params={"vs_currency": "usd", "days": "31"},
+                    ) as r:
+                        if r.status == 200:
+                            prices = (await r.json(content_type=None)).get("prices") or []
+                            if prices:
+                                sol_now = float(prices[-1][1])
+                                if sol_now > 0:
+                                    out["sol_usd"] = sol_now
+
+                                    def _price_before(secs: float) -> Optional[float]:
+                                        pts = [x for x in prices
+                                               if x[0] / 1000 <= now - secs]
+                                        return float(pts[-1][1]) if pts else None
+
+                                    for label, secs in (("24h", 86_400),
+                                                        ("7d", 7 * 86_400),
+                                                        ("30d", 30 * 86_400)):
+                                        p0 = _price_before(secs)
+                                        if p0 and p0 > 0:
+                                            out[f"sol_chg_{label}_pct"] = (
+                                                sol_now / p0 - 1.0) * 100.0
+                except Exception as e:
+                    logger.debug(f"[AutoFeed] SOL conditions fetch failed: {e}")
+
+                # -- Solana / pump.fun / PumpSwap daily volume breakdown
+                try:
+                    async with s.get(LLAMA_DEXS_SOLANA_URL) as r:
+                        if r.status == 200:
+                            data = await r.json(content_type=None)
+                            bd = data.get("totalDataChartBreakdown") or []
+                            series = {"total": [], "pumpfun": [], "pumpswap": []}
+                            pf_names = {"pump.fun", "pumpfun", "pump-fun"}
+                            for pt in bd:
+                                try:
+                                    ts = int(pt[0])
+                                    row = pt[1] or {}
+                                except (TypeError, ValueError, IndexError):
+                                    continue
+                                if not isinstance(row, dict):
+                                    continue
+                                total = 0.0
+                                pumpfun = 0.0
+                                pumpswap = 0.0
+                                for k, v in row.items():
+                                    try:
+                                        fv = float(v or 0.0)
+                                    except (TypeError, ValueError):
+                                        continue
+                                    if fv <= 0:
+                                        continue
+                                    total += fv
+                                    lk = str(k).strip().lower()
+                                    if lk in pf_names:
+                                        pumpfun += fv
+                                    elif str(k).strip() == "PumpSwap":
+                                        pumpswap += fv
+                                series["total"].append((ts, total))
+                                series["pumpfun"].append((ts, pumpfun))
+                                series["pumpswap"].append((ts, pumpswap))
+                            p_total = self._parse_llama_series(series["total"], now)
+                            p_pf = self._parse_llama_series(series["pumpfun"], now)
+                            p_ps = self._parse_llama_series(series["pumpswap"], now)
+                            if p_total:
+                                out["solana_dex_vol_24h_usd"] = p_total["vol_usd"]
+                                out["solana_dex_vol_baseline_usd"] = p_total["baseline_usd"]
+                                out["solana_vol_ratio"] = p_total["ratio"]
+                            if p_pf:
+                                out["pumpfun_vol_24h_usd"] = p_pf["vol_usd"]
+                                out["pumpfun_vol_baseline_usd"] = p_pf["baseline_usd"]
+                                out["pumpfun_vol_ratio"] = p_pf["ratio"]
+                                out["pumpfun_vol_usd"] = p_pf["vol_usd"]
+                            if p_ps:
+                                out["pumpswap_vol_24h_usd"] = p_ps["vol_usd"]
+                                out["pumpswap_vol_baseline_usd"] = p_ps["baseline_usd"]
+                                out["pumpswap_vol_ratio"] = p_ps["ratio"]
+                                out["venue_ratio"] = p_ps["ratio"]
+                                out["venue_vol_usd"] = p_ps["vol_usd"]
+                            try:
+                                out["solana_dex_vol_7d_usd"] = float(
+                                    data.get("total7d") or 0.0) or None
+                            except (TypeError, ValueError):
+                                pass
+                except Exception as e:
+                    logger.debug(f"[AutoFeed] venue volume fetch failed: {e}")
         except Exception as e:
             logger.debug(f"[AutoFeed] market-conditions fetch error: {e}")
 
-        if "sol_usd" not in out and "venue_ratio" not in out:
+        # -- Live token-creation rate (Gecko new_pools / PumpPortal births)
+        lr = self._current_launch_rate()
+        if lr is not None:
+            out["tokens_per_second"] = lr
+            out["tokens_created_per_second"] = lr
+            out["tokens_per_second_baseline"] = float(self._launch_rate_baseline)
+
+        # Keep a recent prior value for a key an upstream call failed to
+        # refresh — a partial outage must not collapse a gate to neutral.
+        prev = self._market_conditions or {}
+        try:
+            prev_age = now - float(prev.get("fetched_at", 0.0))
+        except (TypeError, ValueError):
+            prev_age = 1e12
+        if prev_age <= AUTO_TUNE_MAX_CONDITION_AGE:
+            for k, v in prev.items():
+                if k in ("fetched_at",) or k.startswith("_") or k in (
+                        "heat", "activity_scale", "bundle_pressure", "regime",
+                        "solana_vol_ratio", "pumpfun_vol_ratio",
+                        "pumpswap_vol_ratio", "launch_rate_ratio",
+                        "sol_price_scale", "momentum_adj"):
+                    continue
+                if out.get(k) is None and v is not None:
+                    out[k] = v
+
+        if ("sol_usd" not in out and "venue_ratio" not in out
+                and "solana_vol_ratio" not in out):
             return None
-        return out
+        return market_regime.describe_conditions(out, now=now)
 
     @staticmethod
-    def _parse_llama_breakdown(rows: list, now: float) -> Optional[dict]:
-        """(ts, pumpswap_vol) daily rows → venue_ratio inputs.
+    def _parse_llama_series(rows: list, now: float) -> Optional[dict]:
+        """(ts, volume) daily series → latest projected volume + 7d ratio.
 
-        DeFiLlama quirks this compensates (measured 2026-09-05, byte-identical
-        duplicate frozen across 3+ polls):
-          * The API appends an EXACT DUPLICATE of the previous day's value
-            as the newest (today's) row — a copy-forward placeholder carrying
-            no fresh data. Projecting it would inflate a real settled day
-            2–4x, so an exact-equal latest is used as-is (it IS the newest
-            information: yesterday's settled day).
-          * A genuinely fresh partial day (value ≠ predecessor) IS filling
-            intraday — it is projected to a full-day estimate by
-            24h / elapsed-since-UTC-midnight, clamped to ≥6h elapsed so the
-            first minutes after midnight don't overproject.
-          * Baseline = median of the prior 7 settled days, excluding the
-            latest day itself.  Including the latest day in its own baseline
-            (the 2026-09-05 bug) pinned a ratio near 1.0 after one hot day
-            and let a 4x day read as normal; the fixed 7-day window is what
-            keeps the tune adaptive on an interval without fitting to any
-            single day.  Rows before the latest are completed days; an echoed
-            value repeated on consecutive rows counts the day once.
+        DeFiLlama quirks compensated (measured 2026-09-05): the newest row can
+        be an exact echo of the previous settled day (copy-forward placeholder)
+        — used as-is, never projected; a genuinely fresh partial day is
+        projected to a full day with a ≥6 h elapsed clamp; the baseline is the
+        median of the prior 7 settled days excluding the latest day itself;
+        consecutive echoed values count once.
         """
         pts = sorted(((ts, v) for ts, v in rows if v > 0), key=lambda p: p[0])
         if not pts:
@@ -1088,41 +1269,34 @@ class AutoFeed:
             prior.append(v)
         prior = prior[-AUTO_TUNE_BASELINE_DAYS:]
         if not prior:
-            # Only the latest row is usable.  A fresh intraday row has no
-            # baseline to normalize against; a completed day is neutral.
             if latest_ts > now - 24 * 3600.0 and not is_echo:
                 return None
-            return {"venue_vol_usd": latest, "venue_ratio": 1.0}
+            return {"vol_usd": latest, "baseline_usd": None, "ratio": 1.0}
         prior_sorted = sorted(prior)
         n = len(prior_sorted)
         mid = n // 2
-        median = (
-            prior_sorted[mid]
-            if n % 2
-            else (prior_sorted[mid - 1] + prior_sorted[mid]) / 2.0
-        )
+        median = (prior_sorted[mid] if n % 2
+                  else (prior_sorted[mid - 1] + prior_sorted[mid]) / 2.0)
         if median <= 0:
             return None
-        return {"venue_vol_usd": latest, "venue_ratio": latest / median}
+        return {"vol_usd": latest, "baseline_usd": median,
+                "ratio": latest / median}
+
+    @staticmethod
+    def _parse_llama_breakdown(rows: list, now: float) -> Optional[dict]:
+        """(ts, pumpswap_vol) daily rows → legacy venue_ratio inputs."""
+        parsed = AutoFeed._parse_llama_series(rows, now)
+        if not parsed:
+            return None
+        return {"venue_vol_usd": parsed["vol_usd"],
+                "venue_ratio": parsed["ratio"]}
 
     @staticmethod
     def _motion_scale(conditions: Optional[dict]) -> float:
-        """Venue activity × SOL momentum → motion multiplier (0.5 … 1.5).
-
-        Clamped both ways: a hot venue (relative to its prior 7 settled days'
-        median) tightens activity gates up to 1.5×; a cold venue eases them
-        down to 0.5×.  SOL 24h momentum tilts the daily-volume reading
-        toward the intraday regime (the daily series lags ≤24h).
-        """
-        if not conditions or "venue_ratio" not in conditions:
+        """Overall activity/heat multiplier from the normalized regime."""
+        if not conditions:
             return 1.0
-        ratio = float(conditions["venue_ratio"])
-        momentum_adj = 1.0
-        if "sol_chg_24h_pct" in conditions:
-            chg = max(-1.0, min(1.0, float(conditions["sol_chg_24h_pct"]) / 10.0))
-            momentum_adj = 1.0 + AUTO_TUNE_MOMENTUM_WEIGHT * chg
-        scale = ratio * momentum_adj
-        return max(AUTO_TUNE_RATIO_MIN, min(AUTO_TUNE_RATIO_MAX, scale))
+        return float(market_regime.compute_regime(conditions)["heat"])
 
     @staticmethod
     def _compute_tuned_gates(
@@ -1130,103 +1304,50 @@ class AutoFeed:
         cf: "AutofeedConfig",
         now: Optional[float] = None,
     ) -> dict:
-        """Map market conditions → effective discovery gates (pure function).
+        """Map live market conditions → every effective discovery gate.
 
-        Quality gates (risk ratios / booleans / holders / smart money) are
-        never touched — only the four market-floating USD/swap levers move,
-        and every lever is clamped to an absolute floor/cap so no regime can
-        starve the feed or admit dust.  Missing/empty conditions give the
-        user's static gates exactly.
+        Pure wrapper around market_regime.compute_discovery_gates: anchors
+        come from the user's config (defaults = reference profile), scaled by
+        SOL price, Solana/pump.fun/PumpSwap volume and tokens created/sec.
+        Missing/empty conditions return the user's static gates exactly.
         """
-        now = now if now is not None else time.time()
+        gates = market_regime.compute_discovery_gates(conditions, cf, now=now)
+        return AutoFeed._resolve_5m_floor(gates)
 
-        def clampf(x: float, lo: float, hi: float) -> float:
-            return max(lo, min(hi, x))
-
-        # 1) mcap floor.  2026-11-28 (user directive: feed ALL ages and all
-        #    properties of graduated tokens, organicity judged by the screen):
-        #    the graduation anchoring is retired — discount 0.0 makes the
-        #    floor exactly the user's absolute value.  Set the discount >0 to
-        #    re-anchor to the SOL-graduation frontier
-        #    (grad_mcap ≈ 410.7 × sol_usd × discount).
-        min_mcap = cf.min_mcap_usd
-        if conditions and "sol_usd" in conditions:
-            grad_mcap = GRAD_MCAP_USD_PER_SOL * float(conditions["sol_usd"])
-            min_mcap = clampf(
-                max(cf.min_mcap_usd,
-                    grad_mcap * cf.auto_tune_mcap_grad_discount),
-                0.0, 250_000.0)
-
-        # 2) Motion gates: user anchor × market scale, both directions.
-        #    2026-12-20 (user directive): thresholds adapt to the market on
-        #    every refresh interval — a cold venue lowers the activity floors
-        #    (down to 0.5× the user anchor / the absolute guards below) so
-        #    the quality screens keep seeing candidates, and a hot venue
-        #    raises them (up to 1.5× / caps).  Absolute guards prevent a tiny
-        #    user floor from collapsing; a user floor already below a guard is
-        #    never raised by the tune.
-        scale = AutoFeed._motion_scale(conditions)
-        vol_lo = min(float(cf.min_volume_usd), AUTO_TUNE_VOL_MIN_USD)
-        vol_hi = max(float(cf.min_volume_usd), AUTO_TUNE_VOL_CAP_USD)
-        min_volume = clampf(float(cf.min_volume_usd) * scale, vol_lo, vol_hi)
-
-        swaps_lo = min(int(cf.min_swaps), AUTO_TUNE_SWAPS_MIN)
-        swaps_hi = max(int(cf.min_swaps), AUTO_TUNE_SWAPS_CAP)
-        min_swaps = int(clampf(int(round(int(cf.min_swaps) * scale)),
-                               swaps_lo, swaps_hi))
-
-        return {
-            "min_mcap_usd":      float(min_mcap),
-            "min_volume_usd":    min_volume,
-            "min_swaps":         min_swaps,
-            # Liquidity is a QUALITY floor, not a motion lever: never scaled.
-            "min_liquidity_usd": clampf(cf.min_liquidity_usd, cf.min_liquidity_usd,
-                                        AUTO_TUNE_LIQ_CAP_USD),
-        }
+    @staticmethod
+    def _resolve_5m_floor(gates: dict) -> dict:
+        """Resolve 0-valued 5 m overrides from the effective 1 h floors."""
+        out = dict(gates)
+        if float(out.get("min_live_volume_5m_usd") or 0.0) <= 0:
+            out["min_live_volume_5m_usd"] = float(out["min_volume_usd"]) / 12.0
+        if int(out.get("min_live_swaps_5m") or 0) <= 0:
+            out["min_live_swaps_5m"] = max(1, int(out["min_swaps"]) // 12)
+        return out
 
     def effective_gates(self) -> dict:
-        """The gates actually enforced right now (auto-tuned when live).
+        """The gates actually enforced right now (regime-scaled when live).
 
         Stale conditions (older than AUTO_TUNE_MAX_CONDITION_AGE) fall back to
         the user's static gates — a dead price feed must never freeze tuning
         at an old SOL level or starve the feed.
         """
         cf = self.config
-        user_gates = {
-            "min_mcap_usd": float(cf.min_mcap_usd),
-            "min_volume_usd": float(cf.min_volume_usd),
-            "min_swaps": int(cf.min_swaps),
-            "min_liquidity_usd": float(cf.min_liquidity_usd),
-        }
-        if not cf.auto_tune_enabled or not self._market_conditions:
-            return user_gates
-        if time.time() - float(self._market_conditions.get("fetched_at", 0.0)) > AUTO_TUNE_MAX_CONDITION_AGE:
-            return user_gates
-        return self._compute_tuned_gates(self._market_conditions, cf)
+        user_gates = market_regime.user_discovery_gates(cf)
+        if (not cf.auto_tune_enabled or not self._market_conditions
+                or not self._conditions_fresh()):
+            return self._resolve_5m_floor(user_gates)
+        gates = market_regime.compute_discovery_gates(
+            self._market_conditions, cf)
+        return self._resolve_5m_floor(gates)
 
     def live_flow_floor_5m(self) -> tuple[float, int]:
-        """Current-activity (5 m) floors enforced by the pulse gates.
-
-        Defaults derive from the effective 1 h floors as a 5-minute pace
-        (÷12), so the frozen 25k/300 policy is enforced on the CURRENT tape
-        instead of only on a cumulative hour that may be 40 minutes stale.
-        Explicit `min_live_volume_5m_usd` / `min_live_swaps_5m` override;
-        0 keeps the derivation.
-        """
+        """Current-activity (5 m) floors: explicit scaled override, else the
+        effective 1 h floors ÷12 (which already carry the regime scaling)."""
         eff = self.effective_gates()
-        cf = self.config
-        vol5 = float(getattr(cf, "min_live_volume_5m_usd", 0.0) or 0.0)
-        if vol5 <= 0:
-            vol5 = float(eff["min_volume_usd"]) / 12.0
-        sw5 = int(getattr(cf, "min_live_swaps_5m", 0) or 0)
-        if sw5 <= 0:
-            sw5 = max(1, int(eff["min_swaps"]) // 12)
-        return vol5, sw5
+        return float(eff["min_live_volume_5m_usd"]), int(eff["min_live_swaps_5m"])
 
     async def refresh_market_conditions(self) -> bool:
-        """Fetch fresh conditions + recompute effective gates. Called by the
-        poll loop every `auto_tune_refresh_seconds` and by /api/autofeed/tune_now.
-        Returns True when new conditions landed."""
+        """Fetch fresh conditions + recompute effective gates/screen/tape."""
         if not self.config.auto_tune_enabled:
             return False
         try:
@@ -1236,38 +1357,54 @@ class AutoFeed:
             return False
         if not cond:
             return False
+        cond = market_regime.describe_conditions(cond)
         self._market_conditions = cond
+        self._last_regime = market_regime.compute_regime(cond)
         gates = self._compute_tuned_gates(cond, self.config)
         scale = self._motion_scale(cond)
         self._last_tuned_gates = gates
         self._last_tune_at = time.time()
-        # Tune history ring (cap 50 entries) — lets the dashboard and any
-        # later research audit how the gates moved with the market.
-        self._tune_history.append({"ts": self._last_tune_at, "conditions": cond,
-                                   "scale": scale, "gates": gates})
+        self._sync_screen_config()
+        # Tune history ring (cap 50) — audit how gates moved with the market.
+        self._tune_history.append({
+            "ts": self._last_tune_at, "conditions": cond, "scale": scale,
+            "regime": self._last_regime, "gates": gates,
+            "screen": self._screen_config().to_dict(),
+            "tape": asdict(self.effective_quality_config()),
+        })
         if len(self._tune_history) > 50:
             self._tune_history = self._tune_history[-50:]
+        try:
+            feed_store.record_market_context(cond)
+        except Exception:
+            pass
         logger.info(
-            f"[AutoFeed] Auto-tune: SOL=${cond.get('sol_usd', 0):.1f} "
-            f"24h={cond.get('sol_chg_24h_pct', 0):+.1f}% "
-            f"venue_ratio={cond.get('venue_ratio', 0):.2f} "
+            f"[AutoFeed] Auto-tune [{cond.get('regime', '?')}]: "
+            f"SOL=${cond.get('sol_usd', 0):.1f} "
+            f"24h={cond.get('sol_chg_24h_pct', 0) or 0:+.1f}% "
+            f"sol_vol×{cond.get('solana_vol_ratio', 1):.2f} "
+            f"pumpfun×{cond.get('pumpfun_vol_ratio', 1):.2f} "
+            f"pumpswap×{cond.get('pumpswap_vol_ratio', cond.get('venue_ratio', 1)):.2f} "
+            f"tokens/s={cond.get('tokens_per_second', 0) or 0:.2f} "
             f"scale={scale:.2f} → "
-            f"mcap≥${gates['min_mcap_usd']:.0f} vol≥${gates['min_volume_usd']:.0f} "
-            f"swaps≥{gates['min_swaps']} liq≥${gates['min_liquidity_usd']:.0f}"
+            f"mcap≥${gates['min_mcap_usd']:.0f} liq≥${gates['min_liquidity_usd']:.0f} "
+            f"vol≥${gates['min_volume_usd']:.0f} swaps≥{gates['min_swaps']} "
+            f"holders≥{gates['min_holders']}"
         )
         return True
 
     async def tune_now(self) -> dict:
-        """Manual refresh hook for POST /api/autofeed/tune_now — forces a
-        conditions fetch + recompute regardless of the refresh cadence."""
+        """Manual refresh hook for POST /api/autofeed/tune_now."""
         ok = await self.refresh_market_conditions()
         return {
             "refreshed": ok,
             "auto_tune_enabled": self.config.auto_tune_enabled,
             "conditions": self._market_conditions,
+            "regime": self._last_regime,
             "effective_gates": self.effective_gates(),
+            "effective_screen": self._screen_config().to_dict(),
+            "effective_tape": asdict(self.effective_quality_config()),
         }
-
 
     # Fields every GMGN trending row MUST carry for the organic filter to be
     # meaningful (probed 2026-11-16, gmgn-cli@1.5.2 with GMGN_API_KEY from the
@@ -1430,15 +1567,15 @@ class AutoFeed:
         # ── Risk / motion gates (presence already proven — plain compares) ──
         cf = self.config
         eff = self.effective_gates()   # auto-tuned when enabled & conditions live
-        if mcap < eff["min_mcap_usd"] or mcap > cf.max_mcap_usd:
+        if mcap < eff["min_mcap_usd"] or mcap > eff["max_mcap_usd"]:
             reject("mcap_window"); return None
         if liq < eff["min_liquidity_usd"]:
             reject("min_liquidity_usd"); return None
-        if holders < cf.min_holders:
+        if eff["min_holders"] > 0 and holders < eff["min_holders"]:
             reject("min_holders"); return None
-        if cf.max_holders > 0 and holders > cf.max_holders:
+        if eff["max_holders"] > 0 and holders > eff["max_holders"]:
             reject("max_holders"); return None
-        if smart < cf.min_smart_degen_count:
+        if smart < eff["min_smart_degen_count"]:
             reject("min_smart_degen_count"); return None
         # Indicator gates: OFF by default (None/<=0) — the organic screen's
         # on-chain holder forensics is the authoritative check.  Kept as
@@ -1487,11 +1624,14 @@ class AutoFeed:
         open_ts = fopt("open_timestamp") or created
         age_min = (time.time() - open_ts) / 60.0 if open_ts > 0 else -1.0
         if age_min >= 0:
-            if cf.min_migrated_age_minutes > 0 and age_min < cf.min_migrated_age_minutes:
+            if eff["min_migrated_age_minutes"] > 0 and age_min < eff["min_migrated_age_minutes"]:
                 reject("too_fresh"); return None
-            if cf.max_migrated_age_minutes > 0 and age_min > cf.max_migrated_age_minutes:
+            if eff["max_migrated_age_minutes"] > 0 and age_min > eff["max_migrated_age_minutes"]:
                 reject("too_old"); return None
-        if cf.max_price_change_1h_pct is not None and cf.max_price_change_1h_pct > 0:
+            _max_age_h = float(eff.get("pulse_max_token_age_hours") or 0.0)
+            if _max_age_h > 0 and age_min > _max_age_h * 60.0:
+                reject("too_old"); return None
+        if eff["max_price_change_1h_pct"] > 0:
             # FAIL-CLOSED (2026-12-06): the chase gate is the main rug filter,
             # so a row whose price change is absent/unparseable must never
             # silently bypass it (the old `fopt(...) or fopt(...)` coerced a
@@ -1504,9 +1644,9 @@ class AutoFeed:
             except (TypeError, ValueError):
                 reject("shape_missing:price_change_percent1h")
                 return None
-            if chg_1h > cf.max_price_change_1h_pct:
+            if chg_1h > eff["max_price_change_1h_pct"]:
                 reject("already_pumped"); return None
-        if cf.max_price_change_5m_pct is not None and cf.max_price_change_5m_pct > 0:
+        if eff["max_price_change_5m_pct"] > 0:
             # Same fail-closed contract as the 1h cap: a missing short-window
             # change must not silently bypass the blow-off gate.
             try:
@@ -1514,7 +1654,7 @@ class AutoFeed:
             except (TypeError, ValueError):
                 reject("shape_missing:price_change_percent5m")
                 return None
-            if chg_5m > cf.max_price_change_5m_pct:
+            if chg_5m > eff["max_price_change_5m_pct"]:
                 reject("already_pumping_5m"); return None
 
         # ── Setuh tradability tiers (filter pages) ──────────────────────────
@@ -1744,7 +1884,9 @@ class AutoFeed:
             logger.warning(f"[AutoFeed] pulse watch restore failed: {e}")
             return 0
         now = time.time()
-        watch_h = max(0.1, float(self.config.pulse_watch_hours))
+        _eff = self.effective_gates()
+        watch_h = max(0.1, float(_eff.get("pulse_watch_hours")
+                                 or self.config.pulse_watch_hours))
         if not isinstance(rows, list):
             return 0
         for entry in rows:
@@ -1780,21 +1922,21 @@ class AutoFeed:
         if entry.get("pumpfun_origin") is not False:
             return False
         cf = self.config
-        direct_min_h = float(getattr(
-            cf, "pulse_direct_pool_min_age_hours", 0.0) or 0.0)
+        eff = self.effective_gates()
+        direct_min_h = float(
+            eff.get("pulse_direct_pool_min_age_hours") or 0.0)
         if direct_min_h <= 0:
             return False
         created = float(entry.get("created_at") or 0.0)
         age_now_h = max(0.0, (now - created) / 3600.0) if created > 0 else 0.0
         first_seen = float(entry.get("first_seen") or now)
-        watch_h = max(0.1, float(cf.pulse_watch_hours))
+        watch_h = max(0.1, float(eff.get("pulse_watch_hours") or cf.pulse_watch_hours))
         age_at_expiry_h = age_now_h + max(
             0.0, watch_h - (now - first_seen) / 3600.0)
         caps = [age_at_expiry_h]
-        if cf.max_migrated_age_minutes > 0:
-            caps.append(float(cf.max_migrated_age_minutes) / 60.0)
-        max_tok_h = float(getattr(
-            cf, "pulse_max_token_age_hours", 0.0) or 0.0)
+        if eff.get("max_migrated_age_minutes", 0) > 0:
+            caps.append(float(eff["max_migrated_age_minutes"]) / 60.0)
+        max_tok_h = float(eff.get("pulse_max_token_age_hours") or 0.0)
         if max_tok_h > 0:
             caps.append(max_tok_h)
         return min(caps) < direct_min_h
@@ -1808,9 +1950,10 @@ class AutoFeed:
         2026-12-08), and it must stay watched long enough to pass the gates.
         Token age still feeds the lifecycle band inside the candidate parser.
         """
-        watch_h = max(0.1, float(self.config.pulse_watch_hours))
-        max_age_h = float(getattr(
-            self.config, "pulse_max_token_age_hours", 0.0) or 0.0)
+        _eff = self.effective_gates()
+        watch_h = max(0.1, float(_eff.get("pulse_watch_hours")
+                                  or self.config.pulse_watch_hours))
+        max_age_h = float(_eff.get("pulse_max_token_age_hours") or 0.0)
         _before = len(self._pulse_watch)
         for mint, entry in list(self._pulse_watch.items()):
             if now - float(entry.get("first_seen") or now) > watch_h * 3600.0:
@@ -1828,7 +1971,8 @@ class AutoFeed:
                 continue
             if mint in self._fed_mints:
                 self._pulse_watch.pop(mint, None)
-        cap = max(1, int(self.config.pulse_max_watch))
+        cap = max(1, int(_eff.get("pulse_max_watch")
+                         or self.config.pulse_max_watch))
         if len(self._pulse_watch) > cap:
             # Keep the most active pools: a buffer overflow must not evict a
             # $1M-volume mover in favour of a just-created dust pool.
@@ -1926,6 +2070,11 @@ class AutoFeed:
             pools = await self._pulse_client.new_pools(pages=1, page=_page)
         else:
             pools = await self._pulse_client.new_pools(pages=1)
+        try:
+            self.note_launch_rate(
+                getattr(self._pulse_client, "last_new_pool_stats", None))
+        except Exception:
+            pass
         if int(getattr(self._pulse_client, "last_status", 0) or 0) == 429:
             # GeckoTerminal's public quota is bursty (~3-4 calls / 20 s).
             # Back off for 90 s and skip the backfill call as well; the
@@ -1957,7 +2106,8 @@ class AutoFeed:
             kind, arg, page = self._PULSE_BACKFILL_SOURCES[
                 self._pulse_backfill_idx % len(self._PULSE_BACKFILL_SOURCES)]
             self._pulse_backfill_idx += 1
-            max_age = float(self.config.pulse_backfill_max_age_hours) * 3600.0
+            _eff = self.effective_gates()
+            max_age = float(_eff.get("pulse_backfill_max_age_hours", 0.0) or 0.0) * 3600.0
             try:
                 if kind == "trending":
                     hot = await self._pulse_client.trending_pools(
@@ -2068,7 +2218,7 @@ class AutoFeed:
             reasons.append(dp)
         if mcap < eff["min_mcap_usd"]:
             reasons.append(f"mcap {mcap:.0f}")
-        if mcap > cf.max_mcap_usd:
+        if mcap > eff["max_mcap_usd"]:
             reasons.append(f"mcap_high {mcap:.0f}")
         if liq < eff["min_liquidity_usd"]:
             reasons.append(f"liq {liq:.0f}")
@@ -2084,28 +2234,27 @@ class AutoFeed:
         open_ts = float(entry.get("created_at") or 0.0)
         age_min = (now - open_ts) / 60.0 if open_ts > 0 else -1.0
         if age_min >= 0:
-            if cf.min_migrated_age_minutes > 0 and \
-                    age_min < cf.min_migrated_age_minutes:
+            if eff["min_migrated_age_minutes"] > 0 and \
+                    age_min < eff["min_migrated_age_minutes"]:
                 reasons.append(f"age {age_min:.1f}m")
-            if cf.max_migrated_age_minutes > 0 and \
-                    age_min > cf.max_migrated_age_minutes:
+            if eff["max_migrated_age_minutes"] > 0 and \
+                    age_min > eff["max_migrated_age_minutes"]:
                 reasons.append(f"age_old {age_min/60:.1f}h")
-            max_age_h = float(getattr(
-                cf, "pulse_max_token_age_hours", 0.0) or 0.0)
+            max_age_h = float(eff.get("pulse_max_token_age_hours") or 0.0)
             if max_age_h > 0 and age_min > max_age_h * 60.0:
                 reasons.append(f"age_cap {age_min/60:.0f}h")
-        if (cf.max_price_change_1h_pct or 0) > 0 and \
-                chg_1h > float(cf.max_price_change_1h_pct):
+        if eff["max_price_change_1h_pct"] > 0 and \
+                chg_1h > eff["max_price_change_1h_pct"]:
             reasons.append(f"chg1h {chg_1h:.0f}%")
-        if (cf.max_price_change_5m_pct or 0) > 0 and \
-                chg_5m > float(cf.max_price_change_5m_pct):
+        if eff["max_price_change_5m_pct"] > 0 and \
+                chg_5m > eff["max_price_change_5m_pct"]:
             reasons.append(f"chg5m {chg_5m:.0f}%")
         ut = int((entry.get("gecko") or {}).get("unique_traders_1h") or 0)
-        min_ut = int(getattr(cf, "pulse_min_unique_traders_1h", 0) or 0)
+        min_ut = int(eff.get("pulse_min_unique_traders_1h") or 0)
         if min_ut > 0 and ut > 0 and ut < min_ut:
             reasons.append(f"viewers {ut}")
-        direct_min_h = float(getattr(
-            cf, "pulse_direct_pool_min_age_hours", 0.0) or 0.0)
+        direct_min_h = float(
+            eff.get("pulse_direct_pool_min_age_hours") or 0.0)
         if (entry.get("pumpfun_origin") is False and direct_min_h > 0
                 and age_min < direct_min_h * 60.0):
             reasons.append(f"direct_young {age_min/60:.1f}h")
@@ -2322,7 +2471,7 @@ class AutoFeed:
             return None
         cf = self.config
         eff = self.effective_gates()
-        if mcap < eff["min_mcap_usd"] or mcap > cf.max_mcap_usd:
+        if mcap < eff["min_mcap_usd"] or mcap > eff["max_mcap_usd"]:
             reject("mcap_window"); return None
         if liq < eff["min_liquidity_usd"]:
             reject("min_liquidity_usd"); return None
@@ -2336,28 +2485,27 @@ class AutoFeed:
         if swaps_5m < min_swaps5:
             reject("min_swaps_5m"); return None
         age_min = (time.time() - created) / 60.0
-        if cf.min_migrated_age_minutes > 0 and \
-                age_min < cf.min_migrated_age_minutes:
+        if eff["min_migrated_age_minutes"] > 0 and \
+                age_min < eff["min_migrated_age_minutes"]:
             reject("too_fresh"); return None
-        if cf.max_migrated_age_minutes > 0 and \
-                age_min > cf.max_migrated_age_minutes:
+        if eff["max_migrated_age_minutes"] > 0 and \
+                age_min > eff["max_migrated_age_minutes"]:
             reject("too_old"); return None
-        max_age_h = float(getattr(cf, "pulse_max_token_age_hours", 0.0) or 0.0)
+        max_age_h = float(eff.get("pulse_max_token_age_hours") or 0.0)
         if max_age_h > 0 and age_min > max_age_h * 60.0:
             reject("bad_created_at"); return None
-        direct_min_h = float(getattr(
-            cf, "pulse_direct_pool_min_age_hours", 0.0) or 0.0)
+        direct_min_h = float(eff.get("pulse_direct_pool_min_age_hours") or 0.0)
         if (raw.get("_pumpfun_origin") is False and direct_min_h > 0
                 and age_min < direct_min_h * 60.0):
             reject("direct_pool_too_young"); return None
-        if (cf.max_price_change_1h_pct or 0) > 0 and \
-                chg_1h > float(cf.max_price_change_1h_pct):
+        if eff["max_price_change_1h_pct"] > 0 and \
+                chg_1h > eff["max_price_change_1h_pct"]:
             reject("already_pumped"); return None
-        if (cf.max_price_change_5m_pct or 0) > 0 and \
-                chg_5m > float(cf.max_price_change_5m_pct):
+        if eff["max_price_change_5m_pct"] > 0 and \
+                chg_5m > eff["max_price_change_5m_pct"]:
             reject("already_pumping_5m"); return None
         ut = int((raw.get("_gecko") or {}).get("unique_traders_1h") or 0)
-        min_ut = int(getattr(cf, "pulse_min_unique_traders_1h", 0) or 0)
+        min_ut = int(eff.get("pulse_min_unique_traders_1h") or 0)
         if min_ut > 0 and ut > 0 and ut < min_ut:
             reject("min_viewers"); return None
         holders = int(rug.get("total_holders") or 0)
@@ -2365,9 +2513,9 @@ class AutoFeed:
         # that as UNKNOWN, not as zero holders: the organic screen's
         # distribution checks still run and an unavailable screen keeps the
         # candidate queued, so nothing unscreened can be fed.
-        if cf.min_holders > 0 and holders > 0 and holders < cf.min_holders:
+        if eff["min_holders"] > 0 and holders > 0 and holders < eff["min_holders"]:
             reject("min_holders"); return None
-        if cf.max_holders > 0 and holders > cf.max_holders:
+        if eff["max_holders"] > 0 and holders > eff["max_holders"]:
             reject("max_holders"); return None
         # Renounced authorities: RugCheck returns the chain truth (null =
         # revoked).  Missing keys = shape failure, never a silent pass.
@@ -2483,6 +2631,12 @@ class AutoFeed:
         total_parsed = 0
         new_count = 0
         new_cands: list[Candidate] = []
+        _eff = self.effective_gates()
+        _ttl_s = float(_eff.get("feed_candidate_ttl_seconds")
+                       or self.config.feed_candidate_ttl_seconds or 0.0)
+        _cooldown_min = float(_eff.get("cooldown_after_feed_minutes")
+                              if _eff.get("cooldown_after_feed_minutes") is not None
+                              else self.config.cooldown_after_feed_minutes)
         reject_tally: dict[str, int] = {}
         for row in rows:
             cand = self._to_candidate(row, reject_tally)
@@ -2492,7 +2646,7 @@ class AutoFeed:
             # Dedup — never re-feed within sane age window
             existing = self._seen.get(cand.mint)
             if existing is not None:
-                if existing.age_minutes < max(1.0, self.config.cooldown_after_feed_minutes):
+                if existing.age_minutes < max(1.0, _cooldown_min):
                     continue
                 # Re-parse after the cooldown: keep the ORIGINAL discovery
                 # time so the feed TTL is honest about how long the token has
@@ -2576,7 +2730,8 @@ class AutoFeed:
             return
 
         budget = max(1, min(
-            int(self.config.max_feeds_per_tick),
+            int(_eff.get("max_feeds_per_tick")
+                or self.config.max_feeds_per_tick),
             int(self.config.max_concurrent_feed) - active,
         ))
 
@@ -2596,7 +2751,7 @@ class AutoFeed:
         # distinct candidates.  Every Tier0 survivor is kept here until it is
         # screened, fed, rejected, or TTL-expired.
         now = time.time()
-        ttl_s = float(self.config.feed_candidate_ttl_seconds or 0.0)
+        ttl_s = _ttl_s
         for mint, c in list(self._pending_screen.items()):
             if ttl_s > 0 and now - float(c.first_discovered or c.first_seen) > ttl_s:
                 self._pending_screen.pop(mint, None)
@@ -2659,11 +2814,21 @@ class AutoFeed:
                     break
                 probe_batch.append(cand)
 
+            _quality_cfg = self.effective_quality_config()
+
             async def _probe_one(cand: Candidate):
                 try:
+                    import inspect
                     from market_quality import probe_market_quality
+                    _kw = {}
+                    try:
+                        if "cfg" in inspect.signature(probe_market_quality).parameters:
+                            _kw["cfg"] = _quality_cfg
+                    except (TypeError, ValueError):
+                        _kw = {}
                     return await asyncio.wait_for(
-                        probe_market_quality(cand.mint), timeout=30.0)
+                        probe_market_quality(cand.mint, **_kw),
+                        timeout=30.0)
                 except Exception as e:
                     logger.debug(
                         f"[AutoFeed] tape probe error {cand.mint[:8]}…: {e}")
@@ -2825,7 +2990,7 @@ class AutoFeed:
         cooldown_ok = True
         if self._last_fed_at > 0:
             cooldown_ok = ((time.time() - self._last_fed_at) / 60.0
-                           >= self.config.cooldown_after_feed_minutes)
+                           >= _cooldown_min)
 
         fed_mints: set[str] = set()
         _dedupe_h = float(getattr(self.config, "dedupe_recent_hours", 0) or 0)
@@ -2844,8 +3009,7 @@ class AutoFeed:
             # Stale-candidate guard: if it waited past its TTL, the pump it was
             # selected for is over.  Do not start a session on a dead chase.
             waited = time.time() - float(cand.first_discovered or cand.first_seen)
-            if self.config.feed_candidate_ttl_seconds > 0 and \
-                    waited > self.config.feed_candidate_ttl_seconds:
+            if _ttl_s > 0 and waited > _ttl_s:
                 self.total_dropped_stale += 1
                 cand.verdict = "dropped_stale"
                 feed_store.record_event(
@@ -2973,6 +3137,23 @@ class AutoFeed:
 
     # ── Snapshot (REST/WS UI) ────────────────────────────────────────────────
 
+    def _tape_motion_snapshot(self) -> dict:
+        q = self.effective_quality_config()
+        return {
+            "bucket_seconds": q.motion_bucket_seconds,
+            "min_bucket_coverage": q.motion_min_bucket_coverage,
+            "max_quiet_bucket_run": q.motion_max_quiet_bucket_run,
+            "max_recency_seconds": q.motion_max_recency_seconds,
+            "min_span_seconds": q.motion_min_span_seconds,
+            "min_swaps": q.min_swaps,
+            "min_unique_traders": q.min_unique_traders,
+            "min_buy_volume_share": q.min_buy_volume_share,
+            "min_median_trade_sol": q.min_median_trade_sol,
+            "max_dust_share": q.max_dust_share,
+            "max_top_wallet_volume_share": q.max_top_wallet_volume_share,
+            "lookback_seconds": q.lookback_seconds,
+        }
+
     def snapshot(self) -> dict:
         return {
             "enabled":   self.config.enabled,
@@ -3067,19 +3248,9 @@ class AutoFeed:
             "tape_unavailable_tally": dict(self._tape_unavailable_tally),
             "tape_quality_enabled": self.config.tape_quality_enabled,
             "tape_quality_max_probes_per_tick": self.config.tape_quality_max_probes_per_tick,
-            # Continuity-of-motion probe config (2026-12-13): report the
-            # live QualityConfig defaults so the dashboard can show what
-            # "has motion" means without a probe import on the hot path.
-            "tape_motion": {
-                "bucket_seconds": 90,
-                "min_bucket_coverage": 0.50,
-                "max_quiet_bucket_run": 3,
-                "max_recency_seconds": 180.0,
-                "min_span_seconds": 600.0,
-                "min_swaps": 12,
-                "min_unique_traders": 6,
-                "min_buy_volume_share": 0.45,
-            },
+            # Continuity / order-flow probe config — regime-scaled live.
+            "tape_motion": self._tape_motion_snapshot(),
+            "effective_tape_config": asdict(self.effective_quality_config()),
             "migration_discovery_enabled": self.config.migration_discovery_enabled,
             "total_migration_events": self.total_migration_events,
             "last_migration_event_at": self.last_migration_event_at,
@@ -3104,7 +3275,14 @@ class AutoFeed:
             "auto_tune_refresh_seconds": self.config.auto_tune_refresh_seconds,
             "auto_tune_mcap_grad_discount": self.config.auto_tune_mcap_grad_discount,
             "market_conditions": self._market_conditions,
+            "regime": self._last_regime or (
+                market_regime.compute_regime(self._market_conditions)
+                if self._market_conditions else {}),
             "effective_gates": self.effective_gates(),
+            "effective_screen": self._screen_config().to_dict(),
+            "launch_rate_current": self._current_launch_rate(),
+            "launch_rate_baseline": self._launch_rate_baseline,
+            "launch_rate_samples": len(self._launch_samples),
             "last_tune_at": self._last_tune_at,
             "tune_history": self._tune_history[-10:],
             "last_poll_at": self.last_poll_at,

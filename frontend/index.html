@@ -493,7 +493,7 @@
               <div class="form-group">
                 <label class="form-label">Min MCap ($) — absolute floor</label>
                 <input id="af-min-mcap" type="number" class="form-input" value="20000" step="1000" min="0"
-                  title="Axiom filter: Market Cap Min $20,000. The pulse feeds recently-migrated PumpSwap pools; the organic screen is the rug decision." />
+                  title="Restored OG-policy market-cap floor (validated against reference cohorts); auto-tune scales it continuously with SOL price, Solana/pump.fun volumes and launch rate." />
               </div>
               <div class="form-group">
                 <label class="form-label">Max MCap ($)</label>
@@ -506,7 +506,7 @@
               <div class="form-group">
                 <label class="form-label">Min Holders</label>
                 <input id="af-min-holders" type="number" class="form-input" value="400" step="50" min="0"
-                  title="Participation floor (2026-12-21): restored 400 — the first-100-unseen / OG-era default; the 150 relaxation admitted thin, low-breadth tapes." />
+                  title="Restored OG-policy holder floor (400); auto-tune scales it with activity and launch rate." />
               </div>
               <div class="form-group">
                 <label class="form-label">Max Holders (0=off)</label>
@@ -520,12 +520,12 @@
               <div class="form-group">
                 <label class="form-label">Min Volume ($) — sustained (trending interval)</label>
                 <input id="af-min-volume" type="number" class="form-input" value="25000" step="500" min="0"
-                  title="1h USD volume floor (2026-12-17: restored $25k — the 12-13 $2.5k existence floor let mature low-flow tokens dominate and the engine rarely traded them). Fresh pools below this are mostly quiet tapes the V2 strategy cannot enter." />
+                  title="Restored OG-policy 1h volume floor ($25k); auto-tune scales it continuously with SOL price and Solana/pump.fun volume/launch regime." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min Swaps — sustained (trending interval)</label>
                 <input id="af-min-swaps" type="number" class="form-input" value="300" step="10" min="0"
-                  title="1h swap floor (2026-12-17: restored 300 — the 12-13 floor of 60 admitted quiet tokens that produced almost no trades). The tape probe still verifies continuous motion on top of this." />
+                  title="Restored OG-policy 1h swap floor (300); auto-tune scales it with market heat; tape probe verifies continuity." />
               </div>
               <div class="form-group">
                 <label class="form-label">Live Min Volume ($) — 5m liveness</label>
@@ -660,7 +660,7 @@
               <label><input type="checkbox" id="af-screen-enforce-score" /> Enforce risk score (shadow otherwise)</label>
             </div>
 
-            <h4 class="af-subhead">Axiom-style filters (2026-12-08 user config)</h4>
+            <h4 class="af-subhead">Axiom-style filters (OG policy defaults, auto-tuned by regime)</h4>
             <div class="af-grid">
               <div class="form-group">
                 <label class="form-label">Max Dev Holding % (12)</label>
@@ -668,8 +668,8 @@
                   title="Axiom Dev Holding % Max. Mint creator is excluded from the public float by default (Axiom semantics); this gate applies to non-excluded creator rows." />
               </div>
               <div class="form-group">
-                <label class="form-label">Max Insiders % (10)</label>
-                <input id="af-max-insiders" type="number" class="form-input" value="10" step="1" min="0"
+                <label class="form-label">Max Insiders % (15)</label>
+                <input id="af-max-insiders" type="number" class="form-input" value="15" step="1" min="0"
                   title="Launch-window co-buy supply (creator excluded) above this % is an insider-controlled float." />
               </div>
               <div class="form-group">
@@ -685,7 +685,7 @@
               <div class="form-group">
                 <label class="form-label">Min Unique Traders 1h (40)</label>
                 <input id="af-min-viewers" type="number" class="form-input" value="40" step="5" min="0"
-                  title="Axiom 'Active Viewers' translation: unique traders in the pool's 1h Gecko snapshot. 2026-12-21: restored 40 — the first-100-unseen / OG-era default; the 12 relaxation let thin single-actor-ish tapes through." />
+                  title="Axiom 'Active Viewers' translation: unique traders in the pool's 1h Gecko snapshot. Restored OG-policy anchor 40; auto-tune scales it with market heat." />
               </div>
               <div class="form-group">
                 <label class="form-label">Min 5m Volume $</label>
@@ -1038,7 +1038,7 @@
       setTimeout(check, 1000);
     })();
   </script>
-  <script src="/static/js/app.js?v=151"></script>
+  <script src="/static/js/app.js?v=152"></script>
 </body>
 
 </html>

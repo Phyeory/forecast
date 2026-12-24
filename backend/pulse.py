@@ -130,6 +130,57 @@ def _symbol_from_name(name: str) -> str:
     return s
 
 
+def parse_creation_stats(payload: dict, now: Optional[float] = None) -> dict:
+    """Measure the Solana / pump.fun token-creation pulse in a new_pools page.
+
+    GeckoTerminal's ``new_pools`` page is newest-first across all Solana DEXes
+    and carries ``pool_created_at`` on every row.  Counting rows over the
+    span between the oldest and newest pool creation gives a direct
+    ``tokens created per second`` estimate (including the ``pumpfun`` bonding
+    curve launches that never reach PumpSwap).  The AutoFeed market-regime
+    layer uses this as a live demand/froth input alongside DEX volumes.
+    """
+    now = now if now is not None else time.time()
+    total = pumpfun = pumpswap = 0
+    created_ts: list[float] = []
+    for item in payload.get("data") or []:
+        try:
+            attrs = item.get("attributes") or {}
+            rel = item.get("relationships") or {}
+            dex = str(((rel.get("dex") or {}).get("data") or {}).get("id") or "")
+            total += 1
+            if dex in ("pumpfun", "pump-fun"):
+                pumpfun += 1
+            elif dex == PUMPSWAP_DEX:
+                pumpswap += 1
+            ts = parse_iso_ts(attrs.get("pool_created_at"))
+            if ts > 0:
+                created_ts.append(ts)
+        except Exception:
+            continue
+    span = 0.0
+    if len(created_ts) >= 2:
+        span = max(created_ts) - min(created_ts)
+    tps = None
+    if span >= 2.0 and total > 0:
+        tps = total / span
+    pf_tps = None
+    if span >= 2.0 and pumpfun > 0:
+        pf_tps = pumpfun / span
+    return {
+        "ts": now,
+        "total_pools": total,
+        "pumpfun_pools": pumpfun,
+        "pumpswap_pools": pumpswap,
+        "span_seconds": round(span, 3),
+        "tokens_per_second": tps,
+        "pumpfun_tokens_per_second": pf_tps,
+        "oldest_created_at": min(created_ts) if created_ts else 0.0,
+        "newest_created_at": max(created_ts) if created_ts else 0.0,
+        "samples": len(created_ts),
+    }
+
+
 def parse_pools_payload(payload: dict, source: str,
                         max_age_seconds: float = 0.0,
                         now: Optional[float] = None) -> list[PulsePool]:
@@ -196,6 +247,7 @@ class GeckoPulseClient:
         self._lock = asyncio.Lock()
         self.last_error = ""
         self.last_status = 0
+        self.last_new_pool_stats: dict = {}
         self._session: Optional[aiohttp.ClientSession] = None
 
     async def _get(self, path: str, params: Optional[dict] = None) -> Optional[dict]:
@@ -231,23 +283,51 @@ class GeckoPulseClient:
 
         Page 1 covers ~75 s of chain time (≈20 pools/page and pump.fun
         launches dominate); page 2 catches a burst that pushed a PumpSwap
-        creation off page 1 between polls.
+        creation off page 1 between polls.  Also records creation-rate stats
+        for all DEXes (``last_new_pool_stats``) for the market-regime layer.
         """
         out: list[PulsePool] = []
         seen: set[str] = set()
         _page = int(page or 0)
         _pages = ([_page] if _page > 0
                   else list(range(1, max(1, int(pages)) + 1)))
+        stats = {"total_pools": 0, "pumpfun_pools": 0, "pumpswap_pools": 0,
+                 "samples": 0, "_min_created": 0.0, "_max_created": 0.0}
         for page in _pages:
             payload = await self._get(
                 f"/networks/{NETWORK}/new_pools", {"page": str(page)})
             if not payload:
                 continue
+            st = parse_creation_stats(payload)
+            stats["total_pools"] += st["total_pools"]
+            stats["pumpfun_pools"] += st["pumpfun_pools"]
+            stats["pumpswap_pools"] += st["pumpswap_pools"]
+            stats["samples"] += st["samples"]
+            for key, agg in (("oldest_created_at", min), ("newest_created_at", max)):
+                v = st.get(key) or 0.0
+                if v > 0:
+                    cur = stats.get("_min_created" if agg is min else "_max_created", 0.0)
+                    stats["_min_created" if agg is min else "_max_created"] = (
+                        agg(cur, v) if cur > 0 else v)
             for p in parse_pools_payload(payload, source="gecko_new_pool"):
                 if p.mint in seen:
                     continue
                 seen.add(p.mint)
                 out.append(p)
+        min_c = stats.pop("_min_created", 0.0)
+        max_c = stats.pop("_max_created", 0.0)
+        span = max(0.0, max_c - min_c) if min_c and max_c else 0.0
+        stats["oldest_created_at"] = min_c
+        stats["newest_created_at"] = max_c
+        stats["span_seconds"] = round(span, 3)
+        stats["tokens_per_second"] = (
+            stats["total_pools"] / span
+            if span >= 2.0 and stats["total_pools"] > 0 else None)
+        stats["pumpfun_tokens_per_second"] = (
+            stats["pumpfun_pools"] / span
+            if span >= 2.0 and stats["pumpfun_pools"] > 0 else None)
+        stats["ts"] = time.time()
+        self.last_new_pool_stats = stats
         return out
 
     async def trending_pools(self, duration: str = "1h",

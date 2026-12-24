@@ -108,6 +108,7 @@ graph TD
   first endpoint (publicnode) and only spill to mainnet-beta while it is cooling, keep their
   **newest gap-free prefix** on budget exhaustion (never discard 40 s of work), and are
   bounded to 700 sigs / 40 s so a launch is not stuck behind a 1000-tx walk.
+- **Adaptive market-regime thresholds (`market_regime.py`)** — neutral anchors are the OG discovery operating point (20k/5k/400/25k/300, 300%/25% chase) plus the **2026-12-24 feed-rate relaxation** (user directive: "more relaxed on the rug and bundler risks but not too loose that just feeds fake volume tokens… ~20-30 tokens fed per night and 4-6 on each start"): screen anchors top1 .10 / top10 .50 / dominant .28 / dev .12 / insider .15 / bh-share .80 / bh-min-supply .22 / funder .28 / fresh .28 / launch .28 / union .42 (aged .10/.65/.31/.31/.47).  Validation corpus: `autofeed_reference_profile.json` (derived from the first 100 unseen tokens, the OG `price_data.db` corpus and the last 3 days of fed tokens via `analysis/derive_autofeed_reference.py`; its fed-only p10/p95 quantiles are audit references, not hard caps — using them directly starved the feed).  Live SOL price/momentum, Solana DEX / pump.fun / PumpSwap volumes and tokens created per second (GeckoTerminal `new_pools` / PumpPortal) scale every decision threshold continuously within absolute guards — discovery floors/caps/chase/windows, every organic-screen supply cap/fingerprint tolerance/count/timing window/reject memory, every tape-probe flow/ticket/dust/top-wallet/motion threshold, and `max_feeds_per_tick`; hot/launch-burst regimes tighten moderately, cold regimes ease, and the dashboard HTML defaults mirror the neutral anchors (screen 12/15/80).  Only operational/resource limits stay static by design: `max_concurrent_feed` 20 (WS subscription safety cap), poll/refresh cadence, fetch/probe budgets and timeouts.  `auto_tune_enabled=False` restores static user gates; `effective_gates` / `effective_screen` / `effective_tape_config` expose live values in `/api/autofeed/status` and the Auto-Tune strip renders all three; `market_context` persists snapshots.
 - **`organic_screen.py` / `tape_integrity.py`** — autofeed quality gates (2026-11-27).
   **GMGN-FREE since 2026-12-08 (user directive: "completely ditch gmgn").** Raw
   holder rows come from RugCheck's public `/report` (`topHolders` + `totalHolders` +
@@ -234,12 +235,17 @@ graph TD
   showed dev 0% while its creator wallet held 38.44% on-chain — that bag dumped
   the token −82% / liq→0 within 20 min, so the raw balance is authoritative;
   `exclude_creator_holdings` is opt-in and defaults False), insiders
-  (launch-window co-buy supply) ≤10%, "Active Viewers ≥40" translated to ≥40
-  unique traders in the pool's 1h Gecko snapshot, and a "100% bundle"
-  translation: ≥80% of the visible top-10 wallets inside any coordination set
-  rejects (`bundle_holders_8/10` — BITCAT/RWA/BXBL).  Top-10 and bundle-supply
-  fields are left loose per the user's blank Axiom fields; the union cap (35%)
-  remains as the price-control guard.  **Direct PumpSwap pools** (no pumpfun
+  (launch-window co-buy supply) ≤15% (2026-12-24 relaxation; was 10%),
+  "Active Viewers ≥40" translated to ≥40 unique traders in the pool's 1h
+  Gecko snapshot, and a "100% bundle" translation: ≥80% of the visible top-10
+  wallets inside any coordination set AND a material union coordination
+  supply (`bundle_holder_min_supply` anchor 22%, effective ~20% at current
+  heat) rejects (`bundle_holders_8/10`; the 2026-12-24 supply floor stops
+  dust clusters like SC 3.7% / QSOLC 12.1% / JUNE 18.9% from rejecting,
+  while XMASMOON 31.6% / Santa 31.3% / PUTIN 26.4% still reject).  Top-10 and
+  bundle-supply fields are left loose per the user's blank Axiom fields; the
+  union cap (42% neutral, 47% aged) remains as the price-control guard.
+  **Direct PumpSwap pools** (no pumpfun
   curve pair, mint not ending "pump") must be ≥6 h old
   (`pulse_direct_pool_min_age_hours`): UBF/BXBL were <2 h and rugged −68/−80%.
   All knobs are hot-swappable and exposed in the dashboard's Axiom-filters
