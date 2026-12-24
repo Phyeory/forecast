@@ -2458,3 +2458,71 @@ def test_auto_feed_plugin_uses_per_market_effective_gates(monkeypatch):
     assert "holders_low" not in reasons
     pool.market_cap_usd = 8_000.0
     assert "mcap_low" in feed._plugin_gate_reasons(pool)
+
+
+def test_auto_feed_refreshes_each_evm_market_from_its_own_conditions(monkeypatch):
+    import market_regime
+    from autofeed import AutoFeed, AutofeedConfig
+
+    class _Adapter:
+        def __init__(self, mid, cond):
+            self.spec = SimpleNamespace(id=mid)
+            self._cond = dict(cond)
+            self.calls = 0
+        async def market_conditions(self, refresh=False):
+            self.calls += 1
+            return dict(self._cond)
+        def effective_discovery_gates(self, cf=None):
+            return market_regime.compute_evm_discovery_gates(self._cond, cf)
+        def regime_snapshot(self, cf=None):
+            import market_regime as mr
+            return {
+                "conditions": self._cond,
+                "regime": mr.compute_regime(self._cond),
+                "effective_gates": self.effective_discovery_gates(cf),
+                "effective_probe": {},
+                "effective_screen": {},
+            }
+
+    hot = _regime_cond("hot")
+    hot["market_id"] = "base"
+    cold = _regime_cond("cold")
+    cold["market_id"] = "robinhood"
+    a_base = _Adapter("base", hot)
+    a_rh = _Adapter("robinhood", cold)
+    cf = AutofeedConfig(enabled_markets=["base", "robinhood"],
+                        auto_tune_enabled=True)
+    cf.min_mcap_usd = 10_000.0
+    cf.min_liquidity_usd = 3_000.0
+    cf.min_holders = 25
+    cf.min_volume_usd = 5_000.0
+    cf.min_swaps = 30
+    cf.max_price_change_1h_pct = 1_000.0
+    cf.max_price_change_5m_pct = 350.0
+    cf.pulse_max_token_age_hours = 720.0
+    feed = AutoFeed(cf)
+    adapters = [a_base, a_rh]
+    by_id = {"base": a_base, "robinhood": a_rh}
+    monkeypatch.setattr(feed, "_enabled_plugin_adapters", lambda: adapters)
+    monkeypatch.setattr(feed, "_plugin_adapter_for", lambda mid: by_id[mid])
+    async def _no_native():
+        raise AssertionError("EVM-only config must not fetch Solana conditions")
+    monkeypatch.setattr(feed, "_fetch_market_conditions", _no_native)
+    assert asyncio.run(feed.refresh_market_conditions()) is True
+    assert set(feed._plugin_conditions) == {"base", "robinhood"}
+    snap = feed.snapshot()
+    assert set(snap["market_regimes"]) == {"base", "robinhood"}
+    assert snap["market_conditions"]["market_id"] == "base"
+    assert snap["effective_gates"]["min_mcap_usd"] > 10_000.0
+    rh_gates = a_rh.effective_discovery_gates(cf)
+    assert rh_gates["min_mcap_usd"] < 10_000.0
+    assert snap["effective_gates"]["min_mcap_usd"] != rh_gates["min_mcap_usd"]
+    # A pool's gate evaluation uses its own market's effective gates.
+    pool = SimpleNamespace(
+        market="robinhood", market_cap_usd=9_000.0, liquidity_usd=3_500.0,
+        volume_1h=6_000.0, volume_5m=500.0, swaps_1h=35, swaps_5m=6,
+        price_change_1h=10.0, price_change_5m=5.0,
+        created_at=time.time() - 60, extra={"holders": 20})
+    assert "mcap_low" not in feed._plugin_gate_reasons(pool)
+    pool.market = "base"
+    assert "mcap_low" in feed._plugin_gate_reasons(pool)
