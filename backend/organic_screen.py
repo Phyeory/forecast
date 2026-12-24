@@ -104,12 +104,11 @@ class ScreenConfig:
     # wallets in the top 10 even when the supply per wallet is small; an
     # organic table has a few flagged wallets, not 8-10 of 10.
     max_bundle_holder_share: float = 0.80
-    # 2026-12-24 feed-rate relaxation (user directive): holder-count alone
-    # rejected dust clusters whose combined supply could not move the price
-    # (SC 3.7%, QSOLC 12.1%, JUNE 18.9% union).  The bundle-holder-share test
-    # only fires when the union coordination supply is also material — at
-    # least this share (reference anchor 0.22 = the single-fingerprint cap).
-    # 0 disables the floor (legacy membership-only behavior).
+    # 2026-12-24 relaxation knob RETIRED: the membership-only bundle gate is
+    # the restored OG policy (commit 1bb6033); a dust-floor anchor of 0.22
+    # admitted 10/10 bundle-holder rows whose union supply was 9-19% and the
+    # live feed became mostly rugs/bundles.  Kept at 0.0 (disabled) so the
+    # knob remains available for explicit manual experiments only.
     bundle_holder_min_supply: float = 0.0
     # Young-token dispersed-bundle heuristic (2026-12-08): a 10-minute-old
     # token with thousands of holders whose top-10 is <5% is a bundled launch
@@ -592,9 +591,8 @@ def evaluate_holders(
     # Bundle-holder share (Axiom "100% bundle"): fraction of the visible
     # top-10 wallets inside any coordination set.  RWA 10/10 same funder,
     # UBF 10/10 launch-window, BITCAT 8/10 equal-balance; Poppy/RUMORS 2/10.
-    # 2026-12-24: the membership count only gates when the coordinated supply
-    # union is material (>= bundle_holder_min_supply) — a dust cluster of
-    # tiny launch wallets cannot own the price dynamic.
+    # OG membership gate (restored 2026-12-24 evening): share alone rejects
+    # (bundle_holder_min_supply defaults to 0 = disabled).
     if top and cfg.max_bundle_holder_share is not None \
             and cfg.max_bundle_holder_share > 0:
         _top_in = sum(1 for h in top if h["owner"] in union_owners)

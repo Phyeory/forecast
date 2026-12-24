@@ -38,11 +38,13 @@ def make_feed(**over) -> AutoFeed:
 # ── _compute_tuned_gates ────────────────────────────────────────────────────
 
 def test_compute_solid_conditions():
+    import market_regime
     cf = AutofeedConfig()
     cf.min_volume_usd = 25_000.0
     cf.min_swaps = 900
-    # reference SOL price ($70) + neutral venue/momentum -> anchors unchanged
-    cond = {"sol_usd": 70.0, "sol_chg_24h_pct": 0.0, "venue_ratio": 1.0}
+    # reference commit-day SOL ($57.5) + neutral venue/momentum -> anchors unchanged
+    cond = {"sol_usd": market_regime.REFERENCE_SOL_USD,
+            "sol_chg_24h_pct": 0.0, "venue_ratio": 1.0}
     g = AutoFeed._compute_tuned_gates(cond, cf, now=time.time())
     assert abs(g["min_volume_usd"] - 25_000.0) < 1e-6
     assert g["min_swaps"] == 900
@@ -52,8 +54,10 @@ def test_compute_solid_conditions():
 def test_mcap_floor_scales_with_sol_price_and_grad_anchor_optin():
     """USD floors translate with SOL price; discount >0 still re-anchors to
     the SOL-graduation frontier."""
+    import market_regime
     cf = AutofeedConfig()
-    cond = {"sol_usd": 70.0, "sol_chg_24h_pct": 0.0, "venue_ratio": 1.0}
+    cond = {"sol_usd": market_regime.REFERENCE_SOL_USD,
+            "sol_chg_24h_pct": 0.0, "venue_ratio": 1.0}
     g = AutoFeed._compute_tuned_gates(cond, cf, now=time.time())
     assert abs(g["min_mcap_usd"] - cf.min_mcap_usd) < 1e-6
     cond["sol_usd"] = 240.0
@@ -518,6 +522,24 @@ def test_reference_anchors_match_reference_profile():
     assert abs(AutofeedConfig().min_mcap_usd - market_regime.DISCOVERY_ANCHORS["min_mcap_usd"]) < 500
     assert abs(AutofeedConfig().min_volume_usd - market_regime.DISCOVERY_ANCHORS["min_volume_usd"]) < 500
     assert abs(AutofeedConfig().min_swaps - market_regime.DISCOVERY_ANCHORS["min_swaps"]) < 5
+    # Restored OG (1bb6033, 2026-12-22) screen anchors — not the 12-24 relaxation.
+    a = market_regime.SCREEN_ANCHORS
+    assert a["max_insider_supply_pct"] == 0.10
+    assert a["union_cluster_max_supply"] == 0.35
+    assert a["dominant_cluster_supply"] == 0.22
+    assert a["fresh_max_supply"] == 0.22
+    assert a["launch_bundle_max_supply"] == 0.22
+    assert a["funder_cluster_max_supply"] == 0.22
+    assert a["max_bundle_holder_share"] == 0.80
+    assert a["bundle_holder_min_supply"] == 0.0
+    assert a["aged_dominant_cluster_supply"] == 0.25
+    assert a["aged_fresh_max_supply"] == 0.25
+    assert a["aged_union_cluster_max_supply"] == 0.40
+    # Reference conditions are the commit day.
+    assert market_regime.REFERENCE_SOL_USD == 57.5
+    assert market_regime.REFERENCE_SOLANA_DEX_VOL_USD == 1.0e9
+    assert market_regime.REFERENCE_PUMPFUN_VOL_USD == 78e6
+    assert market_regime.REFERENCE_PUMPSWAP_VOL_USD == 110e6
 
 
 def test_all_levers_move_with_volume_launch_rate_and_sol_price():
@@ -546,6 +568,24 @@ def test_all_levers_move_with_volume_launch_rate_and_sol_price():
     slow = _rich_cond(tokens_per_second=0.2)
     fast = _rich_cond(tokens_per_second=1.2)
     assert AutoFeed._motion_scale(fast) > AutoFeed._motion_scale(slow)
+    # Commit-day reference: at the commit-day conditions the regime scale is ~1
+    # so effective thresholds equal the restored OG anchors, while today's
+    # warmer conditions (>1) tighten them.
+    import market_regime
+    commit = _rich_cond(
+        sol_usd=57.2, sol_chg_24h_pct=-1.5,
+        solana_dex_vol_24h_usd=1.0e9, pumpfun_vol_24h_usd=78e6,
+        pumpswap_vol_24h_usd=110e6, tokens_per_second=0.75)
+    sc = AutoFeed._compute_tuned_gates(commit, cf, now=time.time())
+    assert abs(sc["min_volume_usd"] - cf.min_volume_usd) < 2_000
+    assert abs(sc["min_swaps"] - cf.min_swaps) < 30
+    warm = _rich_cond(
+        sol_usd=60.6, sol_chg_24h_pct=2.7,
+        solana_dex_vol_24h_usd=1.634e9, pumpfun_vol_24h_usd=86.8e6,
+        pumpswap_vol_24h_usd=105.6e6, tokens_per_second=0.77)
+    gw = AutoFeed._compute_tuned_gates(warm, cf, now=time.time())
+    assert gw["min_volume_usd"] > sc["min_volume_usd"] > cf.min_volume_usd
+    assert gw["min_swaps"] > sc["min_swaps"]
 
 
 def test_screen_and_tape_thresholds_adapt_to_regime():
@@ -570,7 +610,9 @@ def test_screen_and_tape_thresholds_adapt_to_regime():
     assert sh.union_cluster_max_supply < sr.union_cluster_max_supply < sc.union_cluster_max_supply
     assert sh.max_insider_supply_pct < sr.max_insider_supply_pct < sc.max_insider_supply_pct
     assert sh.max_bundle_holder_share < sr.max_bundle_holder_share < sc.max_bundle_holder_share
-    assert sh.bundle_holder_min_supply < sr.bundle_holder_min_supply < sc.bundle_holder_min_supply
+    # OG membership-only bundle gate (no dust supply floor) stays at 0 in
+    # every regime: the relaxed 12-24 supply floor admitted 10/10 bundles.
+    assert sh.bundle_holder_min_supply == sr.bundle_holder_min_supply == sc.bundle_holder_min_supply == 0.0
     assert sh.fresh_max_supply < sr.fresh_max_supply < sc.fresh_max_supply
     # Hot regimes demand more continuous/independent tape flow.
     assert qh.min_swaps > qr.min_swaps > qc.min_swaps
@@ -616,6 +658,9 @@ def test_every_screen_and_tape_decision_threshold_adapts():
         "enabled", "enforce_hard", "enforce_score", "exclude_creator_holdings",
         "require_holder_data", "allow_gmgn_fallback", "holder_limit",
         "max_fetches_per_tick", "fetch_timeout_s", "min_seconds_between_calls",
+        # OG membership-only bundle gate is anchored at 0.0 (strictest);
+        # the retired 12-24 dust supply floor is never re-enabled.
+        "bundle_holder_min_supply",
     }
     pinned_screen = [
         f.name for f in fields(ScreenConfig)

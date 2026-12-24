@@ -188,11 +188,11 @@ def test_funded_balance_cluster_rejects_teneo_bundle():
     assert metrics["bundle_holder_share"] == 0.9
 
 
-# ── 2026-12-24 feed-rate relaxation: bundle-holder supply floor + insider cap ─
-# User directive: relax autotune on rug/bundler risk without admitting
-# fake-volume tapes.  A 10/10 bundle-holder table whose coordinating wallets
-# hold only dust (SC 3.7%, QSOLC 12.1%, JUNE 18.9%) no longer rejects; a
-# material coordinated supply still does.
+# ── Restored OG policy (commit 1bb6033, 2026-12-22) ─────────────────────
+# The 2026-12-24 relaxation (insider 10%→15%, bundle_holder_min_supply 0.22)
+# admitted 10/10 bundle-holder rows whose coordinated supply was dust and the
+# live feed turned mostly rugs/bundles; the reference anchors are back to the
+# commit-day operating point (membership-only bundle gate, insider 10%).
 
 def _small_bundle_rows(per_wallet_pct):
     """10 top wallets in one similar-balance cluster (no launch window /
@@ -205,10 +205,9 @@ def _small_bundle_rows(per_wallet_pct):
     ]
 
 
-def test_bundle_holder_dust_cluster_rejected_only_without_supply_floor():
-    """Default ScreenConfig keeps legacy membership-only behavior (0 floor:
-    TENEO / NCAA tests pin it); the autotuned reference config requires a
-    material coordinated supply before the share test rejects."""
+def test_bundle_holder_dust_cluster_rejected_at_reference_anchor():
+    """Restored OG membership-only bundle gate: 10/10 coordinating wallets
+    reject regardless of union supply; the 12-24 dust supply floor is gone."""
     import market_regime
     hs = _small_bundle_rows(0.004)                    # 4% union
     v_def, r_def, m_def, _ = evaluate_holders(
@@ -217,28 +216,28 @@ def test_bundle_holder_dust_cluster_rejected_only_without_supply_floor():
     assert abs(m_def["union_cluster_supply"] - 0.04) < 1e-6
 
     ref = market_regime.reference_screen_config()
-    assert ref.bundle_holder_min_supply > 0
+    assert ref.bundle_holder_min_supply == 0.0
     v_ref, r_ref, m_ref, _ = evaluate_holders(hs, creator="", cfg=ref)
-    assert v_ref == "pass", r_ref
+    assert v_ref == "reject" and "bundle_holders_10/10" in r_ref, r_ref
     assert m_ref["bundle_holder_share"] == 1.0
     assert "bundle_holder_min_supply" in ScreenConfig().__dict__
 
 
-def test_material_union_bundle_still_rejected_with_supply_floor():
-    """25% coordinated supply with 10/10 top-10 members still rejects via the
-    bundle-holder share test under the relaxed reference config."""
+def test_material_union_bundle_still_rejected_at_reference_anchor():
+    """25% coordinated supply with 10/10 top-10 members rejects under the
+    restored reference config as well."""
     import market_regime
     hs = _small_bundle_rows(0.025)                    # 25% union
     ref = market_regime.reference_screen_config()
     verdict, reasons, metrics, _ = evaluate_holders(hs, creator="", cfg=ref)
     assert verdict == "reject", reasons
     assert "bundle_holders_10/10" in reasons, reasons
-    assert metrics["union_cluster_supply"] >= ref.bundle_holder_min_supply
+    assert metrics["union_cluster_supply"] >= 0.25
 
 
-def test_insider_relaxation_passes_moderate_launch_co_buy():
-    """12.7% launch-window co-buy (DENIS): rejected at the old 10% insider
-    cap, accepted at the reference 15% anchor; >15% still rejects."""
+def test_insider_anchor_rejects_moderate_launch_co_buy():
+    """12.7% launch-window co-buy (DENIS) rejects at the restored OG 10%
+    insider cap (the 12-24 relaxation's 15% anchor is retired)."""
     import market_regime
     launch = [_h(f"L{i}", 0.0254, sol=1.0 + i * 0.37,
                  funder=f"F{i}", funded_at=1_000_000 * (i + 1),
@@ -247,23 +246,19 @@ def test_insider_relaxation_passes_moderate_launch_co_buy():
     clean = [_h(f"N{i}", 0.008, sol=40.0 + i * 7,
                 funder=f"G{i}", funded_at=9_000_000 * (i + 1),
                 start=90000.0 + i * 900) for i in range(5)]
-    v_def, r_def, _, _ = evaluate_holders(
-        launch + clean, creator="", cfg=ScreenConfig())
-    assert v_def == "reject" and any(
-        r.startswith("insiders_12.7pct") for r in r_def), r_def
-
     ref = market_regime.reference_screen_config()
-    assert ref.max_insider_supply_pct > ScreenConfig().max_insider_supply_pct
-    v_ref, r_ref, _, _ = evaluate_holders(launch + clean, creator="", cfg=ref)
-    assert v_ref == "pass", r_ref
+    assert ref.max_insider_supply_pct == 0.10 == ScreenConfig().max_insider_supply_pct
+    v_ref, r_ref, _, _ = evaluate_holders(
+        launch + clean, creator="", cfg=ref)
+    assert v_ref == "reject" and any(
+        r.startswith("insiders_12.7pct") for r in r_ref), r_ref
 
-    heavy = [_h(f"L{i}", 0.040, sol=1.0 + i * 0.37, funder=f"F{i}",
+    light = [_h(f"S{i}", 0.008, sol=1.0 + i * 0.37, funder=f"H{i}",
                 funded_at=1_000_000 * (i + 1), start=1000.0 + i)
-             for i in range(5)]                       # 20% launch
-    v_heavy, r_heavy, _, _ = evaluate_holders(
-        heavy + clean, creator="", cfg=ref)
-    assert v_heavy == "reject" and any(
-        r.startswith("insiders_") for r in r_heavy), r_heavy
+             for i in range(5)]                       # 4% launch co-buy
+    v_light, r_light, _, _ = evaluate_holders(
+        light + clean, creator="", cfg=ref)
+    assert not any(r.startswith("insiders_") for r in r_light), r_light
 
 
 def test_wide_unrelated_balances_do_not_cluster():

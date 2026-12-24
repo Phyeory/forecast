@@ -108,7 +108,7 @@ graph TD
   first endpoint (publicnode) and only spill to mainnet-beta while it is cooling, keep their
   **newest gap-free prefix** on budget exhaustion (never discard 40 s of work), and are
   bounded to 700 sigs / 40 s so a launch is not stuck behind a 1000-tx walk.
-- **Adaptive market-regime thresholds (`market_regime.py`)** — neutral anchors are the OG discovery operating point (20k/5k/400/25k/300, 300%/25% chase) plus the **2026-12-24 feed-rate relaxation** (user directive: "more relaxed on the rug and bundler risks but not too loose that just feeds fake volume tokens… ~20-30 tokens fed per night and 4-6 on each start"): screen anchors top1 .10 / top10 .50 / dominant .28 / dev .12 / insider .15 / bh-share .80 / bh-min-supply .22 / funder .28 / fresh .28 / launch .28 / union .42 (aged .10/.65/.31/.31/.47).  Validation corpus: `autofeed_reference_profile.json` (derived from the first 100 unseen tokens, the OG `price_data.db` corpus and the last 3 days of fed tokens via `analysis/derive_autofeed_reference.py`; its fed-only p10/p95 quantiles are audit references, not hard caps — using them directly starved the feed).  Live SOL price/momentum, Solana DEX / pump.fun / PumpSwap volumes and tokens created per second (GeckoTerminal `new_pools` / PumpPortal) scale every decision threshold continuously within absolute guards — discovery floors/caps/chase/windows, every organic-screen supply cap/fingerprint tolerance/count/timing window/reject memory, every tape-probe flow/ticket/dust/top-wallet/motion threshold, and `max_feeds_per_tick`; hot/launch-burst regimes tighten moderately, cold regimes ease, and the dashboard HTML defaults mirror the neutral anchors (screen 12/15/80).  Only operational/resource limits stay static by design: `max_concurrent_feed` 20 (WS subscription safety cap), poll/refresh cadence, fetch/probe budgets and timeouts.  `auto_tune_enabled=False` restores static user gates; `effective_gates` / `effective_screen` / `effective_tape_config` expose live values in `/api/autofeed/status` and the Auto-Tune strip renders all three; `market_context` persists snapshots.
+- **Adaptive market-regime thresholds (`market_regime.py`)** — **2026-12-24 evening restoration (user directive):** the 12-24 relaxation fed "lots and only rug pulls / bundles", so the neutral anchors are back to the OG/commit `1bb6033` (2026-12-22) operating point: discovery 20k/5k/400/25k/300, 300%/25% chase; screen top1 .10 / top10 .50 / dominant .22 / dev .12 / insider .10 / bh-share .80 membership-only (`bundle_holder_min_supply` 0.0 — the 12-24 dust floor .22 is retired) / funder .22 / fresh .22 / launch .22 / union .35 (aged .10/.65/.25/.25/.40).  Reference conditions are the commit day (SOL $57.5, 24h ~−1.5%, Solana DEX ~$1.0B/24h, pump.fun ~$78M, PumpSwap ~$110M, ~0.75 tokens/s): at commit-day conditions the regime scales ≈1 (effective thresholds = commit-day); today's warmer regime (SOL ~$60.6, Solana vol 1.63×, heat ~1.23, +2.7% 24h) tightens them ~7%.  Restoring by code (not day-specific manual overrides) is the user's requirement: the auto-tune adapts thresholds from daily market conditions.  Validation corpus: `autofeed_reference_profile.json` (first 100 unseen tokens, OG corpus, last 3 days of fed tokens via `analysis/derive_autofeed_reference.py`; fed-only p10/p95 quantiles are audit references, not hard caps).  Live SOL price/momentum, Solana DEX / pump.fun / PumpSwap volumes and tokens created per second (GeckoTerminal `new_pools` / PumpPortal) scale every decision threshold continuously within absolute guards — discovery floors/caps/chase/windows, organic-screen supply caps/fingerprint tolerances/counts/timing windows/reject memory (the zero-valued bundle supply floor stays 0 = strictest), tape-probe flow/ticket/dust/top-wallet/motion thresholds, and `max_feeds_per_tick`; hot/launch-burst regimes tighten, cold regimes ease.  Only operational/resource limits stay static by design: `max_concurrent_feed` 20, poll/refresh cadence, fetch/probe budgets and timeouts.  `auto_tune_enabled=False` restores static user gates; `effective_gates` / `effective_screen` / `effective_tape_config` expose live values in `/api/autofeed/status`; `market_context` persists snapshots (only since 12-24; commit-day conditions were reconstructed from `/tmp/pump-chart.log` old-format auto-tune lines + CoinGecko/DefiLlama).  Dashboard HTML defaults mirror the restored anchors (screen 12/10/80).
 - **`organic_screen.py` / `tape_integrity.py`** — autofeed quality gates (2026-11-27).
   **GMGN-FREE since 2026-12-08 (user directive: "completely ditch gmgn").** Raw
   holder rows come from RugCheck's public `/report` (`topHolders` + `totalHolders` +
@@ -235,16 +235,16 @@ graph TD
   showed dev 0% while its creator wallet held 38.44% on-chain — that bag dumped
   the token −82% / liq→0 within 20 min, so the raw balance is authoritative;
   `exclude_creator_holdings` is opt-in and defaults False), insiders
-  (launch-window co-buy supply) ≤15% (2026-12-24 relaxation; was 10%),
-  "Active Viewers ≥40" translated to ≥40 unique traders in the pool's 1h
-  Gecko snapshot, and a "100% bundle" translation: ≥80% of the visible top-10
-  wallets inside any coordination set AND a material union coordination
-  supply (`bundle_holder_min_supply` anchor 22%, effective ~20% at current
-  heat) rejects (`bundle_holders_8/10`; the 2026-12-24 supply floor stops
-  dust clusters like SC 3.7% / QSOLC 12.1% / JUNE 18.9% from rejecting,
-  while XMASMOON 31.6% / Santa 31.3% / PUTIN 26.4% still reject).  Top-10 and
-  bundle-supply fields are left loose per the user's blank Axiom fields; the
-  union cap (42% neutral, 47% aged) remains as the price-control guard.
+  (launch-window co-buy supply) ≤10% (restored OG anchor; the brief 12-24
+  relaxation to 15% is retired), "Active Viewers ≥40" translated to ≥40
+  unique traders in the pool's 1h Gecko snapshot, and a "100% bundle"
+  translation: ≥80% of the visible top-10 wallets inside any coordination
+  set rejects (`bundle_holders_10/10`; membership-only, no supply floor —
+  replay with OG defaults rejects QSOLC, SantaHat, Elonmas, BOXINGDOG, Yobu,
+  Willa; TENEO 9/10 union 7.6% still rejects).  Top-10 and bundle-supply
+  fields are left loose per the user's blank Axiom fields; the union cap
+  (35% neutral, 40% aged, regime-tightened) remains as the price-control
+  guard.
   **Direct PumpSwap pools** (no pumpfun
   curve pair, mint not ending "pump") must be ≥6 h old
   (`pulse_direct_pool_min_age_hours`): UBF/BXBL were <2 h and rugged −68/−80%.

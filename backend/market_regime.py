@@ -1,13 +1,17 @@
 """Market-regime adaptive thresholds for AutoFeed and the organic screen.
 
-Neutral anchors are the restored OG feed-policy operating point, validated
-against ``autofeed_reference_profile.json`` (derived by
-``analysis/derive_autofeed_reference.py`` from the first 100 unseen recordings,
-the original/OG corpus and the last 3 days of fed candidates).  Live market
-conditions -- SOL price, Solana DEX volume, pump.fun volume, PumpSwap volume
-and tokens created per second -- scale those anchors continuously so the feed
-selects equivalent-quality tokens in cold, neutral and hot/bearish/bullish
-regimes instead of freezing the thresholds of one day.
+Neutral anchors are the OG feed-policy operating point restored from commit
+1bb6033 (2026-12-22 "revert:"): 20k/5k/400/25k/300 discovery floors,
+300%/25% chase caps, insider <=10%, bundle-holder share >=80% membership
+gate (no supply floor), single-fingerprint caps 22%, union 35% (aged
+25%/25%/40%).  Reference conditions are that commit day: SOL ~$57.5, 24h
+change ~-1.5%, Solana DEX ~$1.0B/24h, pump.fun ~$78M/24h, PumpSwap ~$110M/24h,
+~0.75 tokens/s -- so at commit-day conditions the regime scales ~= 1 and the
+effective thresholds equal the commit-day ones.  Live conditions -- SOL price,
+Solana DEX / pump.fun / PumpSwap volume, tokens created per second -- scale
+those anchors continuously: hotter/launch-burst days (e.g. 2026-12-24:
+SOL $60.6, Solana vol 1.63x, heat 1.23) tighten the caps; cold days ease
+within absolute guards.  No day-specific manual overrides.
 """
 
 from __future__ import annotations
@@ -19,14 +23,15 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Optional
 
-# Neutral market reference (the cohorts span SOL ~$57-$105; $70 is the
-# midpoint) and the launch-rate baseline measured from GeckoTerminal
-# new_pools / PumpPortal births (~0.5 pump.fun tokens/sec at the reference).
-REFERENCE_SOL_USD = 70.0
-REFERENCE_TOKENS_PER_SECOND = 0.5
-REFERENCE_SOLANA_DEX_VOL_USD = 1.2e9
-REFERENCE_PUMPFUN_VOL_USD = 85e6
-REFERENCE_PUMPSWAP_VOL_USD = 120e6
+# Neutral market reference = the restored-policy commit day (1bb6033,
+# 2026-12-22): SOL ~$57.5, Solana DEX ~$1.0B/24h, pump.fun ~$78M/24h,
+# PumpSwap ~$110M/24h, ~0.75 pump.fun tokens/sec.  Live ratios ~1.0 at
+# commit-day conditions -> effective thresholds equal the commit-day anchors.
+REFERENCE_SOL_USD = 57.5
+REFERENCE_TOKENS_PER_SECOND = 0.75
+REFERENCE_SOLANA_DEX_VOL_USD = 1.0e9
+REFERENCE_PUMPFUN_VOL_USD = 78e6
+REFERENCE_PUMPSWAP_VOL_USD = 110e6
 REFERENCE_PROFILE_PATH = Path(__file__).with_name("autofeed_reference_profile.json")
 
 _DEFAULT_PROFILE = {
@@ -105,34 +110,29 @@ DISCOVERY_ANCHORS = {
     "pulse_min_unique_traders_1h": 40,
 }
 
-# 2026-12-24 feed-rate relaxation (user directive): the 12-06/12-08 bundle and
-# insider caps starved the feed (1 feed in the hour after a restart; 64 of 98
-# screen rejects over 24 h were bundle-holder-membership / insider-supply
-# rejections).  Relaxed moderately — still price-control and launch-bundle
-# guarded, NOT loose enough to admit fake-volume tokens (tape probe stays
-# strict): bundle-holder membership only gates when the union supply is
-# material (bundle_holder_min_supply), insider 10%→15%, single-fingerprint
-# caps 22%→28%, union 35%→42% (aged counterparts lifted proportionally).
-# Replay on 24 h feed_events: 42/85 screen-rejected mints flip (incl. the
-# 4 recent live ones JUNE/QSOLC/SC/DENIS); high-union bundles (XMASMOON
-# 31.6%, Santa 31.3%, PUTIN 26.4%) still reject.
+# Restored OG feed-policy operating point (commit 1bb6033, 2026-12-22) —
+# the 2026-12-24 relaxation (insider 10%→15%, fingerprints 22%→28%, union
+# 35%→42%, bundle_holder_min_supply 0.22) admitted 10/10 bundle-holder rows
+# whose union was dust, and the live feed became mostly rugs/bundles.
+# bundle_holder_min_supply is anchored at 0.0 (membership-only gate, the
+# pre-relaxation behavior); zero knobs are left unscaled by compute_screen_config.
 SCREEN_ANCHORS = {
     "max_top1_pct": 0.10,
     "max_top10_pct": 0.50,
-    "dominant_cluster_supply": 0.28,
-    "fresh_max_supply": 0.28,
-    "max_insider_supply_pct": 0.15,
-    "launch_bundle_max_supply": 0.28,
-    "union_cluster_max_supply": 0.42,
+    "dominant_cluster_supply": 0.22,
+    "fresh_max_supply": 0.22,
+    "max_insider_supply_pct": 0.10,
+    "launch_bundle_max_supply": 0.22,
+    "union_cluster_max_supply": 0.35,
     "max_bundle_holder_share": 0.80,
-    "bundle_holder_min_supply": 0.22,
-    "funder_cluster_max_supply": 0.28,
+    "bundle_holder_min_supply": 0.0,
+    "funder_cluster_max_supply": 0.22,
     "max_dev_hold_pct": 0.12,
     "aged_top1_pct": 0.10,
     "aged_top10_pct": 0.65,
-    "aged_dominant_cluster_supply": 0.31,
-    "aged_fresh_max_supply": 0.31,
-    "aged_union_cluster_max_supply": 0.47,
+    "aged_dominant_cluster_supply": 0.25,
+    "aged_fresh_max_supply": 0.25,
+    "aged_union_cluster_max_supply": 0.40,
 }
 
 
