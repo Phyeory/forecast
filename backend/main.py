@@ -513,6 +513,15 @@ async def recorder_status():
 
 # ── Recordings API ───────────────────────────────────────────────────────────
 
+@app.get("/api/recordings_dbs")
+async def list_recordings_dbs_endpoint():
+    """Available recording corpora for the dashboard DB selector."""
+    try:
+        return JSONResponse({"databases": data_store.list_recordings_dbs()})
+    except Exception as e:
+        return JSONResponse({"error": str(e), "databases": []}, status_code=500)
+
+
 @app.get("/api/recordings")
 async def list_recordings_endpoint(recordings_db: Optional[str] = Query(default=None)):
     try:

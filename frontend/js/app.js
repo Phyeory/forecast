@@ -345,13 +345,10 @@ let engineParamsV3 = {
    3 = V3 (newborn dump-bottom on the V2 math) */
 let engineVersion = 1;
 
-/* Backtest recordings corpus selector (persisted).  "unseen" = live/holdout
-   DB (default), "original" = the frozen 3,567-tape paper cohort.  Applies to
-   every backtest button and window (last night / 12h / 7d / Run All). */
-let btRecordingsDb = (() => {
-  const v = localStorage.getItem("bt_recordings_db") || "unseen";
-  return v === "original" ? "original" : "unseen";
-})();
+/* Backtest recordings corpus selector (persisted).  "unseen" = active
+   live/holdout DB, "original" = frozen paper cohort, "evm" = the branch's
+   isolated new-token DB, "db:<file>" = a specific branch autofeed DB file. */
+let btRecordingsDb = localStorage.getItem("bt_recordings_db") || "unseen";
 function btDbQuery() {
   return `recordings_db=${encodeURIComponent(btRecordingsDb)}`;
 }
@@ -1156,7 +1153,7 @@ document.getElementById("viewer-back-btn").addEventListener("click", () => {
 
 async function loadRecordingsDropdown(selectId = "bt-recording-select") {
   const list = await apiFetch(`/api/recordings?${btDbQuery()}`);
-  const completed = list.filter(r => r.status === "completed");
+  const completed = Array.isArray(list) ? list.filter(r => r.status === "completed") : [];
   const sel = document.getElementById(selectId);
   sel.innerHTML = `<option value="">— Choose a recording —</option>` +
     completed.map(r =>
@@ -1164,7 +1161,10 @@ async function loadRecordingsDropdown(selectId = "bt-recording-select") {
     ).join("");
   const hint = document.getElementById("bt-db-hint");
   if (hint) {
-    const label = btRecordingsDb === "original" ? "paper cohort" : "unseen corpus";
+    const dbOpt = btDbSelect
+      ? [...btDbSelect.options].find(o => o.value === btRecordingsDb) : null;
+    const label = dbOpt ? dbOpt.textContent
+      : (btRecordingsDb === "original" ? "paper cohort" : "live corpus");
     hint.textContent = `${completed.length.toLocaleString()} completed tapes · ${label}`;
   }
 }
@@ -1173,13 +1173,48 @@ async function loadRecordingsDropdown(selectId = "bt-recording-select") {
    button (single, Run All, Last Night / 12h / 7d) targets that corpus. */
 const btDbSelect = document.getElementById("bt-recordings-db");
 if (btDbSelect) {
-  btDbSelect.value = btRecordingsDb;
   btDbSelect.addEventListener("change", () => {
-    btRecordingsDb = btDbSelect.value === "original" ? "original" : "unseen";
+    btRecordingsDb = btDbSelect.value || "unseen";
     localStorage.setItem("bt_recordings_db", btRecordingsDb);
     loadRecordingsDropdown();
   });
 }
+
+/* Populate the DB selector from the server's available corpora: the
+   branch-isolated new EVM DB(s) appear alongside Unseen/Original. */
+async function initRecordingsDbs() {
+  if (!btDbSelect) return;
+  let dbs = [];
+  try {
+    const res = await apiFetch("/api/recordings_dbs");
+    dbs = Array.isArray(res?.databases) ? res.databases : [];
+  } catch (e) { /* keep static options */ }
+  if (!dbs.length) {
+    dbs = [
+      { key: "unseen", label: "Unseen DB — live + holdout" },
+      { key: "original", label: "Original DB — 3,567 paper tapes" },
+    ];
+  }
+  const keys = dbs.map(d => d.key);
+  const stored = localStorage.getItem("bt_recordings_db");
+  if (keys.includes("evm") && (!stored || stored === "unseen")) {
+    btRecordingsDb = "evm";
+    localStorage.setItem("bt_recordings_db", btRecordingsDb);
+  } else if (!keys.includes(btRecordingsDb)) {
+    btRecordingsDb = keys.includes("unseen") ? "unseen" : keys[0];
+  }
+  btDbSelect.innerHTML = "";
+  for (const d of dbs) {
+    const opt = document.createElement("option");
+    opt.value = d.key;
+    opt.textContent = d.label || d.key;
+    btDbSelect.appendChild(opt);
+  }
+  btDbSelect.value = btRecordingsDb;
+  const page = document.getElementById("page-backtest");
+  if (page && page.classList.contains("active")) loadRecordingsDropdown();
+}
+initRecordingsDbs();
 
 /* ── Saved backtests list ────────────────────────────────────────────── */
 

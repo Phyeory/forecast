@@ -35,29 +35,112 @@ BACKTEST_DB = DATA_DIR / "backtest_data.db"
 # Backtest dataset selector.  "unseen" = live/holdout corpus (default),
 # "original" = the paper's 3,567-tape cohort.  Aliases keep older callers
 # (and the dormant recordings_db column, which wrote "main") working.
+# Branch EVM servers expose their isolated corpus explicitly as "evm" and
+# any autofeed DB file in the branch data dir as "db:<filename>".
 _RECORDINGS_DB_ALIASES = {
     "unseen": "unseen", "new": "unseen", "live": "unseen", "active": "unseen",
     "original": "original", "main": "original", "paper": "original",
     "archive": "original", "price_data": "original",
+    "evm": "evm", "autofeed": "evm", "branch": "evm",
+    "new_db": "evm", "newdb": "evm", "new-db": "evm",
 }
 
 
 def normalize_recordings_db(name: Optional[str]) -> str:
     """Map a selector/alias to the canonical corpus key."""
-    key = (name or "unseen").strip().lower()
+    raw = (name or "unseen").strip()
+    if raw.lower().startswith("db:"):
+        fn = raw[3:].strip()
+        if (not fn or "/" in fn or "\\" in fn or ".." in fn
+                or not fn.endswith(".db")):
+            raise ValueError(f"invalid recordings DB file {name!r}")
+        return f"db:{fn}"
+    key = raw.lower()
     if key in ("", "default"):
         return "unseen"
     resolved = _RECORDINGS_DB_ALIASES.get(key)
     if resolved is None:
         raise ValueError(
-            f"unknown recordings DB {name!r} (use 'unseen' or 'original')")
+            f"unknown recordings DB {name!r} (use 'unseen', 'original', "
+            f"'evm' or 'db:<filename>')")
     return resolved
 
 
 def recordings_db_path(name: Optional[str] = None) -> Path:
     """Filesystem path for a recordings corpus selector."""
     key = normalize_recordings_db(name)
-    return Path(PRICE_DB) if key == "unseen" else Path(ORIGINAL_DB)
+    if key == "unseen" or key == "evm":
+        return Path(PRICE_DB)
+    if key == "original":
+        return Path(ORIGINAL_DB)
+    if key.startswith("db:"):
+        base = Path(PRICE_DB).parent
+        p = (base / key[3:]).resolve()
+        try:
+            p.relative_to(base.resolve())
+        except ValueError:
+            raise ValueError(f"recordings DB outside branch data dir: {key}")
+        if not p.is_file():
+            raise ValueError(f"recordings DB not found: {key[3:]}")
+        return p
+    return Path(ORIGINAL_DB)
+
+
+def list_recordings_dbs() -> list[dict]:
+    """Selectable recording corpora for the dashboard Backtest dropdown.
+
+    Always includes the active corpus ("unseen"), the frozen paper cohort
+    ("original") and — when the server runs on a branch-isolated EVM DB — an
+    explicit "evm" entry plus every autofeed price DB in the branch data dir
+    as "db:<filename>" so the new-token databases are visibly accessible.
+    """
+    out: list[dict] = []
+    price_name = Path(PRICE_DB).name
+    active_evm = (price_name.startswith("autofeed_")
+                  or bool(os.environ.get("PUMPCHART_PRICE_DB")))
+    if active_evm:
+        out.append({
+            "key": "evm",
+            "label": f"New EVM DB — {price_name} (new tokens)",
+            "path": str(PRICE_DB),
+        })
+    out.append({
+        "key": "unseen",
+        "label": (f"Unseen DB — live + holdout ({price_name})"
+                  if active_evm else "Unseen DB — live + holdout"),
+        "path": str(PRICE_DB),
+    })
+    orig_name = Path(ORIGINAL_DB).name
+    if orig_name.startswith("autofeed_"):
+        orig_label = f"Original DB — {orig_name}"
+    else:
+        orig_label = "Original DB — 3,567 paper tapes"
+    out.append({"key": "original", "label": orig_label,
+                "path": str(ORIGINAL_DB)})
+    if active_evm:
+        base = Path(PRICE_DB).parent
+        try:
+            active_rp = Path(PRICE_DB).resolve()
+        except Exception:
+            active_rp = Path(PRICE_DB)
+        try:
+            files = sorted(
+                base.glob("autofeed_*_price*.db"),
+                key=lambda p: p.stat().st_mtime, reverse=True)
+        except Exception:
+            files = []
+        for p in files:
+            try:
+                if p.resolve() == active_rp:
+                    continue
+            except Exception:
+                pass
+            out.append({
+                "key": f"db:{p.name}",
+                "label": f"EVM DB — {p.name}",
+                "path": str(p),
+            })
+    return out
 
 
 # ── Price Recording DB ───────────────────────────────────────────────────────

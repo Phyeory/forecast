@@ -2735,3 +2735,31 @@ def test_missing_momentum_is_neutral_relative_to_reference():
     r = market_regime.compute_regime(cond)
     assert abs(r["momentum_adj"] - 1.0) < 1e-9
     assert abs(r["heat"] - 1.0) < 1e-9
+
+
+def test_recordings_db_selector_exposes_branch_evm_dbs(tmp_path, monkeypatch):
+    import data_store
+    price = tmp_path / "autofeed_bsc_price.db"
+    other = tmp_path / "autofeed_bsc_price_run_20261224_142803.db"
+    orig = tmp_path / "autofeed_bsc_original.db"
+    for p in (price, other, orig):
+        p.touch()
+    monkeypatch.setattr(data_store, "PRICE_DB", price)
+    monkeypatch.setattr(data_store, "ORIGINAL_DB", orig)
+    assert data_store.normalize_recordings_db("evm") == "evm"
+    assert data_store.normalize_recordings_db("autofeed") == "evm"
+    assert data_store.normalize_recordings_db(
+        f"db:{other.name}") == f"db:{other.name}"
+    assert data_store.recordings_db_path("evm").name == price.name
+    assert data_store.recordings_db_path(
+        f"db:{other.name}").name == other.name
+    dbs = data_store.list_recordings_dbs()
+    keys = [d["key"] for d in dbs]
+    assert keys[0] == "evm"
+    assert "unseen" in keys and "original" in keys
+    assert f"db:{other.name}" in keys
+    assert all("key" in d and "label" in d for d in dbs)
+    with pytest.raises(ValueError):
+        data_store.normalize_recordings_db("db:../escape.db")
+    with pytest.raises(ValueError):
+        data_store.normalize_recordings_db("nope")
