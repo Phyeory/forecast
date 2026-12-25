@@ -97,11 +97,12 @@ ROBINHOOD_CONFIG = EvmMarketConfig(
     quote_symbol="ETH",
     # Neutral Auto-Tune reference = tuning-run window (2026-12-24
     # 14:28-16:28 UTC): ETH ~$1,570 (+5.0% 24h), Robinhood DEX 24h volume
-    # ~0.90x its prior-7-day median, normal launch rate.
+    # ~1x its prior-7-day median (measured ~0.9x; 1.0 neutral avoids
+    # DeFiLlama intraday-revision skew), normal launch rate.
     regime_reference={
         "native_usd": 1570.0,
         "chg_24h_pct": 5.0,
-        "vol_ratio": 0.90,
+        "vol_ratio": 1.0,
         "launch_ratio": 1.0,
     },
 )
