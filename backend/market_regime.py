@@ -259,8 +259,9 @@ def compute_regime(conditions: Optional[dict], *,
     # across SOL $57-$105, so linear scaling would over-tighten high-SOL
     # regimes.  sqrt keeps the SOL-flow class comparable without a cliff.
     # Neutral reference price: Solana uses the fixed reference; EVM adapters
-    # pass a rolling 30-day baseline for their own native asset so the same
-    # math adapts per-chain without hard-coding a single market environment.
+    # pass their tuning-run native-price reference (or fall back to a rolling
+    # 30-day baseline) so the same math adapts per-chain without hard-coding a
+    # single market environment.
     _ref_usd = _num(c, ("reference_native_usd", "reference_usd")) or REFERENCE_SOL_USD
     sol_price_scale = _clamp(
         math.sqrt((sol_usd / _ref_usd)
@@ -277,7 +278,14 @@ def compute_regime(conditions: Optional[dict], *,
         chg = chg7 / 3.0
     else:
         chg = 0.0
-    momentum_adj = _clamp(1.0 + 0.3 * _clamp(chg / 10.0, -1.0, 1.0),
+    # Optional market-specific neutral momentum reference (EVM tuning-run
+    # calibration): deviations from the reference condition drive the tilt.
+    # Default 0 preserves Pump.fun/main behaviour exactly.
+    _ref_chg = _num(c, (
+        "reference_sol_chg_24h_pct", "reference_native_chg_24h_pct",
+        "reference_chg_24h_pct"), default=0.0) or 0.0
+    chg_rel = chg - _ref_chg
+    momentum_adj = _clamp(1.0 + 0.3 * _clamp(chg_rel / 10.0, -1.0, 1.0),
                           0.7, 1.3)
 
     # Legacy callers/tests only supply `venue_ratio` (PumpSwap): preserve the
@@ -359,6 +367,21 @@ def compute_regime(conditions: Optional[dict], *,
     else:
         launch_ratio = _clamp(_ratio(launch_rate, launch_baseline, 1.0),
                               0.2, 4.0)
+
+    # Optional market-specific neutral volume/launch references (EVM
+    # tuning-run calibration).  Ratios are measured relative to the tuning
+    # condition; defaults 1.0 leave main/Pump.fun behaviour byte-identical.
+    _vol_ref = _num(c, (
+        "reference_volume_ratio", "reference_venue_volume_ratio"),
+        default=1.0) or 1.0
+    _vol_ref = _clamp(_vol_ref, 0.2, 4.0)
+    _launch_ref = _num(c, ("reference_launch_ratio",),
+                       default=1.0) or 1.0
+    _launch_ref = _clamp(_launch_ref, 0.2, 4.0)
+    solana_ratio = _clamp(solana_ratio / _vol_ref, 0.2, 4.0)
+    pumpfun_ratio = _clamp(pumpfun_ratio / _vol_ref, 0.2, 4.0)
+    pumpswap_ratio = _clamp(pumpswap_ratio / _vol_ref, 0.2, 4.0)
+    launch_ratio = _clamp(launch_ratio / _launch_ref, 0.2, 4.0)
 
     # Geometric mean keeps one noisy series from dominating; weights favour
     # broad Solana + venue volumes, then pump.fun and launch rate.
@@ -498,15 +521,18 @@ DEFAULT_DISCOVERY_GUARDS = {
     "max_feeds_per_tick": (1.0, 12.0),
 }
 
-# Shared neutral EVM operating point (identical across Base / Robinhood /
-# BSC; no per-chain outcome fitting).  These are the anchor values written
-# into the AutoFeed config; live chain conditions scale them continuously
-# between the guard rails below.
+# Shared neutral EVM operating point = the tuning-run effective thresholds
+# (2026-12-24 14:28-16:28 UTC, static config before adaptive tuning):
+# 10k mcap / 3k liq / 50 holders / 5k vol / 30 swaps, 300/5 five-minute
+# floors, 1000%/350% chase caps.  Identical across Base / Robinhood / BSC;
+# per-market chain conditions scale these continuously between the guard
+# rails below, and each branch's regime_reference anchors "neutral" to the
+# market conditions measured during that same tuning window.
 EVM_DISCOVERY_ANCHORS = {
     "min_mcap_usd": 10_000.0,
     "max_mcap_usd": 10_000_000.0,
     "min_liquidity_usd": 3_000.0,
-    "min_holders": 25,
+    "min_holders": 50,
     "min_volume_usd": 5_000.0,
     "min_swaps": 30,
     "min_live_volume_5m_usd": 300.0,

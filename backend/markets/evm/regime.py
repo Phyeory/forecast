@@ -79,6 +79,32 @@ async def _get_json(session: aiohttp.ClientSession, url: str,
     return None
 
 
+def apply_regime_reference(cond: Optional[dict], cfg) -> dict:
+    """Overlay ``cfg.regime_reference`` neutral-condition anchors on a snapshot.
+
+    Branch configs set the market conditions observed during the tuning run
+    (native price, 24h momentum, chain-volume ratio, launch ratio) so
+    ``compute_regime`` scales thresholds relative to that operating point
+    instead of 30-day medians or a fixed zero.  Missing keys keep defaults.
+    """
+    out = dict(cond or {})
+    refs = getattr(cfg, "regime_reference", None) or {}
+    if not isinstance(refs, dict) or not refs:
+        return out
+    ref_native = _float(refs.get("native_usd"))
+    if ref_native > 0:
+        out["reference_native_usd"] = ref_native
+    for src, dst in (("chg_24h_pct", "reference_sol_chg_24h_pct"),
+                     ("vol_ratio", "reference_volume_ratio"),
+                     ("launch_ratio", "reference_launch_ratio")):
+        if src in refs and refs.get(src) is not None:
+            try:
+                out[dst] = float(refs[src])
+            except (TypeError, ValueError):
+                pass
+    return out
+
+
 async def fetch_market_conditions(cfg, *, launch_rate: Optional[float] = None,
                                   launch_baseline: Optional[float] = None,
                                   timeout_s: float = 10.0,
@@ -87,7 +113,8 @@ async def fetch_market_conditions(cfg, *, launch_rate: Optional[float] = None,
 
     Never raises; returns None when neither price nor volume data is usable.
     Launch-rate inputs are supplied by the adapter (it owns the Gecko client
-    and on-chain v4 watcher state).
+    and on-chain v4 watcher state).  ``cfg.regime_reference`` overrides the
+    neutral reference condition (tuning-run calibration).
     """
     now = float(now if now is not None else time.time())
     out: dict = {
@@ -218,7 +245,8 @@ async def fetch_market_conditions(cfg, *, launch_rate: Optional[float] = None,
 
     if not (have_price or have_volume or lr > 0):
         return None
-    return out
+    return apply_regime_reference(out, cfg)
 
 
-__all__ = ["fetch_market_conditions", "NATIVE_COINGECKO_IDS"]
+__all__ = ["fetch_market_conditions", "apply_regime_reference",
+           "NATIVE_COINGECKO_IDS"]

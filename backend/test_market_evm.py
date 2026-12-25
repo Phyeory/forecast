@@ -2588,3 +2588,95 @@ def test_evm_adapter_partial_condition_refresh_preserves_prior_fields(monkeypatc
     assert third["chain_dex_vol_24h_usd"] == 9e8
     assert third["solana_dex_vol_24h_usd"] == 9e8
     assert third["chain_vol_ratio"] == 1.3
+
+
+def test_evm_regime_reference_neutralizes_to_tuning_run_anchors():
+    """Tuning-run conditions (2026-12-24 14:28-16:28 UTC) map to its
+    static thresholds: 10k/3k/50/5k/30, 300/5, 1000/350, probe 12/10/0.65,
+    dev cap 0.12, tax cap 5.0."""
+    import market_regime
+    from autofeed import AutofeedConfig
+
+    cf = AutofeedConfig(auto_tune_enabled=True)
+    cf.min_mcap_usd = 10_000.0
+    cf.max_mcap_usd = 10_000_000.0
+    cf.min_liquidity_usd = 3_000.0
+    cf.min_holders = 50
+    cf.min_volume_usd = 5_000.0
+    cf.min_swaps = 30
+    cf.min_live_volume_5m_usd = 300.0
+    cf.min_live_swaps_5m = 5
+    cf.max_price_change_1h_pct = 1_000.0
+    cf.max_price_change_5m_pct = 350.0
+    cf.min_price_change_1h_pct = 0.0
+    cf.min_price_change_5m_pct = -5.0
+
+    cond = {
+        "fetched_at": time.time(),
+        "native_usd": 1570.0,
+        "reference_native_usd": 1570.0,
+        "sol_chg_24h_pct": 5.0,
+        "reference_sol_chg_24h_pct": 5.0,
+        "solana_vol_ratio": 1.11,
+        "pumpfun_vol_ratio": 1.11,
+        "pumpswap_vol_ratio": 1.11,
+        "chain_vol_ratio": 1.11,
+        "reference_volume_ratio": 1.11,
+        "launch_rate_ratio": 1.0,
+        "reference_launch_ratio": 1.0,
+    }
+    r = market_regime.compute_regime(cond)
+    assert abs(r["heat"] - 1.0) < 1e-9
+    assert abs(r["momentum_adj"] - 1.0) < 1e-9
+    assert abs(r["sol_price_scale"] - 1.0) < 1e-9
+    assert abs(r["solana_vol_ratio"] - 1.0) < 1e-9
+
+    g = market_regime.compute_evm_discovery_gates(cond, cf)
+    assert g["min_mcap_usd"] == 10_000.0
+    assert g["min_liquidity_usd"] == 3_000.0
+    assert g["min_holders"] == 50
+    assert g["min_volume_usd"] == 5_000.0
+    assert g["min_swaps"] == 30
+    assert g["min_live_volume_5m_usd"] == 300.0
+    assert g["min_live_swaps_5m"] == 5
+    assert g["max_price_change_1h_pct"] == 1_000.0
+    assert g["max_price_change_5m_pct"] == 350.0
+
+    ev, ad = market_regime.compute_evm_market_configs(cond, make_cfg(), cf)
+    assert ev.min_probe_swaps == 12
+    assert ev.min_probe_unique_traders == 10
+    assert abs(ev.max_probe_top_wallet_share - 0.65) < 1e-9
+    assert abs(ev.dust_usd - 1.0) < 1e-9
+    assert abs(ev.max_dust_frac - 0.50) < 1e-9
+    assert abs(ev.min_median_trade_usd - 5.0) < 1e-9
+    assert abs(ev.max_probe_staleness_seconds - 300.0) < 1e-9
+    assert abs(ev.min_lp_burn_pct - 0.5) < 1e-9
+    assert ad.min_holders == 50
+    assert abs(ad.organic_screen_max_dev_hold_pct - 0.12) < 1e-9
+    assert abs(ad.max_buy_sell_tax_pct - 5.0) < 1e-9
+
+
+def test_apply_regime_reference_overlays_market_condition_keys():
+    from markets.evm.regime import apply_regime_reference
+    cfg = make_cfg(regime_reference={
+        "native_usd": 1570.0, "chg_24h_pct": 5.0,
+        "vol_ratio": 1.11, "launch_ratio": 1.0,
+    })
+    cond = {"native_usd": 1560.0, "chain_vol_ratio": 1.1}
+    out = apply_regime_reference(cond, cfg)
+    assert out["reference_native_usd"] == 1570.0
+    assert out["reference_sol_chg_24h_pct"] == 5.0
+    assert out["reference_volume_ratio"] == 1.11
+    assert out["reference_launch_ratio"] == 1.0
+    # No reference config → no new keys.
+    plain = apply_regime_reference(cond, make_cfg())
+    assert "reference_native_usd" not in plain and plain == cond
+
+    import market_regime
+    # Reference relative moves still change thresholds dynamically.
+    hot = dict(cond, sol_chg_24h_pct=9.0, chain_vol_ratio=1.5,
+               solana_vol_ratio=1.5, pumpfun_vol_ratio=1.5,
+               pumpswap_vol_ratio=1.5, launch_rate_ratio=1.0)
+    hot = apply_regime_reference(hot, cfg)
+    rh = market_regime.compute_regime(hot)
+    assert rh["heat"] > 1.0 and rh["momentum_adj"] > 1.0
