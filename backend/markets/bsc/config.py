@@ -70,4 +70,13 @@ BSC_CONFIG = EvmMarketConfig(
     max_log_range_blocks=4000,
     native_symbol="BNB",
     quote_symbol="BNB",
+    # Neutral Auto-Tune reference = tuning-run window (2026-12-24
+    # 14:28-16:28 UTC): BNB ~$465 (+3.9% 24h), BSC DEX 24h volume ~0.69x
+    # its prior-7-day median, normal launch rate.
+    regime_reference={
+        "native_usd": 465.0,
+        "chg_24h_pct": 3.9,
+        "vol_ratio": 0.69,
+        "launch_ratio": 1.0,
+    },
 )
