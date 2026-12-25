@@ -404,6 +404,7 @@ class EvmMarketAdapter(MarketAdapter):
                     "solana_vol_ratio", "pumpfun_vol_ratio",
                     "pumpswap_vol_ratio", "launch_rate_ratio",
                     "sol_price_scale", "momentum_adj",
+                    "_regime_ratios_normalized",
                 }
                 for k, v in prev.items():
                     if k == "fetched_at" or k in derived or v is None:

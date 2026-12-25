@@ -378,10 +378,14 @@ def compute_regime(conditions: Optional[dict], *,
     _launch_ref = _num(c, ("reference_launch_ratio",),
                        default=1.0) or 1.0
     _launch_ref = _clamp(_launch_ref, 0.2, 4.0)
-    solana_ratio = _clamp(solana_ratio / _vol_ref, 0.2, 4.0)
-    pumpfun_ratio = _clamp(pumpfun_ratio / _vol_ref, 0.2, 4.0)
-    pumpswap_ratio = _clamp(pumpswap_ratio / _vol_ref, 0.2, 4.0)
-    launch_ratio = _clamp(launch_ratio / _launch_ref, 0.2, 4.0)
+    # describe_conditions() stores these already-normalized ratios alongside
+    # the reference keys; don't divide them a second time when the same
+    # condition dict is re-evaluated (status/regime_snapshot after refresh).
+    if not c.get("_regime_ratios_normalized"):
+        solana_ratio = _clamp(solana_ratio / _vol_ref, 0.2, 4.0)
+        pumpfun_ratio = _clamp(pumpfun_ratio / _vol_ref, 0.2, 4.0)
+        pumpswap_ratio = _clamp(pumpswap_ratio / _vol_ref, 0.2, 4.0)
+        launch_ratio = _clamp(launch_ratio / _launch_ref, 0.2, 4.0)
 
     # Geometric mean keeps one noisy series from dominating; weights favour
     # broad Solana + venue volumes, then pump.fun and launch rate.
@@ -998,6 +1002,9 @@ def describe_conditions(conditions: Optional[dict], *,
         out[k] = r[k]
     if out.get("pumpswap_vol_ratio") is not None:
         out.setdefault("venue_ratio", r["pumpswap_vol_ratio"])
+    # Ratio keys above are now reference-normalized; mark the snapshot so
+    # compute_regime() does not apply the reference divisor again.
+    out["_regime_ratios_normalized"] = True
     return out
 
 # ── EVM venue adaptive thresholds ───────────────────────────────────────────

@@ -2680,3 +2680,10 @@ def test_apply_regime_reference_overlays_market_condition_keys():
     hot = apply_regime_reference(hot, cfg)
     rh = market_regime.compute_regime(hot)
     assert rh["heat"] > 1.0 and rh["momentum_adj"] > 1.0
+    # Telemetry snapshots round-trip through describe_conditions() without
+    # double-applying the reference divisor.
+    described = market_regime.describe_conditions(hot)
+    r2 = market_regime.compute_regime(described)
+    assert abs(r2["heat"] - rh["heat"]) < 1e-9
+    assert abs(r2["solana_vol_ratio"] - rh["solana_vol_ratio"]) < 1e-9
+    assert abs(r2["launch_rate_ratio"] - rh["launch_rate_ratio"]) < 1e-9
