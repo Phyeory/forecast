@@ -5,6 +5,13 @@ set -e
 # sqlite3.OperationalError: unable to open database file (2026-11-06 20:35).
 ulimit -n 65536
 cd "$(dirname "$0")/backend"
+# Branch-isolated recording corpus + feed telemetry DBs.  The dashboard's
+# default "unseen" corpus maps to PUMPCHART_PRICE_DB, so without this a plain
+# ./start.sh opens the empty default DB instead of the EVM tokens.
+: "${PUMPCHART_PRICE_DB:=$PWD/data/autofeed_robinhood_price.db}"
+: "${PUMPCHART_ORIGINAL_DB:=$PWD/data/autofeed_robinhood_original.db}"
+: "${PUMPCHART_FEED_DB:=$PWD/data/autofeed_robinhood_feed.db}"
+export PUMPCHART_PRICE_DB PUMPCHART_ORIGINAL_DB PUMPCHART_FEED_DB
 if [ ! -d ".venv" ]; then
   echo "Creating virtual environment…"
   python3 -m venv .venv
