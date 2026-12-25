@@ -2687,3 +2687,23 @@ def test_apply_regime_reference_overlays_market_condition_keys():
     assert abs(r2["heat"] - rh["heat"]) < 1e-9
     assert abs(r2["solana_vol_ratio"] - rh["solana_vol_ratio"]) < 1e-9
     assert abs(r2["launch_rate_ratio"] - rh["launch_rate_ratio"]) < 1e-9
+
+
+def test_auto_feed_plugin_skips_recently_recorded_after_restart(monkeypatch):
+    from autofeed import AutoFeed, AutofeedConfig
+    feed = AutoFeed(AutofeedConfig(enabled_markets=["base"],
+                                   auto_tune_enabled=False))
+
+    class _Adapter:
+        spec = SimpleNamespace(id="base")
+        def candidate_key(self, mint):
+            return f"base:{mint}"
+        async def discover(self):
+            return [SimpleNamespace(mint="0xABC", market="base")]
+
+    adapter = _Adapter()
+    monkeypatch.setattr(feed, "_enabled_plugin_adapters", lambda: [adapter])
+    monkeypatch.setattr(feed, "_recently_recorded_mints", lambda: {"0xabc"})
+    asyncio.run(feed._plugin_tick())
+    assert feed._plugin_pending == {}
+    assert "base:0xABC" in feed._plugin_seen

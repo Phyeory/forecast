@@ -2928,6 +2928,13 @@ class AutoFeed:
             except Exception as e:
                 logger.debug(f"[AutoFeed] plugin regime refresh failed: {e}")
         dedupe_s = max(1.0, float(self.config.dedupe_recent_hours or 0.0) * 3600.0)
+        # Restart-safe duplicate guard for plugin markets: the DB corpus is
+        # authoritative, unlike the in-memory _plugin_seen/_fed_mints maps
+        # which are wiped on restart (a restart previously re-fed recent
+        # EVM tokens whose recording rows already existed).
+        recent_recorded = {
+            str(m or "").lower() for m in self._recently_recorded_mints()
+            if m}
         for key, ts in list(self._plugin_seen.items()):
             if now - ts > dedupe_s:
                 self._plugin_seen.pop(key, None)
@@ -2937,6 +2944,10 @@ class AutoFeed:
         reject_retry = max(30.0, float(
             getattr(self.config, "plugin_reject_retry_seconds", 900.0) or 900.0))
         for key, (pool, ts) in list(self._plugin_pending.items()):
+            if str(getattr(pool, "mint", "") or "").lower() in recent_recorded:
+                self._plugin_pending.pop(key, None)
+                self._plugin_seen[key] = now
+                continue
             _eff_ttl = self._plugin_effective_gates(
                 getattr(pool, "market", "") or "")
             ttl = float(_eff_ttl.get(
@@ -2951,6 +2962,10 @@ class AutoFeed:
         # appear on the rotating discovery board.  Bounded retries/age keep a
         # dead token from retrying forever; re-enrichment refreshes metrics.
         for key, (pool, first_ts, attempts) in list(self._plugin_retry_pools.items()):
+            if str(getattr(pool, "mint", "") or "").lower() in recent_recorded:
+                self._plugin_retry_pools.pop(key, None)
+                self._plugin_seen[key] = now
+                continue
             if now - first_ts > 3600.0 or attempts >= 12:
                 self._plugin_retry_pools.pop(key, None)
                 self._plugin_seen[key] = now
@@ -2983,6 +2998,9 @@ class AutoFeed:
             for pool in pools or []:
                 key = adapter.candidate_key(pool.mint)
                 if key in self._plugin_pending or key in self._plugin_seen:
+                    continue
+                if str(getattr(pool, "mint", "") or "").lower() in recent_recorded:
+                    self._plugin_seen[key] = now
                     continue
                 if key in self._fed_mints and (now - self._fed_mints[key]) < dedupe_s:
                     continue
