@@ -106,4 +106,14 @@ BASE_CONFIG = EvmMarketConfig(
     quote_token_addresses={"USDC": BASE_USDC},
     native_symbol="ETH",
     quote_symbol="ETH",
+    # Neutral Auto-Tune reference = market conditions measured during the
+    # tuning run window (2026-12-24 14:28-16:28 UTC): ETH ~$1,570 (+5.0%
+    # 24h), Base DEX 24h volume ~1.11x its prior-7-day median, normal
+    # launch rate.  Auto-tune scales deviations from this point.
+    regime_reference={
+        "native_usd": 1570.0,
+        "chg_24h_pct": 5.0,
+        "vol_ratio": 1.11,
+        "launch_ratio": 1.0,
+    },
 )
