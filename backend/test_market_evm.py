@@ -2707,3 +2707,31 @@ def test_auto_feed_plugin_skips_recently_recorded_after_restart(monkeypatch):
     asyncio.run(feed._plugin_tick())
     assert feed._plugin_pending == {}
     assert "base:0xABC" in feed._plugin_seen
+
+
+def test_evm_parse_llama_series_does_not_project_new_day_placeholder():
+    import market_regime
+    now = 1_766_600_000.0
+    day = 86_400.0
+    rows = [(now - k * day, 100.0) for k in range(8, 0, -1)]
+    rows.append((now - 2 * 3600.0, 110.0))  # new day partial/copy-forward
+    raw = market_regime.parse_llama_series(rows, now, project_partial=False)
+    assert raw is not None and abs(raw["vol_usd"] - 110.0) < 1e-9
+    assert abs(raw["ratio"] - 1.1) < 1e-9
+    # Main/Pump.fun default keeps the existing partial projection behaviour.
+    proj = market_regime.parse_llama_series(rows, now, project_partial=True)
+    assert proj is not None and proj["vol_usd"] > raw["vol_usd"]
+
+
+def test_missing_momentum_is_neutral_relative_to_reference():
+    import market_regime
+    cond = {
+        "native_usd": 1570.0, "reference_native_usd": 1570.0,
+        "solana_vol_ratio": 1.11, "pumpfun_vol_ratio": 1.11,
+        "pumpswap_vol_ratio": 1.11, "launch_rate_ratio": 1.0,
+        "reference_volume_ratio": 1.11, "reference_launch_ratio": 1.0,
+        "reference_sol_chg_24h_pct": 5.0,
+    }
+    r = market_regime.compute_regime(cond)
+    assert abs(r["momentum_adj"] - 1.0) < 1e-9
+    assert abs(r["heat"] - 1.0) < 1e-9

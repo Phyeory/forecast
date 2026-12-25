@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import zlib
 from typing import Optional
 
 import aiohttp
@@ -60,12 +61,12 @@ def _median(vals) -> float:
 
 async def _get_json(session: aiohttp.ClientSession, url: str,
                     params: dict, *, label: str, retry_delay: float) -> Optional[dict]:
-    """GET JSON with one backoff retry on rate limits / transient failures."""
+    """GET JSON with up to two staggered retries on rate limits / transients."""
     transient = {429, 500, 502, 503, 504}
     last = ""
-    for attempt in range(2):
+    for attempt in range(3):
         if attempt:
-            await asyncio.sleep(retry_delay)
+            await asyncio.sleep(retry_delay * attempt)
         try:
             async with session.get(url, params=params) as r:
                 if r.status == 200:
@@ -137,8 +138,9 @@ async def fetch_market_conditions(cfg, *, launch_rate: Optional[float] = None,
             if coin_id:
                 # Desynchronise retry backoff per market so simultaneous
                 # server starts do not collide on CoinGecko's public quota.
-                jitter = 0.75 + (sum(ord(ch) for ch in str(
-                    getattr(cfg, "market_id", ""))) % 5) * 0.12
+                _seed = zlib.crc32(str(
+                    getattr(cfg, "market_id", "") or "").encode("utf-8"))
+                jitter = 0.35 + (_seed % 6) * 0.15
                 payload = await _get_json(
                     s, COINGECKO_CHART_URL.format(coin_id=coin_id),
                     {"vs_currency": "usd", "days": "31"},
@@ -185,8 +187,9 @@ async def fetch_market_conditions(cfg, *, launch_rate: Optional[float] = None,
                            or str(getattr(cfg, "chain", "") or "").strip())
             if llama_chain:
                 url = LLAMA_CHAIN_DEX_URL.format(chain=llama_chain)
-                retry_delay = 0.75 + (sum(ord(ch) for ch in str(
-                    getattr(cfg, "market_id", ""))) % 5) * 0.12
+                _seed = zlib.crc32(str(
+                    getattr(cfg, "market_id", "") or "").encode("utf-8"))
+                retry_delay = 0.35 + (_seed % 6) * 0.15
                 data = await _get_json(
                     s, url,
                     {"excludeTotalDataChart": "false",
@@ -195,7 +198,11 @@ async def fetch_market_conditions(cfg, *, launch_rate: Optional[float] = None,
                 if data:
                     import market_regime
                     rows = data.get("totalDataChart") or []
-                    parsed = market_regime.parse_llama_series(rows, now)
+                    # No partial-day projection for EVM: DeFiLlama's new-day
+                    # copy-forward row otherwise multiplies ratios ~4x at
+                    # 00:00-06:00 UTC and slams thresholds into hot mode.
+                    parsed = market_regime.parse_llama_series(
+                        rows, now, project_partial=False)
                     if parsed is None and _float(data.get("total24h")) > 0:
                         vol = _float(data.get("total24h"))
                         base = _float(data.get("total7d")) / 7.0

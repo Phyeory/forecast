@@ -190,7 +190,8 @@ def _vol_ratio(c: dict, ratio_keys, vol_keys, baseline_keys,
 
 
 def parse_llama_series(rows: list, now: float,
-                       baseline_days: int = 7) -> Optional[dict]:
+                       baseline_days: int = 7,
+                       project_partial: bool = True) -> Optional[dict]:
     """(ts, volume) daily series → latest projected volume + prior-Nd ratio.
 
     Shared by the Solana and EVM condition fetchers.  DeFiLlama quirks
@@ -207,7 +208,12 @@ def parse_llama_series(rows: list, now: float,
     latest_ts, latest = pts[-1]
     prev_val = pts[-2][1] if len(pts) >= 2 else None
     is_echo = prev_val is not None and prev_val == latest
-    if latest_ts > now - 24 * 3600.0 and not is_echo:
+    # EVM passes project_partial=False: DeFiLlama's new-day row is a
+    # copy-forward/partial placeholder in the first hours (e.g. 1.9 h
+    # elapsed with the prior day's volume), so projecting it to 24 h
+    # inflated a 1.1x chain ratio to 4.7x.  Using it as-is keeps ratios
+    # comparable across the day boundary; main/Pump.fun keeps projection.
+    if project_partial and latest_ts > now - 24 * 3600.0 and not is_echo:
         day_span = 24 * 3600.0
         elapsed = min(max(now - latest_ts, 0.25 * day_span), day_span)
         latest = latest * day_span / elapsed
@@ -222,7 +228,7 @@ def parse_llama_series(rows: list, now: float,
         prior.append(v)
     prior = prior[-max(1, int(baseline_days)):]
     if not prior:
-        if latest_ts > now - 24 * 3600.0 and not is_echo:
+        if project_partial and latest_ts > now - 24 * 3600.0 and not is_echo:
             return None
         return {"vol_usd": latest, "baseline_usd": None, "ratio": 1.0}
     prior_sorted = sorted(prior)
@@ -269,6 +275,13 @@ def compute_regime(conditions: Optional[dict], *,
         0.60, 1.80)
 
     # SOL momentum: 24h change is the primary signal; 7d is a fallback tilt.
+    # Optional market-specific neutral momentum reference (EVM tuning-run
+    # calibration): deviations from the reference condition drive the tilt.
+    # Default 0 preserves Pump.fun/main behaviour exactly; a missing momentum
+    # reading is neutral relative to the reference (not automatically cold).
+    _ref_chg = _num(c, (
+        "reference_sol_chg_24h_pct", "reference_native_chg_24h_pct",
+        "reference_chg_24h_pct"), default=0.0) or 0.0
     chg24 = _num(c, ("sol_chg_24h_pct", "sol_24h_change_pct",
                      "sol_change_24h_pct"))
     chg7 = _num(c, "sol_chg_7d_pct")
@@ -277,13 +290,7 @@ def compute_regime(conditions: Optional[dict], *,
     elif chg7 is not None:
         chg = chg7 / 3.0
     else:
-        chg = 0.0
-    # Optional market-specific neutral momentum reference (EVM tuning-run
-    # calibration): deviations from the reference condition drive the tilt.
-    # Default 0 preserves Pump.fun/main behaviour exactly.
-    _ref_chg = _num(c, (
-        "reference_sol_chg_24h_pct", "reference_native_chg_24h_pct",
-        "reference_chg_24h_pct"), default=0.0) or 0.0
+        chg = _ref_chg
     chg_rel = chg - _ref_chg
     momentum_adj = _clamp(1.0 + 0.3 * _clamp(chg_rel / 10.0, -1.0, 1.0),
                           0.7, 1.3)
