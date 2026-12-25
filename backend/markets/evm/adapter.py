@@ -151,6 +151,9 @@ class EvmMarketAdapter(MarketAdapter):
                 if _ref.get("tokens_per_second") else None)
         except (TypeError, ValueError):
             self._launch_rate_baseline = None
+        # Rolling launch-rate samples (median over 15 min, like the native
+        # condition fetcher): a single noisy Gecko page must not swing heat.
+        self._launch_samples: list[tuple[float, float]] = []
 
     # ── lazy clients ────────────────────────────────────────────────────
     def _rpc(self) -> EvmRpc:
@@ -347,6 +350,17 @@ class EvmMarketAdapter(MarketAdapter):
                         recent += 1
                 if recent > 0:
                     tps = recent / 900.0
+        if tps is not None and tps > 0:
+            now = time.time()
+            self._launch_samples.append((now, float(tps)))
+            self._launch_samples = [
+                (ts, val) for ts, val in self._launch_samples
+                if now - ts <= 900.0][-60:]
+        vals = sorted(val for _, val in self._launch_samples)
+        if vals:
+            mid = len(vals) // 2
+            return (vals[mid] if len(vals) % 2
+                    else (vals[mid - 1] + vals[mid]) / 2.0)
         return tps
 
     def _update_launch_baseline(self, tps: Optional[float]) -> Optional[float]:
