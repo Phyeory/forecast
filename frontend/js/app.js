@@ -1180,8 +1180,9 @@ if (btDbSelect) {
   });
 }
 
-/* Populate the DB selector from the server's available corpora: the
-   branch-isolated new EVM DB(s) appear alongside Unseen/Original. */
+/* Populate the DB selector from the server's available corpora.  A
+   single-corpus server (EVM branch) always targets that corpus; otherwise
+   the stored choice is kept when the server still offers it. */
 async function initRecordingsDbs() {
   if (!btDbSelect) return;
   let dbs = [];
@@ -1196,13 +1197,11 @@ async function initRecordingsDbs() {
     ];
   }
   const keys = dbs.map(d => d.key);
-  const stored = localStorage.getItem("bt_recordings_db");
-  if (keys.includes("evm") && (!stored || stored === "unseen")) {
-    btRecordingsDb = "evm";
-    localStorage.setItem("bt_recordings_db", btRecordingsDb);
-  } else if (!keys.includes(btRecordingsDb)) {
+  if (keys.length === 1) btRecordingsDb = keys[0];
+  else if (!keys.includes(btRecordingsDb)) {
     btRecordingsDb = keys.includes("unseen") ? "unseen" : keys[0];
   }
+  localStorage.setItem("bt_recordings_db", btRecordingsDb);
   btDbSelect.innerHTML = "";
   for (const d of dbs) {
     const opt = document.createElement("option");

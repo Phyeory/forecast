@@ -2737,29 +2737,39 @@ def test_missing_momentum_is_neutral_relative_to_reference():
     assert abs(r["heat"] - 1.0) < 1e-9
 
 
-def test_recordings_db_selector_exposes_branch_evm_dbs(tmp_path, monkeypatch):
+def test_recordings_db_selector_single_branch_corpus(tmp_path, monkeypatch):
+    """A branch EVM server exposes exactly ONE recordings DB; main keeps its
+    unseen/original pair."""
     import data_store
     price = tmp_path / "autofeed_bsc_price.db"
-    other = tmp_path / "autofeed_bsc_price_run_20261224_142803.db"
     orig = tmp_path / "autofeed_bsc_original.db"
-    for p in (price, other, orig):
-        p.touch()
+    stray = tmp_path / "autofeed_bsc_price_run_20261224_142803.db"
+    for p_ in (price, orig, stray):
+        p_.touch()
     monkeypatch.setattr(data_store, "PRICE_DB", price)
     monkeypatch.setattr(data_store, "ORIGINAL_DB", orig)
+    assert data_store.is_branch_corpus()
     assert data_store.normalize_recordings_db("evm") == "evm"
     assert data_store.normalize_recordings_db("autofeed") == "evm"
-    assert data_store.normalize_recordings_db(
-        f"db:{other.name}") == f"db:{other.name}"
-    assert data_store.recordings_db_path("evm").name == price.name
-    assert data_store.recordings_db_path(
-        f"db:{other.name}").name == other.name
+    assert data_store.normalize_recordings_db(None) == "unseen"
+    # "evm" and "unseen" are the same consolidated file on a branch
+    assert data_store.recordings_db_path("evm") == price
+    assert data_store.recordings_db_path("unseen") == price
+    assert data_store.recordings_db_path("original") == orig
     dbs = data_store.list_recordings_dbs()
-    keys = [d["key"] for d in dbs]
-    assert keys[0] == "evm"
-    assert "unseen" in keys and "original" in keys
-    assert f"db:{other.name}" in keys
-    assert all("key" in d and "label" in d for d in dbs)
+    assert [d["key"] for d in dbs] == ["evm"]
+    assert price.name in dbs[0]["label"] and dbs[0]["path"] == str(price)
     with pytest.raises(ValueError):
-        data_store.normalize_recordings_db("db:../escape.db")
+        data_store.normalize_recordings_db(f"db:{stray.name}")
     with pytest.raises(ValueError):
         data_store.normalize_recordings_db("nope")
+
+    main_price = tmp_path / "unseen_database.db"
+    main_orig = tmp_path / "price_data.db"
+    main_price.touch()
+    main_orig.touch()
+    monkeypatch.setattr(data_store, "PRICE_DB", main_price)
+    monkeypatch.setattr(data_store, "ORIGINAL_DB", main_orig)
+    assert not data_store.is_branch_corpus()
+    assert data_store.recordings_db_path("original") == main_orig
+    assert [d["key"] for d in data_store.list_recordings_dbs()] == ["unseen", "original"]
